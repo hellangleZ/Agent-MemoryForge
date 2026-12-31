@@ -25,7 +25,12 @@ from agent_memory_service.file_first.entries import (
 )
 from agent_memory_service.file_first.index_sqlite import SqliteFtsIndex
 from agent_memory_service.file_first.index_pgvector import PgVectorIndex
-from agent_memory_service.file_first.paths import safe_workspace_path, workspace_root
+from agent_memory_service.file_first.paths import (
+    safe_path_part,
+    safe_workspace_path,
+    validate_private_id,
+    workspace_root,
+)
 from utils.logging_config import get_logger
 
 
@@ -73,6 +78,13 @@ def _normalize_pref_key(key: str) -> str:
 
 
 def _safe_pref_path_part(value: str, *, fallback: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return fallback
+    return safe_path_part(text, fallback=fallback, prefix_len=32)
+
+
+def _legacy_pref_path_part(value: str, *, fallback: str) -> str:
     text = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(value or "").strip()).strip("._")
     return (text[:96] if text else fallback) or fallback
 
@@ -101,7 +113,66 @@ def _actor_user_id(payload: Dict[str, Any]) -> str:
 
 
 def _actor_role(payload: Dict[str, Any]) -> str:
-    return str(payload.get("actor_role") or "system").strip().lower() or "system"
+    # Fail closed to least privilege when a caller omits actor_role.
+    return str(payload.get("actor_role") or "user").strip().lower() or "user"
+
+
+def _is_privileged(payload: Dict[str, Any]) -> bool:
+    return _actor_role(payload) in _PRIVILEGED_ACTOR_ROLES
+
+
+def _viewer_user_id_for_search(payload: Dict[str, Any]) -> Optional[str]:
+    if _is_privileged(payload):
+        return None
+    return _actor_user_id(payload)
+
+
+def _resolve_private_owner(
+    payload: Dict[str, Any],
+    *,
+    requested_user_id: Any = None,
+    metadata: Optional[Dict[str, Any]] = None,
+    for_write: bool = False,
+) -> str:
+    meta = metadata or {}
+    requested = str(requested_user_id or "").strip() or str(
+        meta.get("user_id", payload.get("user_id")) or ""
+    ).strip()
+    actor = _actor_user_id(payload)
+    if not _is_privileged(payload):
+        if not actor or (requested and requested != actor):
+            raise HTTPException(status_code=403, detail="memory user scope denied")
+        return actor
+    owner = requested or actor
+    if not owner and for_write:
+        raise HTTPException(status_code=422, detail="user_id required for private memory")
+    return owner
+
+
+def _validated_private_id(value: Any, *, field_name: str) -> str:
+    try:
+        return validate_private_id(str(value or ""), field_name=field_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _user_scoped_private_rel_path(
+    *, tier: str, owner: str, raw_id: str, field_name: str
+) -> str:
+    clean_id = _validated_private_id(raw_id, field_name=field_name)
+    user_dir = _safe_pref_path_part(owner, fallback="_global")
+    file_part = safe_path_part(clean_id, fallback=field_name, prefix_len=48)
+    return f"{tier}/{user_dir}/{file_part}.md"
+
+
+def _legacy_private_rel_path(
+    *, tier: str, raw_id: str, field_name: str
+) -> Optional[str]:
+    try:
+        clean_id = validate_private_id(str(raw_id or ""), field_name=field_name)
+    except ValueError:
+        return None
+    return f"{tier}/{clean_id}.md"
 
 
 def _actor_can_read_private(payload: Dict[str, Any], owner_user_id: str) -> bool:
@@ -113,20 +184,11 @@ def _actor_can_read_private(payload: Dict[str, Any], owner_user_id: str) -> bool
     return bool(actor and owner and actor == owner)
 
 
-def _owner_from_hit_path(path: str, *, tier: str) -> str:
-    rel = str(path or "").replace("\\", "/").lstrip("/")
-    parts = [p for p in rel.split("/") if p]
-    if tier == "preferences" and len(parts) >= 2 and parts[0] == "preferences":
-        return parts[1]
-    return ""
-
-
 def _hit_is_visible_to_actor(hit: Any, payload: Dict[str, Any]) -> bool:
     tier = str(getattr(hit, "tier", "") or "").strip().lower()
     if tier not in _PRIVATE_TIERS:
         return True
-    role = _actor_role(payload)
-    if role in _PRIVILEGED_ACTOR_ROLES:
+    if _is_privileged(payload):
         return True
 
     actor = _actor_user_id(payload)
@@ -134,16 +196,11 @@ def _hit_is_visible_to_actor(hit: Any, payload: Dict[str, Any]) -> bool:
         return False
     metadata = getattr(hit, "metadata", None) or {}
     owner = str(metadata.get("user_id") or "").strip()
-    if owner:
-        return owner == actor
-    return _owner_from_hit_path(
-        str(getattr(hit, "path", "") or ""), tier=tier
-    ) == _safe_pref_path_part(actor, fallback="_global")
+    return bool(owner) and owner == actor
 
 
 def _entries_visible_to_actor(text: str, payload: Dict[str, Any]) -> bool:
-    role = _actor_role(payload)
-    if role in _PRIVILEGED_ACTOR_ROLES:
+    if _is_privileged(payload):
         return True
     actor = _actor_user_id(payload)
     if not actor:
@@ -151,11 +208,9 @@ def _entries_visible_to_actor(text: str, payload: Dict[str, Any]) -> bool:
     saw_owner = False
     for entry in iter_entries(text):
         owner = str((entry.metadata or {}).get("user_id") or "").strip()
-        if not owner:
-            continue
-        saw_owner = True
-        if owner != actor:
+        if not owner or owner != actor:
             return False
+        saw_owner = True
     return saw_owner
 
 
@@ -333,6 +388,7 @@ def _search_index_with_fallback(
     scopes: Optional[List[str]],
     memory_kinds: Optional[List[str]],
     path_prefixes: Optional[List[str]],
+    viewer_user_id: Optional[str] = None,
 ) -> tuple[List[Any], Dict[str, Any]]:
     hits: List[Any] = []
     seen: set[tuple[str, int, str]] = set()
@@ -348,6 +404,7 @@ def _search_index_with_fallback(
             scopes=scopes,
             memory_kinds=memory_kinds,
             path_prefixes=path_prefixes,
+            viewer_user_id=viewer_user_id,
         )
         candidate_summaries.append(
             {
@@ -455,6 +512,9 @@ class FileFirstBackend:
         self._auto_rebuild_inflight: set[str] = set()
         self._auto_rebuild_last_attempt_s: dict[str, float] = {}
         self._auto_stale_check_last_s: dict[str, float] = {}
+        self._stats_cache_lock = threading.Lock()
+        self._stats_cache: dict[str, tuple[int, tuple, Dict[str, Any]]] = {}
+        self._stats_generation: dict[str, int] = {}
 
     @staticmethod
     def _coerce_wm_state_to_json_object(state: Any) -> Dict[str, Any]:
@@ -561,6 +621,22 @@ class FileFirstBackend:
                 self._auto_rebuild_lock[key] = lock
             return lock
 
+    def _invalidate_workspace_caches(self, ws_root: Path, rel_path: Optional[str] = None) -> None:
+        key = str(ws_root.resolve())
+        with self._stats_cache_lock:
+            self._stats_generation[key] = self._stats_generation.get(key, 0) + 1
+        if rel_path:
+            try:
+                index = self._index(ws_root=ws_root)
+                try:
+                    index.delete_by_path(path=rel_path)
+                    if self._vector_enabled():
+                        index.delete_vectors_by_path(path=rel_path)
+                finally:
+                    index.close()
+            except Exception:
+                logger.debug("index cleanup failed for removed path=%s", rel_path, exc_info=True)
+
     def _compute_index_stale(self, *, ws_root: Path) -> bool:
         index_path = ws_root / ".index" / "index.sqlite"
         try:
@@ -664,6 +740,7 @@ class FileFirstBackend:
                     )
                     count += 1
                 index.insert_chunks(rows)
+            self._invalidate_workspace_caches(ws_root)
             return int(count)
         finally:
             if index is not None:
@@ -806,6 +883,7 @@ class FileFirstBackend:
             created_at=str(created_at),
             line_start=int(line_start),
         )
+        self._invalidate_workspace_caches(ws)
 
         # Update derived index (best-effort; Markdown is still the source of truth).
         try:
@@ -907,7 +985,7 @@ class FileFirstBackend:
             "user_id": user_id,
             "memory_kind": "preference",
         }
-        return self._write_entry(
+        result = self._write_entry(
             tenant_id=tenant_id,
             workspace_id=workspace_id,
             rel_path=rel_path,
@@ -918,29 +996,66 @@ class FileFirstBackend:
             overwrite=True,
             pref_key=key,
         )
+        # Remove a matching legacy file for this exact owner/key so stale legacy
+        # values never resurface in listing fallback.
+        legacy_user = _legacy_pref_path_part(user_id, fallback="_global")
+        legacy_key = _legacy_pref_path_part(key, fallback="preference")
+        legacy_rel = f"preferences/{legacy_user}/{legacy_key}.md"
+        if legacy_rel != rel_path:
+            try:
+                ws_root = self._ws_root(tenant_id=tenant_id, workspace_id=workspace_id)
+                legacy_abs = safe_workspace_path(
+                    root=ws_root, relative_path=legacy_rel, require_md=True
+                )
+                if legacy_abs.is_file():
+                    legacy_text = legacy_abs.read_text(encoding="utf-8")
+                    legacy_entries = list(iter_entries(legacy_text))
+                    if legacy_entries and all(
+                        str((e.metadata or {}).get("user_id") or "").strip() == user_id
+                        for e in legacy_entries
+                    ):
+                        legacy_abs.unlink()
+                        self._invalidate_workspace_caches(ws_root, legacy_rel)
+            except Exception:
+                logger.debug("legacy preference cleanup skipped", exc_info=True)
+        return result
 
-    def _preference_file_value(self, *, ws: Path, user_id: str, key: str) -> Any:
+    def _preference_file_value(
+        self, *, ws: Path, user_id: str, key: str, payload: Dict[str, Any]
+    ) -> Any:
         safe_user = _safe_pref_path_part(user_id, fallback="_global")
         safe_key = _safe_pref_path_part(key, fallback="preference")
-        rel_path = f"preferences/{safe_user}/{safe_key}.md"
-        try:
-            abs_path = safe_workspace_path(
-                root=ws, relative_path=rel_path, require_md=True
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        try:
-            text = abs_path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return None
+        candidates = [
+            f"preferences/{safe_user}/{safe_key}.md",
+            f"preferences/{_legacy_pref_path_part(user_id, fallback='_global')}"
+            f"/{_legacy_pref_path_part(key, fallback='preference')}.md",
+        ]
         best: Any = None
-        for entry in iter_entries(text):
-            meta = entry.metadata or {}
-            if (
-                str(meta.get("tier") or "") == "preferences"
-                and str(meta.get("key") or "") == key
-            ):
-                best = meta.get("value")
+        found = False
+        for rel_path in candidates:
+            try:
+                abs_path = safe_workspace_path(
+                    root=ws, relative_path=rel_path, require_md=True
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            try:
+                text = abs_path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                continue
+            for entry in iter_entries(text):
+                meta = entry.metadata or {}
+                owner = str(meta.get("user_id") or "").strip()
+                if owner != user_id or not _actor_can_read_private(payload, owner):
+                    continue
+                if (
+                    str(meta.get("tier") or "") == "preferences"
+                    and str(meta.get("key") or "") == key
+                ):
+                    best = meta.get("value")
+                    found = True
+            if found:
+                break
         return best
 
     def _vector_enabled(self) -> bool:
@@ -1120,9 +1235,6 @@ class FileFirstBackend:
 
         metadata = dict(payload.get("metadata") or {})
         metadata["memory_kind"] = _memory_kind_for(tier, metadata)
-        actor_user_id = _actor_user_id(payload)
-        if tier in _PRIVATE_TIERS and actor_user_id and not metadata.get("user_id"):
-            metadata["user_id"] = actor_user_id
         content = str(payload.get("content") or "").strip()
 
         if tier == "preferences":
@@ -1133,13 +1245,13 @@ class FileFirstBackend:
                 raise HTTPException(
                     status_code=422, detail="preferences write requires key"
                 )
-            user_id = str(
-                metadata.get("user_id") or payload.get("user_id") or ""
-            ).strip()
-            if not user_id and actor_user_id:
-                user_id = actor_user_id
-            if not _actor_can_read_private(payload, user_id):
-                raise HTTPException(status_code=403, detail="memory user scope denied")
+            user_id = _resolve_private_owner(
+                payload,
+                requested_user_id=payload.get("user_id"),
+                metadata=metadata,
+                for_write=True,
+            )
+            metadata["user_id"] = user_id
             value = metadata.get("value", payload.get("value", content))
             result = self._upsert_ltm_preference(
                 tenant_id=tenant_id,
@@ -1157,15 +1269,17 @@ class FileFirstBackend:
             }
 
         if tier == "stm":
-            conv_id = str(
-                metadata.get("conversation_id") or payload.get("conversation_id") or ""
-            ).strip()
-            if not conv_id:
-                raise HTTPException(
-                    status_code=422, detail="stm write requires conversation_id"
-                )
-            if not _actor_can_read_private(payload, str(metadata.get("user_id") or "")):
-                raise HTTPException(status_code=403, detail="memory user scope denied")
+            raw_conv_id = metadata.get("conversation_id") or payload.get("conversation_id")
+            if not str(raw_conv_id or "").strip():
+                raise HTTPException(status_code=422, detail="stm write requires conversation_id")
+            conv_id = _validated_private_id(raw_conv_id, field_name="conversation_id")
+            owner = _resolve_private_owner(
+                payload,
+                requested_user_id=payload.get("user_id"),
+                metadata=metadata,
+                for_write=True,
+            )
+            metadata["user_id"] = owner
             summary = (
                 metadata.get("stm_summary")
                 if isinstance(metadata.get("stm_summary"), dict)
@@ -1180,17 +1294,38 @@ class FileFirstBackend:
                     status_code=422, detail="stm write requires content"
                 )
             metadata["conversation_id"] = conv_id
-            rel_path = f"stm/{conv_id}.md"
+            rel_path = _user_scoped_private_rel_path(
+                tier="stm", owner=owner, raw_id=conv_id, field_name="conversation_id"
+            )
+            legacy_rel_path = _legacy_private_rel_path(
+                tier="stm", raw_id=conv_id, field_name="conversation_id"
+            )
+            # Continue appending to a pre-existing legacy file only when it
+            # belongs solely to the caller; otherwise isolate in the new layout.
+            ws_root = self._ws_root(tenant_id=tenant_id, workspace_id=workspace_id)
+            legacy_abs = ws_root / legacy_rel_path if legacy_rel_path else None
+            if legacy_abs is not None and legacy_abs.is_file():
+                try:
+                    if _entries_visible_to_actor(
+                        legacy_abs.read_text(encoding="utf-8"), payload
+                    ):
+                        rel_path = legacy_rel_path
+                except OSError:
+                    pass
             overwrite = False
             pref_key = None
         elif tier == "wm":
-            task_id = str(
-                metadata.get("task_id") or payload.get("task_id") or ""
-            ).strip()
-            if not task_id:
+            raw_task_id = metadata.get("task_id") or payload.get("task_id")
+            if not str(raw_task_id or "").strip():
                 raise HTTPException(status_code=422, detail="wm write requires task_id")
-            if not _actor_can_read_private(payload, str(metadata.get("user_id") or "")):
-                raise HTTPException(status_code=403, detail="memory user scope denied")
+            task_id = _validated_private_id(raw_task_id, field_name="task_id")
+            owner = _resolve_private_owner(
+                payload,
+                requested_user_id=payload.get("user_id"),
+                metadata=metadata,
+                for_write=True,
+            )
+            metadata["user_id"] = owner
             ttl_s = _positive_int_or_none(
                 metadata.get("ttl_s", payload.get("ttl_s")),
                 field_name="ttl_s",
@@ -1207,7 +1342,9 @@ class FileFirstBackend:
                     + "\n```"
                 )
             metadata["task_id"] = task_id
-            rel_path = f"wm/{task_id}.md"
+            rel_path = _user_scoped_private_rel_path(
+                tier="wm", owner=owner, raw_id=task_id, field_name="task_id"
+            )
             overwrite = True
             pref_key = None
         elif tier == "semantic":
@@ -1292,6 +1429,7 @@ class FileFirstBackend:
         scopes = _clean_filter_list(payload.get("scopes"))
         memory_kinds = _clean_filter_list(payload.get("memory_kinds"))
         path_prefixes = _clean_path_prefixes(payload.get("path_prefixes"))
+        viewer_user_id = _viewer_user_id_for_search(payload)
         started_s = time.monotonic()
         fts_meta: Dict[str, Any] = {}
         fts_hit_count = 0
@@ -1334,6 +1472,7 @@ class FileFirstBackend:
                         scopes=scopes,
                         memory_kinds=memory_kinds,
                         path_prefixes=path_prefixes,
+                        viewer_user_id=viewer_user_id,
                     )
                 except RuntimeError as exc:
                     # Auto heal derived index and retry once.
@@ -1353,6 +1492,7 @@ class FileFirstBackend:
                                 scopes=scopes,
                                 memory_kinds=memory_kinds,
                                 path_prefixes=path_prefixes,
+                                viewer_user_id=viewer_user_id,
                             )
                         else:
                             raise
@@ -1385,6 +1525,7 @@ class FileFirstBackend:
                                         scopes=vector_scopes,
                                         memory_kinds=memory_kinds,
                                         path_prefixes=path_prefixes,
+                                        viewer_user_id=viewer_user_id,
                                     )
                                 finally:
                                     pg_index.close()
@@ -1396,6 +1537,7 @@ class FileFirstBackend:
                                 scopes=vector_scopes,
                                 memory_kinds=memory_kinds,
                                 path_prefixes=path_prefixes,
+                                viewer_user_id=viewer_user_id,
                             )
                         _vhits = [
                             h for h in (_vhits or []) if _hit_is_visible_to_actor(h, payload)
@@ -1451,53 +1593,108 @@ class FileFirstBackend:
         ws = self._ws_root(tenant_id=tenant_id, workspace_id=workspace_id)
 
         if tier == "stm":
-            conv_id = str(
-                payload.get("conversation_id") or payload.get("id") or ""
-            ).strip()
-            if not conv_id:
+            raw_conv_id = payload.get("conversation_id") or payload.get("id")
+            if not str(raw_conv_id or "").strip():
                 raise HTTPException(
                     status_code=422, detail="stm read requires conversation_id"
                 )
+            conv_id = _validated_private_id(raw_conv_id, field_name="conversation_id")
+            owner = _resolve_private_owner(
+                payload, requested_user_id=payload.get("user_id")
+            )
             last_k = int(
                 payload.get("last_k")
                 or payload.get("limit")
                 or payload.get("top_k")
                 or 15
             )
-            abs_path = safe_workspace_path(
-                root=ws, relative_path=f"stm/{conv_id}.md", require_md=True
+            candidate_rels: List[str] = []
+            if owner:
+                candidate_rels.append(
+                    _user_scoped_private_rel_path(
+                        tier="stm",
+                        owner=owner,
+                        raw_id=conv_id,
+                        field_name="conversation_id",
+                    )
+                )
+            legacy_rel = _legacy_private_rel_path(
+                tier="stm", raw_id=conv_id, field_name="conversation_id"
             )
-            try:
-                text = abs_path.read_text(encoding="utf-8")
-            except FileNotFoundError:
-                return []
+            if legacy_rel:
+                candidate_rels.append(legacy_rel)
+
             items: List[Dict[str, Any]] = []
-            for entry in iter_entries(text):
-                meta = entry.metadata or {}
-                if not _actor_can_read_private(payload, str(meta.get("user_id") or "")):
+            for rel in candidate_rels:
+                abs_path = safe_workspace_path(
+                    root=ws, relative_path=rel, require_md=True
+                )
+                try:
+                    text = abs_path.read_text(encoding="utf-8")
+                except FileNotFoundError:
                     continue
-                summary = meta.get("stm_summary") or {}
-                if isinstance(summary, dict):
-                    items.append(summary)
+                for entry in iter_entries(text):
+                    meta = entry.metadata or {}
+                    meta_owner = str(meta.get("user_id") or "").strip()
+                    if owner and meta_owner != owner:
+                        continue
+                    if not _actor_can_read_private(payload, meta_owner):
+                        continue
+                    summary = meta.get("stm_summary") or {}
+                    if isinstance(summary, dict):
+                        items.append(summary)
+                if items:
+                    break
             return items[-max(1, last_k) :]
 
         if tier == "wm":
-            task_id = str(payload.get("task_id") or payload.get("id") or "").strip()
-            if not task_id:
+            raw_task_id = payload.get("task_id") or payload.get("id")
+            if not str(raw_task_id or "").strip():
                 raise HTTPException(status_code=422, detail="wm read requires task_id")
-            abs_path = safe_workspace_path(
-                root=ws, relative_path=f"wm/{task_id}.md", require_md=True
+            task_id = _validated_private_id(raw_task_id, field_name="task_id")
+            owner = _resolve_private_owner(
+                payload, requested_user_id=payload.get("user_id")
             )
-            try:
-                text = abs_path.read_text(encoding="utf-8")
-            except FileNotFoundError:
+            file_part = safe_path_part(task_id, fallback="task_id", prefix_len=48)
+            candidate_rels: List[str] = []
+            if owner:
+                candidate_rels.append(
+                    f"wm/{_safe_pref_path_part(owner, fallback='_global')}/{file_part}.md"
+                )
+            legacy_rel = _legacy_private_rel_path(
+                tier="wm", raw_id=task_id, field_name="task_id"
+            )
+            if legacy_rel:
+                candidate_rels.append(legacy_rel)
+
+            abs_path: Optional[Path] = None
+            text: Optional[str] = None
+            for rel in candidate_rels:
+                candidate_abs = safe_workspace_path(
+                    root=ws, relative_path=rel, require_md=True
+                )
+                try:
+                    candidate_text = candidate_abs.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    continue
+                abs_path, text = candidate_abs, candidate_text
+                break
+
+            if abs_path is None or text is None:
+                # Scoped lookup found nothing in the caller's namespace: another
+                # user's same-named task simply does not collide.
                 return None
+
             latest_entry = None
             for entry in iter_entries(text):
                 latest_entry = entry
             if latest_entry is not None:
                 meta = latest_entry.metadata or {}
-                if not _actor_can_read_private(payload, str(meta.get("user_id") or "")):
+                meta_owner = str(meta.get("user_id") or "").strip()
+                if (
+                    (owner and meta_owner != owner)
+                    or not _actor_can_read_private(payload, meta_owner)
+                ):
                     raise HTTPException(
                         status_code=403, detail="memory user scope denied"
                     )
@@ -1518,18 +1715,28 @@ class FileFirstBackend:
                                 extra={"path": str(abs_path)},
                                 exc_info=True,
                             )
+                        self._invalidate_workspace_caches(
+                            ws,
+                            str(abs_path.relative_to(ws)).replace("\\", "/"),
+                        )
                         return None
+            for entry in reversed(list(iter_entries(text))):
+                block = first_json_code_block(entry.content)
+                if isinstance(block, dict):
+                    return block
             return first_json_code_block(text)
 
         if tier == "preferences":
-            user_id = str(payload.get("user_id") or "").strip()
-            if not user_id and _actor_role(payload) not in _PRIVILEGED_ACTOR_ROLES:
-                user_id = _actor_user_id(payload)
-            if user_id and not _actor_can_read_private(payload, user_id):
-                raise HTTPException(status_code=403, detail="memory user scope denied")
+            user_id = _resolve_private_owner(
+                payload, requested_user_id=payload.get("user_id")
+            )
             key = _normalize_pref_key(str(payload.get("key") or ""))
             if key:
-                return self._preference_file_value(ws=ws, user_id=user_id, key=key)
+                if not user_id:
+                    return None
+                return self._preference_file_value(
+                    ws=ws, user_id=user_id, key=key, payload=payload
+                )
             try:
                 cap = int(payload.get("limit") or 50)
             except Exception:
@@ -1537,11 +1744,16 @@ class FileFirstBackend:
             cap = max(1, cap)
             latest: Dict[str, Any] = {}
             pref_root = ws / "preferences"
-            roots = (
-                [pref_root / _safe_pref_path_part(user_id, fallback="_global")]
-                if user_id
-                else [pref_root]
-            )
+            if user_id:
+                roots = [
+                    pref_root / _safe_pref_path_part(user_id, fallback="_global"),
+                    pref_root
+                    / _legacy_pref_path_part(user_id, fallback="_global"),
+                ]
+            elif _is_privileged(payload):
+                roots = [pref_root]
+            else:
+                return {}
             for root in roots:
                 if not root.exists():
                     continue
@@ -1553,6 +1765,14 @@ class FileFirstBackend:
                     for entry in iter_entries(text):
                         meta = entry.metadata or {}
                         if str(meta.get("tier") or "") != "preferences":
+                            continue
+                        meta_owner = str(meta.get("user_id") or "").strip()
+                        if user_id:
+                            if meta_owner != user_id:
+                                continue
+                        elif not meta_owner or not _actor_can_read_private(
+                            payload, meta_owner
+                        ):
                             continue
                         k = str(meta.get("key") or "").strip()
                         if k:
@@ -1603,20 +1823,20 @@ class FileFirstBackend:
             raise HTTPException(status_code=404, detail="Not found")
 
         tier = rel_path.replace("\\", "/").lstrip("/").split("/", 1)[0].lower()
-        if tier in _PRIVATE_TIERS:
-            if tier == "preferences":
-                safe_actor = _safe_pref_path_part(
-                    _actor_user_id(payload), fallback="_global"
+        if tier in _PRIVATE_TIERS and not _is_privileged(payload):
+            actor = _actor_user_id(payload)
+            entries = list(iter_entries(text))
+            if (
+                not actor
+                or not entries
+                or any(
+                    str((e.metadata or {}).get("user_id") or "").strip() != actor
+                    for e in entries
                 )
-                privileged = _actor_role(payload) in _PRIVILEGED_ACTOR_ROLES
-                if not privileged and not rel_path.replace("\\", "/").lstrip(
-                    "/"
-                ).startswith(f"preferences/{safe_actor}/"):
-                    raise HTTPException(
-                        status_code=403, detail="memory user scope denied"
-                    )
-            elif not _entries_visible_to_actor(text, payload):
-                raise HTTPException(status_code=403, detail="memory user scope denied")
+            ):
+                raise HTTPException(
+                    status_code=403, detail="memory user scope denied"
+                )
 
         if start_line is not None or max_lines is not None:
             s = int(start_line) if start_line is not None else 1
@@ -1666,6 +1886,32 @@ class FileFirstBackend:
     def stats(self, *, tenant_id: str, workspace_id: str) -> Dict[str, Any]:
         self._require_scope(tenant_id=tenant_id, workspace_id=workspace_id)
         ws = self._ws_root(tenant_id=tenant_id, workspace_id=workspace_id)
+        cache_key = str(ws.resolve())
+
+        def _collect_md() -> tuple[List[Path], tuple]:
+            files = [
+                p for p in ws.rglob("*.md") if p.is_file() and ".index" not in str(p)
+            ]
+            fp = []
+            for p in files:
+                try:
+                    st = p.stat()
+                    fp.append((str(p), st.st_size, st.st_mtime_ns))
+                except OSError:
+                    continue
+            fp.sort()
+            return files, tuple(fp)
+
+        md_files, fingerprint = _collect_md()
+        with self._stats_cache_lock:
+            generation = self._stats_generation.get(cache_key, 0)
+            cached = self._stats_cache.get(cache_key)
+            if cached is not None and cached[0] == generation and cached[1] == fingerprint:
+                result = json.loads(json.dumps(cached[2], ensure_ascii=False))
+                result["file_first"]["index"]["stale"] = self._compute_index_stale(
+                    ws_root=ws
+                )
+                return result
 
         def _sum_sizes(paths: List[Path]) -> int:
             total = 0
@@ -1687,8 +1933,8 @@ class FileFirstBackend:
                     count += 1
             return count
 
-        stm_files = [p for p in (ws / "stm").glob("*.md") if p.is_file()]
-        wm_files = [p for p in (ws / "wm").glob("*.md") if p.is_file()]
+        stm_files = [p for p in (ws / "stm").rglob("*.md") if p.is_file()]
+        wm_files = [p for p in (ws / "wm").rglob("*.md") if p.is_file()]
         preference_files = [
             p for p in (ws / "preferences").rglob("*.md") if p.is_file()
         ]
@@ -1734,9 +1980,6 @@ class FileFirstBackend:
 
         kg_size = _sum_sizes(graph_files)
 
-        md_files = [
-            p for p in ws.rglob("*.md") if p.is_file() and ".index" not in str(p)
-        ]
         total_size = _sum_sizes(md_files)
 
         # Best-effort index status (derived; safe to delete/rebuild).
@@ -1750,7 +1993,7 @@ class FileFirstBackend:
         index_stale = self._compute_index_stale(ws_root=ws)
 
         # Portal/admin UI expects this shape.
-        return {
+        result = {
             "stm": {"count": int(stm_count), "size_bytes": int(stm_size)},
             "wm": {"count": int(wm_count), "size_bytes": int(wm_size)},
             "ltm": {"count": int(ltm_count), "size_bytes": int(ltm_size)},
@@ -1771,3 +2014,12 @@ class FileFirstBackend:
                 },
             },
         }
+        with self._stats_cache_lock:
+            # Only cache if no write occurred while scanning.
+            if self._stats_generation.get(cache_key, 0) == generation:
+                self._stats_cache[cache_key] = (
+                    generation,
+                    fingerprint,
+                    json.loads(json.dumps(result, ensure_ascii=False)),
+                )
+        return result

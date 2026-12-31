@@ -115,6 +115,9 @@ Edit `.env` and set:
 - `AUTH_REFRESH_TOKEN_HASH_SECRET`
 - `PORTAL_SECRETS_KEY`
 - `HOST_MODEL_PATH` (absolute host path)
+- `CADDY_SITE_ADDRESS` — set your public domain (for example `memory.example.com`) for
+  automatic HTTPS certificates. It defaults to `localhost` (Caddy local CA) so
+  secure cookies are only sent over HTTPS; port 80 redirects to HTTPS.
 
 ### 2.2 Start
 

@@ -117,7 +117,7 @@ def test_portal_tools_status_reports_saved_and_applied_mcp(monkeypatch):
             }
         }
     }
-    clients = {"admin_t:w": {"memory": object()}}
+    clients = {pr._workspace_mcp_cache_key("admin_t", "w"): {"memory": object()}}
 
     monkeypatch.setattr(pr, "_me_from_access_token", lambda *_: _fake_me())
     monkeypatch.setattr(pr, "_load_portal_config", lambda: store)
@@ -293,7 +293,7 @@ def test_workspace_mcp_http_allows_explicit_allowlisted_host(monkeypatch):
 
 def test_portal_workspace_secrets_are_status_only(monkeypatch):
     store = {}
-    clients = {"admin_t:w": object()}
+    clients = {pr._workspace_mcp_cache_key("admin_t", "w"): object()}
 
     monkeypatch.setattr(pr, "_me_from_access_token", lambda *_: _fake_me())
     monkeypatch.setattr(pr, "_load_portal_config", lambda: store)

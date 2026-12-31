@@ -469,6 +469,15 @@ def test_worker_main_once(monkeypatch):
         memory_distill_worker, "record_job_result", lambda *a, **k: None
     )
     monkeypatch.setattr(
+        memory_distill_worker, "ack_distill_job", lambda *a, **k: 1
+    )
+    monkeypatch.setattr(
+        memory_distill_worker, "recover_processing_jobs", lambda *a, **k: 0
+    )
+    monkeypatch.setattr(
+        memory_distill_worker, "heartbeat_distill_job", lambda *a, **k: True
+    )
+    monkeypatch.setattr(
         memory_distill_worker, "requeue_with_backoff", lambda *a, **k: None
     )
     monkeypatch.setattr(memory_distill_worker, "MemoryClient", _FakeMemoryClient)
@@ -542,6 +551,15 @@ def test_worker_falls_back_to_deterministic_summary_when_llm_returns_empty(monke
     )
     monkeypatch.setattr(
         memory_distill_worker, "record_job_result", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        memory_distill_worker, "ack_distill_job", lambda *a, **k: 1
+    )
+    monkeypatch.setattr(
+        memory_distill_worker, "recover_processing_jobs", lambda *a, **k: 0
+    )
+    monkeypatch.setattr(
+        memory_distill_worker, "heartbeat_distill_job", lambda *a, **k: True
     )
     monkeypatch.setattr(
         memory_distill_worker, "requeue_with_backoff", lambda *a, **k: None

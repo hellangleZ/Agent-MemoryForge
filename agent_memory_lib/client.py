@@ -117,26 +117,45 @@ class MemoryClient:
         )
         self.access_token = access_token or os.getenv("AGENT_MEMORY_GATEWAY_ACCESS_TOKEN")
         self.session = requests.Session()
+        self._owns_session = True
         if self.shared_pool:
-            adapter = _shared_adapter_for(self.base_url)
-            self.session.mount("http://", adapter)
-            self.session.mount("https://", adapter)
+            self.session.mount("http://", _shared_adapter_for("http://"))
+            self.session.mount("https://", _shared_adapter_for("https://"))
         logger.info(f"MemoryClient initialized: {self.base_url}")
+
+    def _copy_with(
+        self,
+        *,
+        tenant_id: Optional[str],
+        workspace_id: Optional[str],
+        actor_user_id: Optional[str],
+        actor_role: Optional[str],
+    ) -> "MemoryClient":
+        clone = object.__new__(MemoryClient)
+        clone.base_url = self.base_url
+        clone.timeout = self.timeout
+        clone.max_retries = self.max_retries
+        clone.tenant_id = tenant_id
+        clone.workspace_id = workspace_id
+        clone.shared_pool = self.shared_pool
+        clone.api_key = self.api_key
+        clone.access_token = self.access_token
+        clone.actor_user_id = actor_user_id
+        clone.actor_role = actor_role
+        # Scope/actor values travel in JSON payloads and per-request headers, so
+        # the underlying HTTP session can be safely shared with scoped clones.
+        clone.session = self.session
+        clone._owns_session = False
+        return clone
 
     def with_scope(self, *, tenant_id: str, workspace_id: str) -> "MemoryClient":
         """Return a shallow clone of this client with default tenant/workspace scope."""
 
-        return MemoryClient(
-            base_url=self.base_url,
-            timeout=self.timeout,
-            max_retries=self.max_retries,
+        return self._copy_with(
             tenant_id=tenant_id,
             workspace_id=workspace_id,
-            shared_pool=self.shared_pool,
-            api_key=self.api_key,
             actor_user_id=self.actor_user_id,
             actor_role=self.actor_role,
-            access_token=self.access_token,
         )
 
     def clone(
@@ -153,17 +172,11 @@ class MemoryClient:
         across threads.
         """
 
-        return MemoryClient(
-            base_url=self.base_url,
-            timeout=self.timeout,
-            max_retries=self.max_retries,
+        return self._copy_with(
             tenant_id=self.tenant_id if tenant_id is None else tenant_id,
             workspace_id=self.workspace_id if workspace_id is None else workspace_id,
-            shared_pool=self.shared_pool,
-            api_key=self.api_key,
             actor_user_id=self.actor_user_id if actor_user_id is None else actor_user_id,
             actor_role=self.actor_role if actor_role is None else actor_role,
-            access_token=self.access_token,
         )
 
     def with_actor(
@@ -185,6 +198,8 @@ class MemoryClient:
         scoped = dict(payload or {})
         if self.actor_user_id and "actor_user_id" not in scoped:
             scoped["actor_user_id"] = self.actor_user_id
+        if self.actor_user_id and not self.actor_role and "actor_role" not in scoped:
+            scoped["actor_role"] = "user"
         if self.actor_role and "actor_role" not in scoped:
             scoped["actor_role"] = self.actor_role
         return scoped
@@ -700,9 +715,14 @@ class MemoryClient:
     # 便捷方法：特定记忆类型的快速访问
 
     def store_stm(
-        self, conversation_id: str, round_id: int, summary: str
+        self,
+        conversation_id: str,
+        round_id: int,
+        summary: str,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Store a short-term conversation checkpoint."""
+        owner = str(user_id or self.actor_user_id or "").strip()
         return self.memory_write(
             tier="stm",
             scope="user",
@@ -711,14 +731,25 @@ class MemoryClient:
                 "conversation_id": conversation_id,
                 "round_id": int(round_id),
                 "stm_summary": {"final_answer": summary},
-                **({"user_id": self.actor_user_id} if self.actor_user_id else {}),
+                **({"user_id": owner} if owner else {}),
             },
             conversation_id=conversation_id,
         )
 
-    def retrieve_stm(self, conversation_id: str, last_k: int = 15) -> Dict[str, Any]:
+    def retrieve_stm(
+        self,
+        conversation_id: str,
+        last_k: int = 15,
+        user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Read short-term conversation checkpoints."""
-        return self.memory_read(tier="stm", conversation_id=conversation_id, limit=int(last_k))
+        owner = str(user_id or self.actor_user_id or "").strip() or None
+        return self.memory_read(
+            tier="stm",
+            conversation_id=conversation_id,
+            user_id=owner,
+            limit=int(last_k),
+        )
 
     def store_wm(
         self, user_id: str, task_id: str, state: Dict[str, Any], ttl_s: int | None = None
@@ -774,7 +805,7 @@ class MemoryClient:
 
     def close(self) -> None:
         """关闭客户端，释放资源"""
-        if self.shared_pool:
+        if self.shared_pool or not getattr(self, "_owns_session", True):
             self.session.cookies.clear()
             logger.info("MemoryClient closed (shared pool retained)")
             return

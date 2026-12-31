@@ -68,11 +68,14 @@ def test_write_preferences_and_wm(monkeypatch, tmp_path):
             "tier": "preferences",
             "scope": "user",
             "content": "pref",
+            "user_id": "u_global",
+            "actor_user_id": "u_global",
+            "actor_role": "user",
             "metadata": {"key": "lang"},
             "target": "preferences",
         },
     )
-    assert pref["path"] == "preferences/_global/lang.md"
+    assert pref["path"].startswith("preferences/u_global--")
 
     wm = backend.write_memory(
         tenant_id=tenant_id,
@@ -81,13 +84,15 @@ def test_write_preferences_and_wm(monkeypatch, tmp_path):
             "tier": "wm",
             "scope": "task",
             "content": "",
+            "actor_user_id": "u1",
+            "actor_role": "user",
             "metadata": {},
             "target": "wm",
             "task_id": "task1",
             "state": {"a": 1},
         },
     )
-    assert wm["path"].endswith("wm/task1.md")
+    assert wm["path"].startswith("wm/")
 
 
 def test_wm_read_expires_ttl_state(monkeypatch, tmp_path):
@@ -107,6 +112,8 @@ def test_wm_read_expires_ttl_state(monkeypatch, tmp_path):
             "tier": "wm",
             "scope": "task",
             "content": "",
+            "actor_user_id": "u1",
+            "actor_role": "user",
             "metadata": {"ttl_s": 5},
             "target": "wm",
             "task_id": "task1",
@@ -116,14 +123,14 @@ def test_wm_read_expires_ttl_state(monkeypatch, tmp_path):
     assert backend.read_memory(
         tenant_id=tenant_id,
         workspace_id=workspace_id,
-        payload={"tier": "wm", "task_id": "task1"},
+        payload={"tier": "wm", "task_id": "task1", "actor_user_id": "u1", "actor_role": "user"},
     ) == {"a": 1}
 
     now["s"] = 1006.0
     assert backend.read_memory(
         tenant_id=tenant_id,
         workspace_id=workspace_id,
-        payload={"tier": "wm", "task_id": "task1"},
+        payload={"tier": "wm", "task_id": "task1", "actor_user_id": "u1", "actor_role": "user"},
     ) is None
     ws = backend._ws_root(tenant_id=tenant_id, workspace_id=workspace_id)
     assert not (ws / wm["path"]).exists()

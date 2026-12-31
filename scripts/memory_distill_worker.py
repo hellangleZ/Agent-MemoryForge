@@ -4,7 +4,9 @@ import argparse
 import os
 import re
 import sys
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict
 
@@ -37,6 +39,7 @@ from agent_runtime.memory_distill.queue import (
     recover_processing_jobs,
     record_job_result,
     requeue_with_backoff,
+    heartbeat_distill_job,
 )
 from agent_runtime.product.observability import log_structured_event
 from utils.logging_config import get_logger
@@ -211,6 +214,11 @@ def _store_distilled_memories(*, base_url: str, job, result) -> Dict[str, Any]:
     client = MemoryClient(base_url).with_scope(
         tenant_id=job.tenant_id, workspace_id=job.workspace_id
     )
+    if hasattr(client, "with_actor"):
+        client = client.with_actor(actor_user_id=job.user_id, actor_role="user")
+    else:
+        client.actor_user_id = job.user_id
+        client.actor_role = "user"
 
     semantic_min_importance = _float_env("MEMORY_DISTILL_SEMANTIC_MIN_IMPORTANCE", 0.6)
     require_user_grounding = _bool_env("MEMORY_DISTILL_REQUIRE_USER_GROUNDING", True)
@@ -557,16 +565,33 @@ def main() -> int:
         llm_cfg.provider,
         llm_cfg.model,
     )
-    try:
-        recovered = recover_processing_jobs(settings=settings)
-        if recovered:
-            logger.warning("recovered %s unacked distill jobs", recovered)
-    except Exception:
-        logger.exception("distill processing queue recovery failed")
+    worker_id = os.getenv("MEMORY_DISTILL_WORKER_ID", "").strip() or f"{os.getpid()}-{uuid.uuid4().hex[:12]}"
+    last_recovery_s = time.monotonic()
+
+    def _run_recovery() -> None:
+        nonlocal last_recovery_s
+        last_recovery_s = time.monotonic()
+        try:
+            recovered = recover_processing_jobs(settings=settings, worker_id=worker_id)
+            if recovered:
+                logger.warning("recovered %s unacked distill jobs", recovered)
+        except Exception:
+            logger.exception("distill processing queue recovery failed")
+
+    _run_recovery()
 
     while True:
-        job = pop_distill_job(settings=settings, timeout_s=5)
+        try:
+            job = pop_distill_job(settings=settings, timeout_s=5, worker_id=worker_id)
+        except Exception:
+            logger.exception("distill queue poll failed")
+            time.sleep(1.0)
+            continue
         if job is None:
+            # Periodically reclaim expired leases from dead workers without
+            # touching leases held by live workers.
+            if time.monotonic() - last_recovery_s >= 30.0:
+                _run_recovery()
             if args.once:
                 return 0
             continue
@@ -590,6 +615,23 @@ def main() -> int:
             attempt=int(job.attempt),
         )
 
+        heartbeat_stop = threading.Event()
+
+        def _heartbeat_loop(job_id: str, wid: str) -> None:
+            interval = max(5.0, float(settings.worker_lease_ttl_s) / 3.0) if hasattr(settings, "worker_lease_ttl_s") else 60.0
+            while not heartbeat_stop.wait(interval):
+                try:
+                    heartbeat_distill_job(settings=settings, job_id=job_id, worker_id=wid)
+                except Exception:
+                    logger.debug("distill lease heartbeat failed", exc_info=True)
+
+        hb_thread = threading.Thread(
+            target=_heartbeat_loop,
+            args=(job.job_id, worker_id),
+            name=f"distill-heartbeat-{job.job_id[:8]}",
+            daemon=True,
+        )
+        hb_thread.start()
         try:
             messages = build_distill_messages(
                 user_id=job.user_id,
@@ -633,7 +675,7 @@ def main() -> int:
                 },
                 ok=True,
             )
-            ack_distill_job(settings=settings, job=job)
+            ack_distill_job(settings=settings, job=job, worker_id=worker_id)
             logger.info(
                 "distilled job ok job_id=%s round_id=%s", job.job_id, job.round_id
             )
@@ -679,10 +721,12 @@ def main() -> int:
                     "distill job non-retryable (auth/not-found); dead-lettering job_id=%s",
                     job.job_id,
                 )
-                dead_letter_job(settings=settings, job=job, error=err)
+                dead_letter_job(settings=settings, job=job, error=err, worker_id=worker_id)
             else:
                 time.sleep(_sleep_backoff_s(int(job.attempt)))
-                requeue_with_backoff(settings=settings, job=job, error=err)
+                requeue_with_backoff(settings=settings, job=job, error=err, worker_id=worker_id)
+        finally:
+            heartbeat_stop.set()
 
         if args.once:
             return 0

@@ -32,11 +32,38 @@ def workspace_root(*, tenant_id: str, workspace_id: str) -> Path:
     return default_file_root() / f"t_{t}__ws_{ws}"
 
 
+def safe_path_part(value: str, *, fallback: str = "item", prefix_len: int = 40) -> str:
+    """Readable, collision-resistant directory/file component for one path segment."""
+    text = str(value or "").strip()
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+    prefix = _SCOPE_RE.sub("_", text)[:prefix_len].strip("._-") or fallback
+    return f"{prefix}--{digest}"
+
+
+def validate_private_id(value: str, *, field_name: str) -> str:
+    """Validate an opaque user-supplied conversation or task identifier."""
+    text = str(value or "").strip()
+    if (
+        not text
+        or len(text) > 200
+        or text in {".", ".."}
+        or any(ch in text for ch in ("/", "\\", "\x00", "\r", "\n"))
+    ):
+        raise ValueError(f"Invalid {field_name}")
+    return text
+
+
 def safe_workspace_path(
     *, root: Path, relative_path: str, require_md: bool = True
 ) -> Path:
     rel = (relative_path or "").strip().lstrip("/").replace("\\", "/")
-    if not rel or rel.startswith("../") or "/../" in rel:
+    if (
+        not rel
+        or rel == ".."
+        or rel.startswith("../")
+        or rel.endswith("/..")
+        or "/../" in rel
+    ):
         raise ValueError("Invalid path")
     if require_md and not rel.lower().endswith(".md"):
         raise ValueError("Only .md files are allowed")

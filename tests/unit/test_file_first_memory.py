@@ -303,11 +303,21 @@ def test_canonical_write_read_wm_and_preferences(tmp_path, monkeypatch) -> None:
             "tier": "wm",
             "scope": "user",
             "task_id": "task_1",
+            "user_id": "u1",
+            "actor_user_id": "u1",
+            "actor_role": "user",
             "state": {"a": 1},
         },
     )
     wm = orch.read_memory(
-        tenant_id="t1", workspace_id="ws1", payload={"tier": "wm", "task_id": "task_1"}
+        tenant_id="t1",
+        workspace_id="ws1",
+        payload={
+            "tier": "wm",
+            "task_id": "task_1",
+            "actor_user_id": "u1",
+            "actor_role": "user",
+        },
     )
     assert wm == {"a": 1}
 
@@ -318,6 +328,8 @@ def test_canonical_write_read_wm_and_preferences(tmp_path, monkeypatch) -> None:
             "tier": "preferences",
             "scope": "user",
             "user_id": "u1",
+            "actor_user_id": "u1",
+            "actor_role": "user",
             "key": "preferred_name",
             "value": "Ralph",
         },
@@ -325,22 +337,31 @@ def test_canonical_write_read_wm_and_preferences(tmp_path, monkeypatch) -> None:
     pref = orch.read_memory(
         tenant_id="t1",
         workspace_id="ws1",
-        payload={"tier": "preferences", "user_id": "u1", "key": "preferred_name"},
+        payload={
+            "tier": "preferences",
+            "user_id": "u1",
+            "key": "preferred_name",
+            "actor_user_id": "u1",
+            "actor_role": "user",
+        },
     )
     assert pref == "Ralph"
     from agent_memory_service.file_first.paths import workspace_root
 
-    assert (
-        workspace_root(tenant_id="t1", workspace_id="ws1")
-        / "preferences"
-        / "u1"
-        / "preferred_name.md"
-    ).exists()
+    pref_root = workspace_root(tenant_id="t1", workspace_id="ws1") / "preferences"
+    pref_files = list(pref_root.rglob("preferred_name*.md")) or list(pref_root.rglob("*.md"))
+    assert len(pref_files) == 1
+    assert pref_files[0].parent.name.startswith("u1--")
 
     all_prefs = orch.read_memory(
         tenant_id="t1",
         workspace_id="ws1",
-        payload={"tier": "preferences", "user_id": "u1"},
+        payload={
+            "tier": "preferences",
+            "user_id": "u1",
+            "actor_user_id": "u1",
+            "actor_role": "user",
+        },
     )
     assert all_prefs == {"preferred_name": "Ralph"}
 
@@ -364,6 +385,8 @@ def test_private_memory_is_filtered_by_actor(tmp_path, monkeypatch) -> None:
             "tier": "preferences",
             "scope": "user",
             "user_id": "alice",
+            "actor_user_id": "alice",
+            "actor_role": "user",
             "key": "timezone",
             "value": "Asia/Shanghai",
         },
@@ -376,6 +399,8 @@ def test_private_memory_is_filtered_by_actor(tmp_path, monkeypatch) -> None:
             "scope": "user",
             "conversation_id": "conv_alice",
             "content": "Alice private conversation summary",
+            "actor_user_id": "alice",
+            "actor_role": "user",
             "metadata": {
                 "user_id": "alice",
                 "conversation_id": "conv_alice",
@@ -390,6 +415,8 @@ def test_private_memory_is_filtered_by_actor(tmp_path, monkeypatch) -> None:
             "tier": "wm",
             "scope": "user",
             "task_id": "task_alice",
+            "actor_user_id": "alice",
+            "actor_role": "user",
             "metadata": {
                 "user_id": "alice",
                 "task_id": "task_alice",
@@ -426,9 +453,20 @@ def test_private_memory_is_filtered_by_actor(tmp_path, monkeypatch) -> None:
         orch.read_memory(
             tenant_id=tenant_id,
             workspace_id=workspace_id,
-            payload={"tier": "wm", "task_id": "task_alice", **bob},
+            payload={
+                "tier": "wm",
+                "task_id": "task_alice",
+                "user_id": "alice",
+                **bob,
+            },
         )
     assert wm_read.value.status_code == 403
+    # Bob reading an identical task_id resolves only Bob's own namespace.
+    assert orch.read_memory(
+        tenant_id=tenant_id,
+        workspace_id=workspace_id,
+        payload={"tier": "wm", "task_id": "task_alice", **bob},
+    ) is None
 
     alice = {"actor_user_id": "alice", "actor_role": "user"}
     assert orch.get_memory(
@@ -446,7 +484,8 @@ def test_private_memory_is_filtered_by_actor(tmp_path, monkeypatch) -> None:
         workspace_id=workspace_id,
         payload={"tier": "wm", "task_id": "task_alice", **alice},
     ) == {"a": 1}
-    assert wm["path"] == "wm/task_alice.md"
+    assert wm["path"].startswith("wm/")
+    assert wm["path"] != "wm/task_alice.md"
 
 
 @pytest.mark.unit

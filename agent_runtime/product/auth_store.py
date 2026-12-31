@@ -5,6 +5,7 @@ import hmac
 import os
 import secrets
 import sqlite3
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -116,6 +117,7 @@ class InMemoryAuthStore:
         self._users_by_username: Dict[str, UserRecord] = {}
         self._refresh_by_hash: Dict[str, RefreshRecord] = {}
         self._family_revoked: Dict[str, bool] = {}
+        self._refresh_lock = threading.Lock()
 
     def create_user(
         self, *, username: str, password: str, tenant_id: str, role: Optional[str] = None
@@ -228,6 +230,10 @@ class InMemoryAuthStore:
                 rec.revoked = True
 
     def validate_and_rotate_refresh(self, refresh_token: str) -> RefreshRecord:
+        with self._refresh_lock:
+            return self._validate_and_rotate_refresh_locked(refresh_token)
+
+    def _validate_and_rotate_refresh_locked(self, refresh_token: str) -> RefreshRecord:
         token_hash = hash_refresh_token(refresh_token)
         rec = self._refresh_by_hash.get(token_hash)
         if not rec:
@@ -259,7 +265,7 @@ class SQLiteAuthStore:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._db_path)
+        conn = sqlite3.connect(self._db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
@@ -487,12 +493,18 @@ class SQLiteAuthStore:
 
     def validate_and_rotate_refresh(self, refresh_token: str) -> RefreshRecord:
         token_hash = hash_refresh_token(refresh_token)
-        with self._connect() as conn:
+        # Use an explicit IMMEDIATE transaction so the read-check-revoke sequence
+        # cannot interleave with another process/worker rotating the same token.
+        conn = sqlite3.connect(self._db_path, timeout=30, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT family_id, token_hash, username, tenant_id, revoked, issued_at, expires_at FROM portal_refresh_tokens WHERE token_hash=?",
                 (token_hash,),
             ).fetchone()
             if not row:
+                conn.execute("ROLLBACK")
                 raise ValueError("invalid refresh token")
 
             fam = conn.execute(
@@ -500,6 +512,7 @@ class SQLiteAuthStore:
                 (row["family_id"],),
             ).fetchone()
             if fam and int(fam["revoked"]) == 1:
+                conn.execute("ROLLBACK")
                 raise ValueError("refresh token family revoked")
 
             if int(row["expires_at"]) <= _now_ts():
@@ -507,10 +520,13 @@ class SQLiteAuthStore:
                     "UPDATE portal_refresh_tokens SET revoked=1 WHERE token_hash=?",
                     (token_hash,),
                 )
+                conn.execute("COMMIT")
                 raise ValueError("refresh token expired")
 
             if int(row["revoked"]) == 1:
-                # Reuse detected.
+                # Reuse detected: persist family revocation before raising so
+                # the rollback-on-exception behavior of `with conn:` cannot
+                # silently undo the revocation.
                 conn.execute(
                     "INSERT OR REPLACE INTO portal_refresh_families(family_id, revoked) VALUES (?,1)",
                     (row["family_id"],),
@@ -519,12 +535,26 @@ class SQLiteAuthStore:
                     "UPDATE portal_refresh_tokens SET revoked=1 WHERE family_id=?",
                     (row["family_id"],),
                 )
+                conn.execute("COMMIT")
                 raise ValueError("refresh token reuse detected")
 
-            conn.execute(
-                "UPDATE portal_refresh_tokens SET revoked=1 WHERE token_hash=?",
+            cur = conn.execute(
+                "UPDATE portal_refresh_tokens SET revoked=1 WHERE token_hash=? AND revoked=0",
                 (token_hash,),
             )
+            if int(cur.rowcount or 0) != 1:
+                conn.execute("ROLLBACK")
+                raise ValueError("refresh token already rotated")
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+            raise
+        finally:
+            conn.close()
 
         return RefreshRecord(
             family_id=str(row["family_id"]),

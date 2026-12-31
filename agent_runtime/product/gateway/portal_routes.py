@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+import functools
 import io
 import json
 import os
@@ -67,6 +68,7 @@ from agent_runtime.product.gateway.portal_helpers import (
     _workspace_record_for_tenant,
     _obs_store,
     _role_for_me,
+    _portal_config_lock,
     _usage_store,
 )
 from agent_runtime.product.gateway.models import (
@@ -87,6 +89,15 @@ from agent_runtime.product.gateway.models import (
 
 router = APIRouter(prefix="/portal/v1", tags=["portal"])
 logger = get_logger(__name__)
+
+
+def _portal_config_transaction(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _portal_config_lock():
+            return fn(*args, **kwargs)
+
+    return wrapper
 
 
 def _has_workspace_mcp_connection_config(mcp: Dict[str, Any]) -> bool:
@@ -495,7 +506,9 @@ def portal_list_tools(
     refresh: bool = False,
 ) -> Dict[str, Any]:
     me = _me_from_access_token(token)
-    _assert_workspace_access(me, workspace_id, write=bool(refresh), allow_owner_write=True)
+    # GET /tools?refresh=true only refreshes the read-side discovery cache, not
+    # shared workspace configuration, so read access is sufficient.
+    _assert_workspace_access(me, workspace_id, write=False)
     cache_key = _workspace_mcp_cache_key(me.tenant_id, workspace_id)
     cached = _tools_cache_entry(cache_key)
     if not refresh:
@@ -579,6 +592,7 @@ def portal_list_agents(
 
 
 @router.post("/agents")
+@_portal_config_transaction
 def portal_upsert_agent(
     req: PortalAgentUpsertRequest,
     token: str = Depends(_bearer_token_from_headers),
@@ -592,9 +606,7 @@ def portal_upsert_agent(
             detail="workspace_id in request body must match x-workspace-id",
         )
     cfg = _load_portal_config()
-    _assert_workspace_access(
-        me, target_workspace, cfg=cfg, write=True, allow_owner_write=True
-    )
+    _assert_workspace_access(me, target_workspace, cfg=cfg, write=True)
     agent_id = (req.id or "").strip()
     if not agent_id:
         raise HTTPException(status_code=400, detail="agent id is required")
@@ -629,13 +641,14 @@ def portal_upsert_agent(
 
 
 @router.delete("/agents/{agent_id}")
+@_portal_config_transaction
 def portal_delete_agent(
     agent_id: str,
     token: str = Depends(_bearer_token_from_headers),
     workspace_id: str = Depends(_require_workspace_id),
 ) -> Dict[str, Any]:
     me = _me_from_access_token(token)
-    _assert_workspace_access(me, workspace_id, write=True, allow_owner_write=True)
+    _assert_workspace_access(me, workspace_id, write=True)
     cfg = _load_portal_config()
     removed = _delete_custom_agent(
         cfg, tenant_id=me.tenant_id, workspace_id=workspace_id, agent_id=agent_id
@@ -723,13 +736,14 @@ def portal_get_tool_policy(
 
 
 @router.post("/tools/policy")
+@_portal_config_transaction
 def portal_set_tool_policy(
     req: ToolPolicyRequest,
     token: str = Depends(_bearer_token_from_headers),
     workspace_id: str = Depends(_require_workspace_id),
 ) -> Dict[str, Any]:
     me = _me_from_access_token(token)
-    _assert_workspace_access(me, workspace_id, write=True, allow_owner_write=True)
+    _assert_workspace_access(me, workspace_id, write=True)
     cfg = _load_portal_config()
     policy = {
         "allowlist": list(req.allowlist or []),
@@ -792,6 +806,7 @@ def portal_get_workspace_secrets(
 
 
 @router.post("/workspace/secrets")
+@_portal_config_transaction
 def portal_set_workspace_secrets(
     req: WorkspaceSecretsRequest,
     token: str = Depends(_bearer_token_from_headers),
@@ -799,7 +814,7 @@ def portal_set_workspace_secrets(
 ) -> Dict[str, Any]:
     me = _me_from_access_token(token)
     cfg = _load_portal_config()
-    _assert_workspace_access(me, workspace_id, write=True, allow_owner_write=True)
+    _assert_workspace_access(me, workspace_id, write=True)
     configured = _save_workspace_mcp_secrets_for_tenant(
         cfg,
         tenant_id=me.tenant_id,
@@ -823,6 +838,7 @@ def portal_set_workspace_secrets(
 
 
 @router.post("/workspace/config")
+@_portal_config_transaction
 def portal_set_workspace_config(
     req: WorkspaceConfigRequest,
     token: str = Depends(_bearer_token_from_headers),
@@ -830,7 +846,7 @@ def portal_set_workspace_config(
 ) -> Dict[str, Any]:
     me = _me_from_access_token(token)
     cfg = _load_portal_config()
-    _assert_workspace_access(me, workspace_id, write=True, allow_owner_write=True)
+    _assert_workspace_access(me, workspace_id, write=True)
     mcp_obj = req.mcp if isinstance(req.mcp, dict) else {}
     entry: Dict[str, Any] = {
         "mcp_servers_json": req.mcp_servers_json
@@ -887,7 +903,7 @@ def portal_apply_workspace_config(
 ) -> Dict[str, Any]:
     me = _me_from_access_token(token)
     cfg = _load_portal_config()
-    _assert_workspace_access(me, workspace_id, cfg=cfg, write=True, allow_owner_write=True)
+    _assert_workspace_access(me, workspace_id, cfg=cfg, write=True)
     clients = _build_mcp_clients_from_workspace_config(
         workspace_id, tenant_id=me.tenant_id
     )
@@ -917,7 +933,7 @@ def portal_memory_read(
         requested_url=req.memory_url,
     )
 
-    if str(req.tier or "").strip().lower() == "preferences":
+    if str(req.tier or "").strip().lower() in {"preferences", "stm", "wm"}:
         requested_user = str(req.user_id or "").strip()
         if requested_user and requested_user != me.sub and ctx.get("role") != "admin":
             raise HTTPException(status_code=403, detail="preference user scope denied")
@@ -975,7 +991,7 @@ def portal_memory_index_rebuild(
 ) -> Dict[str, Any]:
     cfg = get_config()
     me = _me_from_access_token(token)
-    _assert_workspace_access(me, workspace_id, write=True, allow_owner_write=True)
+    _assert_workspace_access(me, workspace_id, write=True)
     base_url = _resolve_memory_service_url(
         configured_url=cfg.memory_service_url,
         requested_url=req.memory_url if req else None,
@@ -1338,6 +1354,7 @@ def portal_get_workspace(
 
 
 @router.delete("/workspaces/{workspace_id}")
+@_portal_config_transaction
 def portal_delete_workspace(
     workspace_id: str,
     me: Any = Depends(_require_admin),
@@ -1367,6 +1384,7 @@ def portal_list_workspace_members(
 
 
 @router.post("/workspaces/{workspace_id}/members")
+@_portal_config_transaction
 def portal_add_workspace_member(
     workspace_id: str,
     req: WorkspaceMemberRequest,
@@ -1406,6 +1424,7 @@ def portal_add_workspace_member(
 
 
 @router.delete("/workspaces/{workspace_id}/members/{user_id}")
+@_portal_config_transaction
 def portal_delete_workspace_member(
     workspace_id: str,
     user_id: str,
@@ -1616,6 +1635,7 @@ def portal_reset_admin_user_password(
 
 
 @router.delete("/admin/users/{username}")
+@_portal_config_transaction
 def portal_delete_admin_user(
     username: str,
     me: Any = Depends(_require_admin),

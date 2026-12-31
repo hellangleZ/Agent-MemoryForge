@@ -1002,6 +1002,20 @@ Private tiers require actor checks:
 - ordinary users can access their own `preferences`, `stm`, and `wm`
 - admin/system/service actors can access private tiers for operational flows
 - `semantic` and `graph` are shared workspace knowledge
+- callers that omit `actor_role` are treated as least-privilege `user`, never `system`
+- gateway chat history and STM/WM paths are scoped per `user_id`; legacy unscoped
+  records are only readable when their `user_id` metadata matches the caller
+- workspace configuration, secrets, MCP apply, tool policy, agents, and index
+  rebuild writes require workspace owner/admin or platform admin, including on
+  `ws_default`
+
+### Authentication And Rate Limiting
+
+`LoginRateLimitMiddleware` keys limits by `request.client.host` by default and
+ignores client-supplied `X-Forwarded-For`. Behind a reverse proxy, set
+`LOGIN_RATE_LIMIT_TRUSTED_PROXIES` to the proxy's IP/CIDR list so XFF from trusted
+proxies is honored (walking the XFF chain from right to left past trusted hops).
+`docker-compose.prod.yml` sets this for private Docker networks.
 
 ### Secrets
 

@@ -38,10 +38,12 @@ def test_wm_state_with_non_json_value_is_serializable(tmp_path, monkeypatch):
     res = b.write_memory(
         tenant_id="t", workspace_id="w",
         payload={"tier": "wm", "scope": "user",
+                 "actor_user_id": "u1", "actor_role": "user",
                  "metadata": {"task_id": "task1", "user_id": "u1",
                                 "state": {"when": datetime.datetime(2026, 1, 1)}}},
     )
-    assert res["path"] == "wm/task1.md"
+    assert res["path"].startswith("wm/")
+    assert res["path"] != "wm/task1.md"
 
 
 def test_search_index_not_stale_matches_auto_rebuild_rule(tmp_path, monkeypatch):

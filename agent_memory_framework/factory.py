@@ -110,7 +110,12 @@ def build_agent_from_config(
     conversation_id = overrides.conversation_id or f"conv_{uuid.uuid4().hex}"
     trace_id = overrides.trace_id or os.getenv("TRACE_ID")
 
-    memory_client = MemoryClient(base_url=memory_service_url)
+    memory_client = MemoryClient(
+        base_url=memory_service_url,
+        actor_user_id=str(user_id),
+        actor_role="user",
+        shared_pool=True,
+    )
 
     # LLMProvider: config first (instance), then provider selection (config/env),
     # then env detection. Never default to Azure if nothing is configured.

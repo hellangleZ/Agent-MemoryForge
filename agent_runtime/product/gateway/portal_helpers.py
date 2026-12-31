@@ -11,8 +11,10 @@ import json
 import os
 import re
 import shutil
+import threading
 import tempfile
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -123,18 +125,28 @@ class PortalCustomAgent(DemoAgent):
 
 
 def _safe_scope_fragment(value: str) -> str:
+    raw = str(value or "")
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
     out = []
-    for ch in str(value):
+    for ch in raw:
         if ch.isalnum() or ch in {"-", "_", "."}:
             out.append(ch)
         else:
             out.append("_")
-    return "".join(out)[:128] or "unknown"
+    prefix = "".join(out)[:96].strip("._") or "unknown"
+    return f"{prefix}--{digest}"
 
 
 def _full_chain_manager_for_ctx(ctx: Dict[str, str]) -> FullChainManager:
-    tenant = _safe_scope_fragment(ctx.get("tenant_id", "unknown"))
-    workspace = _safe_scope_fragment(ctx.get("workspace_id", "unknown"))
+    def _slug(value: str) -> str:
+        out = [
+            ch if (ch.isalnum() or ch in {"-", "_", "."}) else "_"
+            for ch in str(value or "")
+        ]
+        return "".join(out)[:128] or "unknown"
+
+    tenant = _slug(ctx.get("tenant_id", "unknown"))
+    workspace = _slug(ctx.get("workspace_id", "unknown"))
     scope = f"t_{tenant}__ws_{workspace}"
     return FullChainManager(
         repo_root=_REPO_ROOT,
@@ -395,7 +407,6 @@ def _assert_workspace_access(
     *,
     cfg: Optional[Dict[str, Any]] = None,
     write: bool = False,
-    allow_owner_write: bool = False,
 ) -> Dict[str, Any]:
     workspace = str(workspace_id or "").strip()
     if not workspace:
@@ -420,7 +431,7 @@ def _assert_workspace_access(
             "member_role": member_role or "admin",
         }
 
-    if workspace == _DEFAULT_WORKSPACE_ID and (not write or allow_owner_write):
+    if workspace == _DEFAULT_WORKSPACE_ID and not write:
         return {
             "tenant_id": me.tenant_id,
             "workspace_id": workspace,
@@ -428,6 +439,8 @@ def _assert_workspace_access(
             "role": role,
             "member_role": member_role or "owner",
         }
+    if workspace == _DEFAULT_WORKSPACE_ID and write and member_role is None:
+        raise HTTPException(status_code=403, detail="workspace owner required")
 
     if member_role is None:
         has_workspace_registry = bool(
@@ -531,6 +544,27 @@ def _audit_full_chain(
     )
 
 
+_BASE_MEMORY_CLIENTS: Dict[tuple, Any] = {}
+_BASE_MEMORY_CLIENTS_LOCK = threading.Lock()
+
+
+def _base_memory_client(base_url: str, *, api_key: Optional[str] = None):
+    from agent_memory_lib import MemoryClient as _RealMemoryClient
+    from agent_runtime.product import agent_gateway as _gateway
+
+    factory = _gateway.MemoryClient
+    if factory is not _RealMemoryClient:
+        return factory(base_url, shared_pool=True)
+
+    key = (str(base_url), api_key)
+    with _BASE_MEMORY_CLIENTS_LOCK:
+        client = _BASE_MEMORY_CLIENTS.get(key)
+        if client is None:
+            client = _gateway.MemoryClient(base_url, shared_pool=True, api_key=api_key)
+            _BASE_MEMORY_CLIENTS[key] = client
+        return client
+
+
 def _scoped_memory_client(
     *,
     base_url: str,
@@ -539,9 +573,7 @@ def _scoped_memory_client(
     actor_user_id: Optional[str] = None,
     actor_role: Optional[str] = None,
 ):
-    from agent_runtime.product import agent_gateway as _gateway
-
-    client = _gateway.MemoryClient(base_url, shared_pool=True).with_scope(
+    client = _base_memory_client(base_url).with_scope(
         tenant_id=tenant_id, workspace_id=workspace_id
     )
     if actor_user_id:
@@ -568,13 +600,42 @@ def _load_portal_config() -> Dict[str, Any]:
         return {}
 
 
+_PORTAL_CONFIG_LOCAL_LOCK = threading.RLock()
+_PORTAL_CONFIG_TLS = threading.local()
+
+
+@contextmanager
+def _portal_config_lock():
+    """Re-entrant (thread and process) lock for portal config transactions."""
+    with _PORTAL_CONFIG_LOCAL_LOCK:
+        stack = getattr(_PORTAL_CONFIG_TLS, "stack", None)
+        if stack is None:
+            stack = []
+            _PORTAL_CONFIG_TLS.stack = stack
+        opened = None
+        if not stack:
+            path = _portal_config_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = path.with_suffix(path.suffix + ".lock")
+            opened = lock_path.open("a+", encoding="utf-8")
+            fcntl.flock(opened.fileno(), fcntl.LOCK_EX)
+        stack.append(opened)
+        try:
+            yield
+        finally:
+            stack.pop()
+            if opened is not None:
+                try:
+                    fcntl.flock(opened.fileno(), fcntl.LOCK_UN)
+                finally:
+                    opened.close()
+
+
 def _save_portal_config(cfg: Dict[str, Any]) -> None:
     path = _portal_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
-    lock_path = path.with_suffix(path.suffix + ".lock")
-    with lock_path.open("a+", encoding="utf-8") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    with _portal_config_lock():
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{path.name}.",
             suffix=".tmp",
@@ -590,7 +651,6 @@ def _save_portal_config(cfg: Dict[str, Any]) -> None:
         finally:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def _custom_agents_for_tenant(
@@ -1115,7 +1175,11 @@ def _neo4j_health(cfg) -> Dict[str, Any]:
 
 
 def _workspace_mcp_cache_key(tenant_id: str, workspace_id: str) -> str:
-    return f"{_safe_scope_fragment(tenant_id)}:{_safe_scope_fragment(workspace_id)}"
+    raw_t = str(tenant_id or "").encode("utf-8")
+    raw_w = str(workspace_id or "").encode("utf-8")
+    t_hash = hashlib.sha256(raw_t).hexdigest()[:16]
+    w_hash = hashlib.sha256(raw_w).hexdigest()[:16]
+    return f"{_safe_scope_fragment(tenant_id)[:40]}:{t_hash}:{w_hash}"
 
 
 def _tenant_mapping(cfg: Dict[str, Any], key: str, tenant_id: str) -> Dict[str, Any]:

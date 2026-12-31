@@ -36,6 +36,19 @@ class _FakeRedis:
         self.sets = {}
         self.lists = {}
         self.values = {}
+        self.expiries = {}
+
+    def get(self, key):
+        return self.values.get(key)
+
+    def delete(self, key):
+        self.values.pop(key, None)
+
+    def exists(self, key):
+        return 1 if key in self.values else 0
+
+    def smembers(self, key):
+        return set(self.sets.get(key, set()))
 
     def sismember(self, key, value):
         return value in self.sets.get(key, set())
@@ -44,10 +57,11 @@ class _FakeRedis:
         self.sets.setdefault(key, set()).add(value)
 
     def expire(self, key, ttl):
+        self.expiries[key] = ttl
         return None
 
-    def rpush(self, key, value):
-        self.lists.setdefault(key, []).append(value)
+    def rpush(self, key, *values):
+        self.lists.setdefault(key, []).extend(values)
 
     def brpoplpush(self, source, destination, timeout=0):
         items = self.lists.get(source, [])
@@ -81,8 +95,11 @@ class _FakeRedis:
             return None
         return key, items.pop(0)
 
-    def set(self, key, value, ex=None):
+    def set(self, key, value, ex=None, nx=False):
+        if nx and key in self.values:
+            return None
         self.values[key] = value
+        return True
 
     def pipeline(self, transaction=True):
         return _FakePipeline(self)
@@ -101,11 +118,26 @@ class _FakeRedis:
             self.rpush(queue_key, payload)
             return 1
         if "LREM" in script and "RPUSH" in script:
-            processing_key, dest_key = keys
-            raw, payload = args
+            processing_key, dest_key = keys[0], keys[1]
+            raw, payload = args[0], args[1]
+            if len(keys) >= 3:
+                lease_key, wid = keys[2], args[2]
+                removed = self.lrem(processing_key, 1, raw)
+                if removed:
+                    self.rpush(dest_key, payload)
+                    if self.values.get(lease_key) == wid:
+                        self.delete(lease_key)
+                return removed
             removed = self.lrem(processing_key, 1, raw)
             if removed:
                 self.rpush(dest_key, payload)
+            return removed
+        if "LREM" in script and len(keys) == 2:
+            processing_key, lease_key = keys
+            raw, wid = args
+            removed = self.lrem(processing_key, 1, raw)
+            if self.values.get(lease_key) == wid:
+                self.delete(lease_key)
             return removed
         raise AssertionError("unsupported fake Redis script")
 
@@ -174,9 +206,9 @@ def test_enqueue_and_pop_distill_job(monkeypatch):
     result = distill_queue.enqueue_distill_job(settings=settings, job=job)
     assert result["status"] == "queued"
 
-    popped = distill_queue.pop_distill_job(settings=settings, timeout_s=0)
+    popped = distill_queue.pop_distill_job(settings=settings, timeout_s=0, worker_id="w1")
     assert popped.job_id == job.job_id
-    assert client.lists[f"{settings.queue_key}:processing"]
+    assert client.lists[distill_queue._worker_processing_key(settings, "w1")]
 
 
 def test_pop_distill_job_returns_none_on_idle_timeout(monkeypatch):
@@ -237,12 +269,16 @@ def test_recover_processing_jobs_requeues_unacked_job(monkeypatch):
     )
 
     distill_queue.enqueue_distill_job(settings=settings, job=job)
-    popped = distill_queue.pop_distill_job(settings=settings, timeout_s=0)
+    popped = distill_queue.pop_distill_job(settings=settings, timeout_s=0, worker_id="w1")
     assert popped.job_id == job.job_id
 
-    recovered = distill_queue.recover_processing_jobs(settings=settings)
+    # Another live worker must NOT recover w1's leased job.
+    assert distill_queue.recover_processing_jobs(settings=settings, worker_id="w2") == 0
+    # Simulate worker crash (lease key expires/disappears) -> another worker recovers.
+    client.delete(distill_queue._job_lease_key(settings, job.job_id))
+    recovered = distill_queue.recover_processing_jobs(settings=settings, worker_id="w1")
     assert recovered == 1
-    popped_again = distill_queue.pop_distill_job(settings=settings, timeout_s=0)
+    popped_again = distill_queue.pop_distill_job(settings=settings, timeout_s=0, worker_id="w1")
     assert popped_again.job_id == job.job_id
 
 
@@ -264,9 +300,9 @@ def test_ack_distill_job_removes_processing_payload(monkeypatch):
     )
 
     distill_queue.enqueue_distill_job(settings=settings, job=job)
-    popped = distill_queue.pop_distill_job(settings=settings, timeout_s=0)
-    assert distill_queue.ack_distill_job(settings=settings, job=popped) == 1
-    assert client.lists.get(f"{settings.queue_key}:processing") == []
+    popped = distill_queue.pop_distill_job(settings=settings, timeout_s=0, worker_id="w1")
+    assert distill_queue.ack_distill_job(settings=settings, job=popped, worker_id="w1") == 1
+    assert client.lists.get(distill_queue._worker_processing_key(settings, "w1")) == []
 
 
 def test_requeue_with_backoff_dlq(monkeypatch):
@@ -285,8 +321,16 @@ def test_requeue_with_backoff_dlq(monkeypatch):
         last_user="hi",
         assistant_answer="ok",
     )
-    job = dataclasses.replace(job, attempt=settings.max_attempts)
-    distill_queue.requeue_with_backoff(settings=settings, job=job, error="boom")
+    distill_queue.enqueue_distill_job(settings=settings, job=job)
+    popped = distill_queue.pop_distill_job(settings=settings, timeout_s=0, worker_id="w1")
+    job = dataclasses.replace(popped, attempt=settings.max_attempts - 1)
+    client.lrem(
+        distill_queue._worker_processing_key(settings, "w1"),
+        0,
+        popped.to_json().encode("utf-8"),
+    )
+    client.rpush(distill_queue._worker_processing_key(settings, "w1"), job.to_json().encode("utf-8"))
+    distill_queue.requeue_with_backoff(settings=settings, job=job, error="boom", worker_id="w1")
     dlq_key = f"{settings.queue_key}:dlq".encode("utf-8")
     assert dlq_key in client.lists
 

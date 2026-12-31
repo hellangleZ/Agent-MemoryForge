@@ -197,7 +197,6 @@ def test_workspace_owner_can_apply_mcp_but_plain_member_cannot(monkeypatch):
         "ws_private",
         cfg=cfg,
         write=True,
-        allow_owner_write=True,
     )
     assert owner_ctx["member_role"] == "owner"
 
@@ -207,7 +206,6 @@ def test_workspace_owner_can_apply_mcp_but_plain_member_cannot(monkeypatch):
             "ws_private",
             cfg=cfg,
             write=True,
-            allow_owner_write=True,
         )
     assert exc.value.status_code == 403
 

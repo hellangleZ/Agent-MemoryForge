@@ -22,6 +22,7 @@ class MemoryDistillSettings:
     job_result_prefix: str = "am:distill:job:"
     job_result_ttl_s: int = 7 * 24 * 3600
     max_attempts: int = 5
+    worker_lease_ttl_s: int = 900
 
     # Retry tuning for LLM rate limits
     llm_max_attempts: int = 8
@@ -83,6 +84,9 @@ class MemoryDistillSettings:
             ),
             job_result_ttl_s=_int("MEMORY_DISTILL_JOB_RESULT_TTL_S", cls.job_result_ttl_s),
             max_attempts=_int("MEMORY_DISTILL_MAX_ATTEMPTS", cls.max_attempts),
+            worker_lease_ttl_s=max(
+                30, _int("MEMORY_DISTILL_WORKER_LEASE_TTL_S", cls.worker_lease_ttl_s)
+            ),
 
             llm_max_attempts=_int(
                 "MEMORY_DISTILL_LLM_MAX_ATTEMPTS",

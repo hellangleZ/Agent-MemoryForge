@@ -96,6 +96,31 @@ class RedisConversationStore:
             metadata=dict(payload.get("metadata") or {}),
         )
 
+    def get_for_user(
+        self, conversation_id: str, *, user_id: str
+    ) -> Optional[ConversationRecord]:
+        rec = self.get(conversation_id)
+        return self._check_owner(rec, user_id)
+
+    def get_recent_for_user(
+        self, conversation_id: str, *, user_id: str, max_messages: int
+    ) -> Optional[ConversationRecord]:
+        rec = self.get_recent(conversation_id, max_messages=max_messages)
+        return self._check_owner(rec, user_id)
+
+    @staticmethod
+    def _check_owner(
+        rec: Optional[ConversationRecord], user_id: str
+    ) -> Optional[ConversationRecord]:
+        if rec is None:
+            return None
+        # Fail closed: legacy records with an unknown owner must not be readable
+        # or writable by an arbitrary caller.
+        owner = str(rec.user_id or "").strip()
+        if not owner or not str(user_id or "").strip() or owner != str(user_id):
+            return None
+        return rec
+
     def get_recent(
         self, conversation_id: str, *, max_messages: int
     ) -> Optional[ConversationRecord]:
@@ -130,22 +155,42 @@ class RedisConversationStore:
         if self._supports_incremental():
             msg_key = self._messages_key(conversation_id)
             meta_key = self._meta_key(conversation_id)
+            incoming = [m for m in (messages or []) if isinstance(m, dict)]
+            # The caller passes persisted tail + new messages. Match the longest
+            # suffix of the stored tail against a prefix of `incoming` so we
+            # append only genuinely new messages even when context is windowed.
             existing_len = int(self._redis.llen(msg_key) or 0)
-            if existing_len > len(messages):
+            overlap = 0
+            if existing_len > 0 and incoming:
+                probe_size = min(existing_len, len(incoming), 200)
+                tail_raw = self._redis.lrange(msg_key, -probe_size, -1) or []
+                tail_items = []
+                for raw in tail_raw:
+                    try:
+                        decoded = json.loads(self._decode(raw))
+                    except Exception:
+                        tail_items = []
+                        break
+                    if isinstance(decoded, dict):
+                        tail_items.append(decoded)
+                else:
+                    limit = min(len(tail_items), len(incoming))
+                    for size in range(limit, 0, -1):
+                        if tail_items[-size:] == incoming[:size]:
+                            overlap = size
+                            break
+
+            if existing_len > 0 and incoming and overlap == 0:
+                # Caller supplied a replacement history unrelated to stored tail.
                 self._redis.delete(msg_key)
-                existing_len = 0
-            if existing_len == 0:
-                to_append = list(messages)
+                to_append = list(incoming)
             else:
-                to_append = list(messages[existing_len:])
+                to_append = list(incoming[overlap:])
+
             if to_append:
                 self._redis.rpush(
                     msg_key,
-                    *[
-                        json.dumps(m, ensure_ascii=False)
-                        for m in to_append
-                        if isinstance(m, dict)
-                    ],
+                    *[json.dumps(m, ensure_ascii=False) for m in to_append],
                 )
             self._redis.hset(
                 meta_key,

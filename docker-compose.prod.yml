@@ -105,6 +105,7 @@ services:
       - "${GATEWAY_UVICORN_WORKERS:-2}"
     environment:
       - APP_ENV=production
+      - AUTH_COOKIE_SECURE=${AUTH_COOKIE_SECURE:-1}
       - MEMORY_SERVICE_URL=http://memory:8001
       - AGENT_MEMORY_SERVICE_API_KEY=${AGENT_MEMORY_SERVICE_API_KEY:?set AGENT_MEMORY_SERVICE_API_KEY in .env}
       - REDIS_HOST=redis
@@ -141,6 +142,7 @@ services:
       - AUTH_JWT_SECRET=${AUTH_JWT_SECRET:?set AUTH_JWT_SECRET in .env}
       - AUTH_REFRESH_TOKEN_HASH_SECRET=${AUTH_REFRESH_TOKEN_HASH_SECRET:?set AUTH_REFRESH_TOKEN_HASH_SECRET in .env}
       - PORTAL_SECRETS_KEY=${PORTAL_SECRETS_KEY:?set PORTAL_SECRETS_KEY in .env}
+      - LOGIN_RATE_LIMIT_TRUSTED_PROXIES=${LOGIN_RATE_LIMIT_TRUSTED_PROXIES:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}
       # Strongly recommended: keep control plane disabled in prod.
       - FULL_CHAIN_CONTROL_ENABLED=0
     volumes:
@@ -203,6 +205,8 @@ services:
   # For real production, prefer managing certificates via your infra.
   caddy:
     image: caddy:2
+    environment:
+      - CADDY_SITE_ADDRESS=${CADDY_SITE_ADDRESS:-localhost}
     ports:
       - "80:80"
       - "443:443"

@@ -110,6 +110,29 @@ def _clean_index_snippet(snippet: Any, content: Any, metadata: Dict[str, Any]) -
     return text.strip(" …")
 
 
+def _visibility_filter_sql(
+    *,
+    tier_column: str,
+    metadata_column: str,
+    viewer_user_id: Optional[str],
+) -> tuple[str, List[Any]]:
+    """SQL predicate restricting private tiers before LIMIT.
+
+    ``viewer_user_id=None`` means privileged (no extra restriction); ``""`` means
+    an unauthenticated non-privileged caller that may only see shared tiers.
+    """
+    if viewer_user_id is None:
+        return "", []
+    private = "('stm', 'wm', 'preferences')"
+    if not viewer_user_id:
+        return f" AND ({tier_column} NOT IN {private} OR {tier_column} IS NULL)", []
+    return (
+        f" AND ({tier_column} NOT IN {private} OR {tier_column} IS NULL"
+        f" OR json_extract({metadata_column}, '$.user_id') = ?)",
+        [viewer_user_id],
+    )
+
+
 class SqliteFtsIndex:
     _QUERY_TOKEN_RE = re.compile(r"[^\w]+", re.UNICODE)
 
@@ -294,6 +317,7 @@ class SqliteFtsIndex:
         scopes: Optional[Sequence[str]] = None,
         memory_kinds: Optional[Sequence[str]] = None,
         path_prefixes: Optional[Sequence[str]] = None,
+        viewer_user_id: Optional[str] = None,
     ) -> List[SearchHit]:
         import numpy as np
 
@@ -311,13 +335,18 @@ class SqliteFtsIndex:
         if path_prefixes:
             where.append("(" + " OR ".join("path LIKE ?" for _ in path_prefixes) + ")")
             params.extend([str(p) + "%" for p in path_prefixes])
+        vis_sql, vis_params = _visibility_filter_sql(
+            tier_column="tier",
+            metadata_column="metadata_json",
+            viewer_user_id=viewer_user_id,
+        )
         sql = (
             "SELECT path, line_start, entry_id, tier, scope, created_at, metadata_json, content, embedding "
-            "FROM vecs WHERE " + " AND ".join(where)
+            "FROM vecs WHERE " + " AND ".join(where) + vis_sql
         )
         cur = self.conn.cursor()
         try:
-            cur.execute(sql, tuple(params))
+            cur.execute(sql, tuple([*params, *vis_params]))
         except sqlite3.OperationalError:
             return []
         rows = cur.fetchall()
@@ -403,6 +432,7 @@ class SqliteFtsIndex:
         scopes: Optional[Sequence[str]] = None,
         memory_kinds: Optional[Sequence[str]] = None,
         path_prefixes: Optional[Sequence[str]] = None,
+        viewer_user_id: Optional[str] = None,
     ) -> List[SearchHit]:
         q = self.normalize_query(query)
         if not q:
@@ -427,6 +457,11 @@ class SqliteFtsIndex:
                 "(" + " OR ".join("docs.path LIKE ?" for _ in path_prefixes) + ")"
             )
             params.extend([str(p) + "%" for p in path_prefixes])
+        vis_sql, vis_params = _visibility_filter_sql(
+            tier_column="docs.tier",
+            metadata_column="docs.metadata_json",
+            viewer_user_id=viewer_user_id,
+        )
 
         sql = f"""
         SELECT
@@ -442,12 +477,12 @@ class SqliteFtsIndex:
           docs.content
         FROM docs_fts
         JOIN docs ON docs_fts.rowid = docs.id
-        WHERE {" AND ".join(where)}
+        WHERE {" AND ".join(where)}{vis_sql}
         ORDER BY bm25_score ASC
         LIMIT ?
         """
 
-        params.append(int(top_k))
+        params.extend([*vis_params, int(top_k)])
         cur = self.conn.cursor()
         try:
             cur.execute(sql, tuple(params))

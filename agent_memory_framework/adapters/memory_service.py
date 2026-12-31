@@ -52,6 +52,20 @@ class MemoryServiceStore(MemoryStore):
     client: MemoryClient
     default_trace_id: Optional[str] = None
 
+    @staticmethod
+    def _call_with_optional_user(fn, kwargs: Dict[str, Any]):
+        import inspect
+
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "user_id" not in params and not any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            kwargs = {k: v for k, v in kwargs.items() if k != "user_id"}
+        return fn(**kwargs)
+
     def store(self, record: MemoryRecord) -> MemoryRecord:
         if enable_scoping(default=True) is False:
             raise RuntimeError(
@@ -98,15 +112,18 @@ class MemoryServiceStore(MemoryStore):
                 raise ValueError(
                     "stm tier requires metadata['conversation_id'] and metadata['round_id']"
                 )
-            response = self.client.store_stm(
-                conversation_id=_scoped_id(
+            stm_kwargs: Dict[str, Any] = {
+                "conversation_id": _scoped_id(
                     tenant_id=record.ref.tenant_id,
                     workspace_id=record.ref.workspace_id,
                     raw_id=str(conv_id),
                 ),
-                round_id=int(round_id),
-                summary=str(summary),
-            )
+                "round_id": int(round_id),
+                "summary": str(summary),
+            }
+            if record.ref.user_id:
+                stm_kwargs["user_id"] = record.ref.user_id
+            response = self._call_with_optional_user(self.client.store_stm, stm_kwargs)
         elif record.tier is MemoryTier.wm:
             task_id = params.pop("task_id", record.metadata.get("task_id"))
             state = params.pop("state", record.metadata.get("state"))
@@ -197,14 +214,17 @@ class MemoryServiceStore(MemoryStore):
             ]
 
         if query.tier is MemoryTier.stm:
-            response = self.client.retrieve_stm(
-                conversation_id=_scoped_id(
+            stm_kwargs: Dict[str, Any] = {
+                "conversation_id": _scoped_id(
                     tenant_id=query.ref.tenant_id,
                     workspace_id=query.ref.workspace_id,
                     raw_id=str(query.query),
                 ),
-                last_k=query.top_k,
-            )
+                "last_k": query.top_k,
+            }
+            if query.ref.user_id:
+                stm_kwargs["user_id"] = query.ref.user_id
+            response = self._call_with_optional_user(self.client.retrieve_stm, stm_kwargs)
             items = response.get("data", []) if isinstance(response, dict) else []
         elif query.tier is MemoryTier.wm:
             response = self.client.retrieve_wm(

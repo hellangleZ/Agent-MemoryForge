@@ -30,6 +30,7 @@ from agent_runtime.product.chat_models import ChatMessage, ChatRequest, ChatResp
 from agent_runtime.memory_distill.distill_settings import MemoryDistillSettings
 from agent_runtime.memory_distill.job_schema import new_job
 from agent_runtime.memory_distill.queue import enqueue_distill_job
+from agent_memory_service.file_first.paths import validate_private_id
 from agent_runtime.product.observability import (
     AuditEvent,
     MetricPoint,
@@ -106,6 +107,49 @@ _MEMORY_TOOL_NAMES = {
 }
 
 
+def _load_owned_conversation(
+    store: Any,
+    store_conversation_id: str,
+    *,
+    user_id: str,
+    max_messages: int,
+) -> Any:
+    """Read a conversation only if it belongs to ``user_id`` (fail closed)."""
+    if callable(getattr(type(store), "get_recent_for_user", None)):
+        rec = store.get_recent_for_user(
+            store_conversation_id,
+            user_id=user_id,
+            max_messages=max_messages,
+        )
+    elif callable(getattr(type(store), "get_recent", None)):
+        rec = store.get_recent(store_conversation_id, max_messages=max_messages)
+    else:
+        rec = store.get(store_conversation_id)
+
+    if rec is None:
+        return None
+    raw_owner = getattr(rec, "user_id", None)
+    raw_messages = getattr(rec, "messages", None)
+    metadata = getattr(rec, "metadata", None)
+    if isinstance(rec, dict):
+        raw_owner = rec.get("user_id", raw_owner)
+        raw_messages = rec.get("messages", raw_messages)
+        metadata = rec.get("metadata", metadata)
+    meta_owner = (
+        str(metadata.get("user_id") or "").strip()
+        if isinstance(metadata, dict)
+        else ""
+    )
+    owner = str(raw_owner or "").strip() or meta_owner
+    has_content = bool(raw_messages) if isinstance(raw_messages, list) else False
+
+    if owner and owner != user_id:
+        raise HTTPException(status_code=403, detail="conversation access denied")
+    if not owner and has_content:
+        raise HTTPException(status_code=403, detail="conversation owner unknown")
+    return rec
+
+
 def _audit_message_summary(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     summary: List[Dict[str, Any]] = []
     for msg in messages:
@@ -171,7 +215,9 @@ def _discover_tools_from_mcp_cached(
     cache_key: str,
 ) -> Dict[str, Any]:
     ttl_s = _mcp_tool_discovery_cache_ttl_s()
-    scoped_key = f"{cache_key}:{namespace}"
+    scoped_key = hashlib.sha256(
+        f"{cache_key}\0{namespace}".encode("utf-8")
+    ).hexdigest()
     if ttl_s > 0:
         now = time.time()
         with _MCP_TOOL_DISCOVERY_CACHE_LOCK:
@@ -218,12 +264,15 @@ def _enqueue_success_chat_distill(
     last_user: str,
     answer: str,
     trace_id: str,
+    round_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Queue all durable memory distillation outside the chat response path."""
     if not settings.enabled:
         return {"status": "skipped", "reason": "disabled"}
 
-    round_id = max(1, len([m for m in merged_messages if m.get("role") == "assistant"]))
+    if round_id is None:
+        round_id = max(1, len([m for m in merged_messages if m.get("role") == "assistant"]))
+    round_id = max(1, int(round_id))
     every_n = _distill_every_n_rounds()
     if round_id % every_n != 0:
         return {
@@ -239,7 +288,9 @@ def _enqueue_success_chat_distill(
 
     prior_summaries: List[Dict[str, Any]] = []
     try:
-        resp = memory_client.retrieve_stm(conversation_id=conversation_id, last_k=2)
+        resp = memory_client.retrieve_stm(
+            conversation_id=conversation_id, last_k=2, user_id=user_id
+        )
         if resp.get("status") == "success" and isinstance(resp.get("data"), list):
             prior_summaries = [x for x in resp["data"] if isinstance(x, dict)]
     except Exception:
@@ -905,7 +956,7 @@ def memory_read(
     )
     ctx = _assert_workspace_access(me, workspace_id)
 
-    if str(req.tier or "").strip().lower() == "preferences":
+    if str(req.tier or "").strip().lower() in {"preferences", "stm", "wm"}:
         requested_user = str(req.user_id or "").strip()
         if requested_user and requested_user != me.sub and ctx.get("role") != "admin":
             raise HTTPException(status_code=403, detail="preference user scope denied")
@@ -1023,7 +1074,15 @@ def chat(
         default_system_prompt = req.system_prompt.strip()
 
     conversation_id = req.conversation_id or f"conv_{uuid.uuid4().hex}"
-    store_conversation_id = f"{tenant_id}:{workspace_id}:{conversation_id}"
+    try:
+        conversation_id = validate_private_id(conversation_id, field_name="conversation_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    # Include user_id in the storage key so distinct users in the same tenant and
+    # workspace never share conversation history, even with a chosen id.
+    store_conversation_id = (
+        f"{tenant_id}:{workspace_id}:{req.user_id}:{conversation_id}"
+    )
 
     try:
         max_rounds = int(os.getenv("AGENT_GATEWAY_HISTORY_ROUNDS", "10") or "10")
@@ -1032,12 +1091,12 @@ def chat(
     max_rounds = max(0, max_rounds)
     history_read_limit = max(1, max_rounds * 2)
 
-    if callable(getattr(type(store), "get_recent", None)):
-        persisted = store.get_recent(
-            store_conversation_id, max_messages=history_read_limit
-        )
-    else:
-        persisted = store.get(store_conversation_id)
+    persisted = _load_owned_conversation(
+        store,
+        store_conversation_id,
+        user_id=req.user_id,
+        max_messages=history_read_limit,
+    )
     persisted_raw_messages = getattr(persisted, "messages", None) if persisted else None
     persisted_messages: List[Dict[str, Any]] = (
         list(persisted_raw_messages) if isinstance(persisted_raw_messages, list) else []
@@ -1046,6 +1105,19 @@ def chat(
     persisted_metadata: Dict[str, Any] = (
         dict(persisted_raw_metadata) if isinstance(persisted_raw_metadata, dict) else {}
     )
+    prior_assistant_msgs = sum(
+        1 for m in persisted_messages if m.get("role") == "assistant"
+    )
+    try:
+        prior_turn_count = max(
+            int(persisted_metadata.get("chat_turn_count") or 0),
+            prior_assistant_msgs,
+        )
+        next_round_id = max(1, prior_turn_count + 1)
+    except Exception:
+        next_round_id = 1
+    persisted_metadata["chat_turn_count"] = next_round_id
+    persisted_metadata["user_id"] = req.user_id
 
     incoming_messages = [m.model_dump(exclude_none=True) for m in req.messages]
     merged_messages = persisted_messages + incoming_messages
@@ -1964,6 +2036,7 @@ def chat(
             last_user=last_user,
             answer=answer,
             trace_id=trace_id,
+            round_id=next_round_id,
         )
         distill_detail = {
             "trace_id": trace_id,

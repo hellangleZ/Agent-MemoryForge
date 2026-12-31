@@ -1,13 +1,9 @@
-{
-  # For public internet usage, configure proper email and ACME settings.
-  # email you@example.com
+# CADDY_SITE_ADDRESS controls the public HTTPS site name.
+# - Set a real domain (e.g. memory.example.com) for automatic ACME certificates.
+# - Default "localhost" uses Caddy's local CA over HTTPS for local smoke tests.
+# Port 80 is redirected to HTTPS automatically by Caddy so AUTH_COOKIE_SECURE=true
+# cookies are always sent over TLS.
+{$CADDY_SITE_ADDRESS:localhost} {
+	encode zstd gzip
+	reverse_proxy gateway:8080
 }
-
-:80 {
-  reverse_proxy gateway:8080
-}
-
-# To enable HTTPS with a real domain, replace :80 with your domain:
-# example.com {
-#   reverse_proxy gateway:8080
-# }

@@ -238,6 +238,7 @@ class PgVectorIndex:
         scopes: Optional[Sequence[str]] = None,
         memory_kinds: Optional[Sequence[str]] = None,
         path_prefixes: Optional[Sequence[str]] = None,
+        viewer_user_id: Optional[str] = None,
     ) -> List[SearchHit]:
         vec = _as_float_vector(query_embedding)
         if len(vec) != self.dim:
@@ -256,6 +257,16 @@ class PgVectorIndex:
         if path_prefixes:
             where.append("(" + " OR ".join("path LIKE %s" for _ in path_prefixes) + ")")
             where_params.extend([str(p) + "%" for p in path_prefixes])
+        if viewer_user_id is not None:
+            private_tiers = ["stm", "wm", "preferences"]
+            if viewer_user_id:
+                where.append(
+                    "(tier IS NULL OR tier <> ALL(%s) OR metadata_json->>'user_id' = %s)"
+                )
+                where_params.extend([private_tiers, viewer_user_id])
+            else:
+                where.append("(tier IS NULL OR tier <> ALL(%s))")
+                where_params.append(private_tiers)
         query_vec = _vector_literal(vec)
 
         table = self.table_name

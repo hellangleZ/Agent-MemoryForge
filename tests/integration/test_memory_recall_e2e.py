@@ -267,11 +267,22 @@ def test_private_tiers_are_user_scoped_but_semantic_and_graph_are_workspace_shar
             payload={
                 "tier": "wm",
                 "task_id": "conv_dw_1",
+                "user_id": "alice",
                 "actor_user_id": "bob",
                 "actor_role": "user",
             },
         )
     assert wm_read.value.status_code == 403
+    assert seeded_orchestrator.read_memory(
+        tenant_id="tenant_acme",
+        workspace_id="dw_ops",
+        payload={
+            "tier": "wm",
+            "task_id": "conv_dw_1",
+            "actor_user_id": "bob",
+            "actor_role": "user",
+        },
+    ) is None
 
 
 def test_workspace_scope_prevents_cross_workspace_semantic_recall(seeded_orchestrator):
