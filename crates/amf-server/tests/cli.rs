@@ -129,17 +129,33 @@ fn block_on_http(
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
-        let mut req = match body {
-            Some(b) => client.post(&url).json(b),
-            None => client.get(&url),
-        };
-        for (k, v) in headers {
-            req = req.header(*k, *v);
+        // Retry ONLY transient transport/connect errors right after server startup;
+        // any received HTTP response (2xx/4xx/5xx) is returned immediately so exact
+        // status assertions never get retried away. Total retry budget: 5 seconds.
+        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut req = match body {
+                Some(b) => client.post(&url).json(b),
+                None => client.get(&url),
+            };
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let text = resp.text().await.unwrap_or_default();
+                    return (status, text);
+                }
+                Err(e)
+                    if (e.is_connect() || e.is_timeout())
+                        && tokio::time::Instant::now() < retry_deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("http request after retries ({url}): {e}"),
+            }
         }
-        let resp = req.send().await.expect("http request");
-        let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
-        (status, text)
     })
 }
 
