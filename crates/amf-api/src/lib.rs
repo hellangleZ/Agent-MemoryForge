@@ -141,6 +141,7 @@ impl ApiConfig {
             max_body_bytes: std::env::var("AMF_MAX_BODY_BYTES")
                 .ok()
                 .and_then(|s| s.parse().ok())
+                .filter(|n| *n > 0)
                 .unwrap_or(4 * 1024 * 1024),
             max_concurrency: std::env::var("AGENT_MEMORY_MAX_CONCURRENCY")
                 .ok()
@@ -376,7 +377,7 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state.clone())
         .layer(tower::limit::ConcurrencyLimitLayer::new(conc))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
-            state.config.max_body_bytes.max(8 * 1024 * 1024),
+            state.config.max_body_bytes.max(1),
         ));
 
     // Worker D outer middleware (CORS, security headers, login rate limit) owned by `amf-ops`.
@@ -794,6 +795,8 @@ fn apply_gateway_scope(
     let obj = val
         .as_object_mut()
         .ok_or_else(|| ApiError::new(422, "object body required"))?;
+    // Python Gateway (`_require_workspace_id` Header + `me.tenant_id`) always uses
+    // the validated principal's workspace_id/tenant_id and ignores any body values.
     let ws = principal.workspace_id.clone().unwrap_or_default();
     let role = principal.role.as_deref().unwrap_or("user");
     if role != "admin" {
@@ -803,14 +806,8 @@ fn apply_gateway_scope(
             .unwrap_or("")
             .trim()
             .to_string();
-        if matches!(
-            obj.get("tier")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .map(str::to_ascii_lowercase)
-                .as_deref(),
-            Some("preferences" | "stm" | "wm")
-        ) && !requested_user.is_empty()
+        if is_private_tier(obj.get("tier"))
+            && !requested_user.is_empty()
             && requested_user != principal.sub
         {
             let detail = if is_write {
@@ -838,7 +835,7 @@ fn apply_gateway_scope(
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        if matches!(tier.as_str(), "preferences" | "stm" | "wm") {
+        if is_private_tier_name(&tier) {
             let requested_top = obj
                 .get("user_id")
                 .and_then(|v| v.as_str())
@@ -889,19 +886,13 @@ fn apply_gateway_scope(
             }
         }
         obj.insert("metadata".into(), Value::Object(meta));
-    } else if matches!(
-        obj.get("tier")
+    } else if is_private_tier(obj.get("tier"))
+        && obj
+            .get("user_id")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("preferences" | "stm" | "wm")
-    ) && obj
-        .get("user_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("")
-        .is_empty()
+            .unwrap_or("")
+            .is_empty()
     {
         obj.insert("user_id".into(), Value::String(principal.sub.clone()));
     }
@@ -1033,7 +1024,15 @@ fn resolve_jwt_workspace_id(
     state: &AppState,
     is_write: bool,
 ) -> Result<(), ApiError> {
-    if p.workspace_id.as_deref().map(str::is_empty).unwrap_or(true) {
+    // Python Gateway `_require_workspace_id` reads ONLY the `x-workspace-id` header
+    // (or workspace claim from token), never `body["workspace_id"]`. A differing body
+    // `workspace_id` is ignored, never merged over the header/claim workspace.
+    let has_header_or_claim_ws = p
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_header_or_claim_ws {
         let body_ws = val
             .get("workspace_id")
             .and_then(|v| v.as_str())
@@ -1084,6 +1083,18 @@ fn apply_derived_scope(
     }
     obj.insert("actor_user_id".into(), Value::String(principal.sub.clone()));
     obj.insert("actor_role".into(), Value::String(role.to_string()));
+}
+
+fn is_private_tier(tier: Option<&Value>) -> bool {
+    tier.and_then(Value::as_str)
+        .is_some_and(is_private_tier_name)
+}
+
+fn is_private_tier_name(tier: &str) -> bool {
+    matches!(
+        tier.trim().to_ascii_lowercase().as_str(),
+        "preferences" | "stm" | "wm"
+    )
 }
 
 fn scope_service_body(
@@ -2019,11 +2030,8 @@ async fn retrieve_impl(state: &AppState, ctx: &Ctx, raw: &[u8]) -> Result<Respon
         if let Some(arr) = val.get_mut("queries").and_then(|q| q.as_array_mut()) {
             for q in arr.iter_mut() {
                 if let Some(obj) = q.as_object_mut() {
-                    if !is_admin {
-                        let tier = obj.get("tier").and_then(|v| v.as_str()).unwrap_or("");
-                        if matches!(tier, "preferences" | "stm" | "wm") {
-                            obj.insert("user_id".into(), Value::String(p.sub.clone()));
-                        }
+                    if !is_admin && is_private_tier(obj.get("tier")) {
+                        obj.insert("user_id".into(), Value::String(p.sub.clone()));
                     }
                 }
             }

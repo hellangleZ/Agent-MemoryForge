@@ -60,9 +60,95 @@ pub fn algorithm_from_str(s: &str) -> Algorithm {
     }
 }
 
+/// Loads PEM material from an inline PEM string or from a readable existing file path.
+/// Never logs key bytes; file read failure for non-PEM input returns an error.
+fn load_pem_material(raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    if trimmed.contains("-----BEGIN") {
+        // Support env vars with escaped literal "\n" sequences (e.g. docker-compose env).
+        let unescaped = if !trimmed.contains('\n') && trimmed.contains("\\n") {
+            trimmed.replace("\\n", "\n")
+        } else {
+            trimmed.to_string()
+        };
+        return Ok(unescaped.into_bytes());
+    }
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.len() > 4096 {
+        return Err("JWT asymmetric key is neither inline PEM nor a file path".into());
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_file() {
+        return Err("JWT key file path does not exist".into());
+    }
+    std::fs::read(path).map_err(|e| format!("failed to read JWT key file: {e}"))
+}
+
+fn decoding_key_for(alg: Algorithm, secret: &str) -> Result<DecodingKey, String> {
+    let name = format!("{alg:?}");
+    if name.starts_with("RS") {
+        let pem = load_pem_material(secret)?;
+        if is_private_pem(&pem) {
+            let pub_pem = extract_public_pem(&pem).ok_or_else(|| {
+                "RSA verification requires a public key PEM (could not derive public key from private key PEM)"
+                    .to_string()
+            })?;
+            return DecodingKey::from_rsa_pem(&pub_pem)
+                .map_err(|e| format!("Invalid RSA public key PEM: {e}"));
+        }
+        DecodingKey::from_rsa_pem(&pem).map_err(|e| format!("Invalid RSA public key PEM: {e}"))
+    } else if name.starts_with("ES") {
+        let pem = load_pem_material(secret)?;
+        if is_private_pem(&pem) {
+            let pub_pem = extract_public_pem(&pem).ok_or_else(|| {
+                "ES verification requires a public key PEM (could not derive public key from private key PEM)"
+                    .to_string()
+            })?;
+            return DecodingKey::from_ec_pem(&pub_pem)
+                .map_err(|e| format!("Invalid EC public key PEM: {e}"));
+        }
+        DecodingKey::from_ec_pem(&pem).map_err(|e| format!("Invalid EC public key PEM: {e}"))
+    } else {
+        Ok(DecodingKey::from_secret(secret.as_bytes()))
+    }
+}
+
+fn is_private_pem(pem: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&pem[..pem.len().min(128)]);
+    head.contains("-----BEGIN PRIVATE KEY-----")
+        || head.contains("-----BEGIN RSA PRIVATE KEY-----")
+        || head.contains("-----BEGIN EC PRIVATE KEY-----")
+}
+
+/// Extracts public-key PEM from a private PEM via `openssl pkey -pubout` without
+/// touching disk or logging key material.
+fn extract_public_pem(private_pem: &[u8]) -> Option<Vec<u8>> {
+    run_openssl(&["pkey", "-pubout"], private_pem)
+}
+
+fn run_openssl(args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("openssl")
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input).ok()?;
+        drop(stdin);
+    }
+    let out = child.wait_with_output().ok()?;
+    if out.status.success() && !out.stdout.is_empty() {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
 pub fn authenticate_jwt(config: &ApiConfig, token: &str) -> Result<AuthPrincipal, String> {
     let alg = algorithm_from_str(&config.jwt.algorithm);
-    let key = DecodingKey::from_secret(config.jwt.secret.as_bytes());
+    let key = decoding_key_for(alg, &config.jwt.secret)?;
     let mut validation = Validation::new(alg);
     validation.set_audience(&[config.jwt.audience.as_str()]);
     validation.validate_aud = true;
@@ -224,6 +310,54 @@ pub fn assert_workspace_access(
 
 #[allow(dead_code)]
 pub fn make_hs256_token(secret: &str, sub: &str, tenant_id: &str, ttl_s: i64) -> String {
+    create_access_token("HS256", secret, sub, tenant_id, ttl_s)
+        .expect("HS256 signing never fails for valid claims")
+}
+
+/// Signs an access token with the configured JWT algorithm (HS*, RS*, or ES*).
+/// For RS* / ES* algorithms, `secret` may be inline PEM or a file path to a private key PEM.
+#[allow(dead_code)]
+pub fn create_access_token(
+    algorithm: &str,
+    secret: &str,
+    sub: &str,
+    tenant_id: &str,
+    ttl_s: i64,
+) -> Result<String, String> {
+    let alg = algorithm_from_str(algorithm);
+    let key_material = if matches!(
+        alg,
+        Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::ES256
+            | Algorithm::ES384
+    ) {
+        load_pem_material(secret)?
+    } else {
+        secret.as_bytes().to_vec()
+    };
+    let encoding_key = match alg {
+        Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512 => {
+            jsonwebtoken::EncodingKey::from_rsa_pem(&key_material)
+                .map_err(|e| format!("Invalid RSA signing key PEM: {e}"))?
+        }
+        Algorithm::ES256 | Algorithm::ES384 => {
+            match jsonwebtoken::EncodingKey::from_ec_pem(&key_material) {
+                Ok(k) => k,
+                Err(_) => {
+                    // Convert SEC1 `BEGIN EC PRIVATE KEY` to PKCS#8 for ring/jsonwebtoken.
+                    let pkcs8 = run_openssl(&["pkcs8", "-topk8", "-nocrypt"], &key_material)
+                        .ok_or_else(|| {
+                            "Invalid EC signing key PEM (PKCS#8 private key required)".to_string()
+                        })?;
+                    jsonwebtoken::EncodingKey::from_ec_pem(&pkcs8)
+                        .map_err(|e| format!("Invalid EC signing key PEM: {e}"))?
+                }
+            }
+        }
+        _ => jsonwebtoken::EncodingKey::from_secret(&key_material),
+    };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -232,10 +366,7 @@ pub fn make_hs256_token(secret: &str, sub: &str, tenant_id: &str, ttl_s: i64) ->
         "sub": sub, "tenant_id": tenant_id, "aud": "portal",
         "iat": now, "exp": now + ttl_s, "jti": uuid::Uuid::new_v4().simple().to_string(),
     });
-    jsonwebtoken::encode(
-        &jsonwebtoken::Header::default(),
-        &claims,
-        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .unwrap()
+    let mut header = jsonwebtoken::Header::new(alg);
+    header.typ = Some("JWT".to_string());
+    jsonwebtoken::encode(&header, &claims, &encoding_key).map_err(|e| e.to_string())
 }
