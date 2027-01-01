@@ -163,8 +163,8 @@ impl ContextPlanner {
             },
             "include_graph": {
                 "type": "choice",
-                "instructions": "Should the agent search knowledge graph relationships?",
-                "criteria": {"include": "Entity relationship or multi-hop reasoning needed", "exclude": "Direct lookup, graph not needed"}
+                "instructions": "Should the agent search relation triple memories?",
+                "criteria": {"include": "Relation triple memory or multi-hop reasoning needed", "exclude": "Direct lookup, relation triples not needed"}
             },
             "stm_last_k": {
                 "type": "score",

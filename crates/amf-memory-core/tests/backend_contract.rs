@@ -910,6 +910,7 @@ async fn build_context_formats_sections_and_bounds_chars() {
             query: "架构重构".into(),
             user_id: Some("alice".into()),
             conversation_id: Some("c9".into()),
+            task_id: None,
             system_prompt: Some("You are an assistant.".into()),
             top_k: 5,
             semantic_top_k: None,
@@ -942,7 +943,7 @@ async fn build_context_formats_sections_and_bounds_chars() {
     assert!(content.contains("## User Preferences\n- theme: dark"));
     assert!(content.contains("## Recent Conversation Memory"));
     assert!(content.contains("## Relevant Semantic Facts"));
-    assert!(content.contains("## Knowledge Graph"));
+    assert!(content.contains("## Relation Triple Memory"));
     assert!(content.contains("架构重构 -[使用]-> Rust"));
 
     let small = build_context_for(
@@ -953,6 +954,7 @@ async fn build_context_formats_sections_and_bounds_chars() {
             query: "架构重构".into(),
             user_id: Some("alice".into()),
             conversation_id: Some("c9".into()),
+            task_id: None,
             system_prompt: None,
             top_k: 5,
             semantic_top_k: None,

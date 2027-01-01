@@ -11,8 +11,8 @@ pub use context::{
     MAX_BYRAG_RETRIEVE_TIMEOUT_MS, MIN_BYRAG_RETRIEVE_TIMEOUT_MS,
 };
 pub use local::{
-    embedding_timeout_ms_from, normalize_pref_key, normalize_vector_query, LocalConfig,
-    LocalFileBackend,
+    dual_profile_configured, embedding_timeout_ms_from, entry_expired, normalize_pref_key,
+    normalize_vector_query, LocalConfig, LocalFileBackend,
 };
 pub use planner::{
     planner_budget_ms_from, planner_enabled_from, ContextPlan, ContextPlanner,
@@ -109,6 +109,19 @@ pub fn resolve_profile(cli_profile: Option<&str>) -> Result<String, String> {
 
 pub fn backend_from_env() -> Result<MemoryBackendHandle, String> {
     backend_from_profile(None)
+}
+
+/// Runtime guard for the single-authoritative-backend rule.
+/// Both local `file_root` and BY_RAG HTTP settings may appear in a deployment,
+/// but only one backend may be authoritative and receive writes.
+pub fn ensure_single_authoritative_profile(cli_profile: Option<&str>) -> Result<String, String> {
+    if dual_profile_configured() {
+        tracing::warn!(
+            "both local file_root and BY_RAG HTTP storage settings are configured; \
+             exactly one backend is authoritative per deployment and simultaneous writes are prohibited"
+        );
+    }
+    resolve_profile(cli_profile)
 }
 
 pub fn backend_from_profile(cli_profile: Option<&str>) -> Result<MemoryBackendHandle, String> {

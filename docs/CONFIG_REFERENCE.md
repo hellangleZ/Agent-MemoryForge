@@ -175,6 +175,12 @@ Note: the service only supports the File-First backend.
     local development.
   - Do not set in production. `/v1/memory/status` and all `/v1/memory/*`
     endpoints use the same internal-key check.
+- `AGENT_MEMORY_SERVICE_ALLOW_PRIVILEGED_SERVICE_ACTOR` (`1`/`0`, default: `0`)
+  - Opt-in for explicitly configured trusted backend-to-backend sync that needs
+    the server-derived `admin` actor role. Never enable in production.
+  - Client-supplied `actor_user_id`, `actor_role=service|admin|system` are
+    rejected on every route; gateway JWT tenant/workspace/actor fields always
+    override request body values.
 
 ### File-First storage
 

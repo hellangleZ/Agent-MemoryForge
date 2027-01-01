@@ -519,8 +519,42 @@ async fn streamable_http_shares_tool_handler_and_schemas() {
     });
 
     let client = reqwest::Client::new();
+    let unauth = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unauth.status(),
+        401,
+        "unauthenticated /mcp must be rejected"
+    );
+    let wrong = client
+        .post(format!("{base}/mcp"))
+        .header("x-agent-memory-service-key", "wrong-key")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        wrong.status(),
+        401,
+        "invalid /mcp credentials must be rejected"
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401,
+        "MCP HTTP listener must not expose unauthenticated health"
+    );
     let init: Value = client
         .post(format!("{base}/mcp"))
+        .header("x-agent-memory-service-key", "http-svc-key")
         .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
         .send()
         .await
@@ -532,6 +566,7 @@ async fn streamable_http_shares_tool_handler_and_schemas() {
 
     let list: Value = client
         .post(format!("{base}/mcp"))
+        .header("x-agent-memory-service-key", "http-svc-key")
         .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
         .send()
         .await
@@ -543,7 +578,8 @@ async fn streamable_http_shares_tool_handler_and_schemas() {
 
     let call: Value = client
         .post(format!("{base}/mcp"))
-        .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "memory_context", "arguments": {"query": "via http"}}}))
+        .header("x-agent-memory-service-key", "http-svc-key")
+        .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "memory_context", "arguments": {"query": "via http", "task_id": "task-http-wm"}}}))
         .send()
         .await
         .unwrap()
@@ -555,6 +591,7 @@ async fn streamable_http_shares_tool_handler_and_schemas() {
     // Notifications are accepted with 202 and no body.
     let notify = client
         .post(format!("{base}/mcp"))
+        .header("x-agent-memory-service-key", "http-svc-key")
         .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         .send()
         .await
@@ -565,6 +602,7 @@ async fn streamable_http_shares_tool_handler_and_schemas() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].path, "/v1/memory/context");
     assert_eq!(records[0].body["conversation_id"], "http-conv");
+    assert_eq!(records[0].body["task_id"], "task-http-wm");
     assert_eq!(
         records[0]
             .headers
@@ -572,6 +610,35 @@ async fn streamable_http_shares_tool_handler_and_schemas() {
             .map(String::as_str),
         Some("http-svc-key")
     );
+}
+
+#[tokio::test]
+async fn streamable_http_router_refuses_unconfigured_credentials() {
+    use amf_server::{streamable_http_router, McpCredentials, McpIdentity, McpServer};
+
+    let server = Arc::new(
+        McpServer::with_identity_and_credentials(
+            "http://127.0.0.1:1".into(),
+            McpIdentity::default(),
+            McpCredentials::default(),
+        )
+        .unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, streamable_http_router(server))
+            .await
+            .unwrap();
+    });
+    let status = reqwest::Client::new()
+        .post(format!("{base}/mcp"))
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]
@@ -654,16 +721,22 @@ async fn mcp_exposes_only_eight_memory_tools_and_never_calls_muse_or_query() {
     let write = props("memory_write");
     assert_eq!(write["metadata"]["type"], "object");
     assert_eq!(write["value"], json!({}));
-    assert!(write.contains_key("actor_user_id") && write.contains_key("actor_role"));
+    assert!(!write.contains_key("actor_user_id") && !write.contains_key("actor_role"));
     assert_eq!(required("memory_write"), vec!["tier", "content"]);
+
+    let context_props = props("memory_context");
+    assert!(context_props.contains_key("task_id"));
+    assert!(
+        !context_props.contains_key("actor_user_id") && !context_props.contains_key("actor_role")
+    );
 
     let read = props("memory_read");
     assert_eq!(read["limit"]["type"], "integer");
-    assert!(read.contains_key("scopes") && read.contains_key("actor_user_id"));
+    assert!(read.contains_key("scopes") && !read.contains_key("actor_user_id"));
 
     let get = props("memory_get");
     assert_eq!(get["user_id"]["type"], "string");
-    assert!(get.contains_key("actor_user_id") && get.contains_key("actor_role"));
+    assert!(!get.contains_key("actor_user_id") && !get.contains_key("actor_role"));
     assert_eq!(required("memory_get"), vec!["path"]);
 
     let delete = props("memory_delete");
@@ -672,8 +745,8 @@ async fn mcp_exposes_only_eight_memory_tools_and_never_calls_muse_or_query() {
     assert_eq!(required("memory_delete"), Vec::<String>::new());
 
     let stats = props("memory_stats");
-    assert_eq!(stats.len(), 4);
-    for k in ["tenant_id", "workspace_id", "actor_user_id", "actor_role"] {
+    assert_eq!(stats.len(), 2);
+    for k in ["tenant_id", "workspace_id"] {
         assert!(stats.contains_key(k), "missing {k}");
     }
     assert_eq!(required("memory_stats"), Vec::<String>::new());
@@ -762,6 +835,7 @@ async fn stdio_memory_delete_entry_id_only_against_simple_gateway() {
         },
         service_api_key: Some("test-only-service-key".into()),
         allow_unauth_local_dev: false,
+        allow_privileged_service_actor: false,
         is_production: false,
         portal_config_path: None,
         strict_workspace_rbac: true,

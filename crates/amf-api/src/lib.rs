@@ -1,9 +1,10 @@
 mod auth;
 
+use crate::auth::Claims;
 pub use auth::{AuthMode, AuthPrincipal, JwtConfig};
 
 use amf_contract::*;
-use amf_memory_core::{ContextPlanner, MemoryBackendHandle};
+use amf_memory_core::{dual_profile_configured, ContextPlanner, MemoryBackendHandle};
 use axum::{
     extract::{Request, State},
     http::{header, HeaderMap, StatusCode},
@@ -12,7 +13,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -36,6 +37,7 @@ pub struct ApiConfig {
     pub jwt: JwtConfig,
     pub service_api_key: Option<String>,
     pub allow_unauth_local_dev: bool,
+    pub allow_privileged_service_actor: bool,
     pub is_production: bool,
     pub portal_config_path: Option<PathBuf>,
     pub strict_workspace_rbac: bool,
@@ -61,6 +63,8 @@ impl ApiConfig {
             "AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV",
             false,
         );
+        let allow_privileged_service_actor =
+            env_bool("AGENT_MEMORY_SERVICE_ALLOW_PRIVILEGED_SERVICE_ACTOR", false);
         let mode_str = std::env::var("AMF_AUTH_MODE").unwrap_or_else(|_| "unified".into());
         let auth_mode = match mode_str.trim().to_lowercase().as_str() {
             "service" | "service_key" => AuthMode::ServiceKeyOnly,
@@ -93,6 +97,7 @@ impl ApiConfig {
             },
             service_api_key,
             allow_unauth_local_dev,
+            allow_privileged_service_actor,
             is_production,
             portal_config_path: Some(portal_cfg),
             strict_workspace_rbac: env_bool("PORTAL_WORKSPACE_RBAC_STRICT", false),
@@ -116,6 +121,12 @@ impl ApiConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.is_production && self.allow_privileged_service_actor {
+            return Err(
+                "AGENT_MEMORY_SERVICE_ALLOW_PRIVILEGED_SERVICE_ACTOR must not be enabled in production"
+                    .into(),
+            );
+        }
         if self.is_production
             && self.jwt.secret == "dev-secret"
             && !matches!(self.auth_mode, AuthMode::ServiceKeyOnly)
@@ -193,6 +204,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/memory/context", post(context_handler))
         .route("/v1/memory/build_context", post(context_handler))
         .merge(amf_metrics::metrics_router())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
         .route_layer(middleware::from_fn(metrics_mw))
         .with_state(state)
         .layer(tower::limit::ConcurrencyLimitLayer::new(conc))
@@ -228,29 +243,23 @@ fn profile_of(state: &AppState) -> &'static str {
 }
 
 fn common_status_caps(state: &AppState) -> Value {
-    let vector_enabled = env_bool("AGENT_MEMORY_VECTOR_ENABLED", false);
-    let rerank_enabled = env_bool("AGENT_MEMORY_RERANK_ENABLED", vector_enabled);
+    let vector_enabled =
+        matches!(&state.backend, MemoryBackendHandle::Local(b) if b.vector_enabled());
     let decision_enabled = state
         .context_planner
         .as_ref()
         .map(|p| p.enabled())
         .unwrap_or(false);
-    let llm_enabled = env_bool("MUSE_ENABLED", false);
     json!({
         "fts": "ok",
         "vector": if vector_enabled { "enabled" } else { "disabled" },
-        "rerank": if rerank_enabled { "configured" } else { "disabled" },
         "decision": if decision_enabled { "configured" } else { "disabled" },
-        "llm": if llm_enabled { "configured" } else { "disabled" },
         "vector_enabled": vector_enabled,
-        "embedding_model": std::env::var("JINA_EMBEDDING_MODEL").or_else(|_| std::env::var("EMBEDDING_MODEL")).unwrap_or_else(|_| "jinaai/jina-embeddings-v5-omni-small".into()),
-        "rerank_model": std::env::var("JINA_RERANK_MODEL").or_else(|_| std::env::var("RERANK_MODEL")).unwrap_or_else(|_| "jinaai/jina-reranker-v3.5".into()),
         "decision_model": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16",
-        "llm_model": std::env::var("MUSE_MODEL").unwrap_or_else(|_| "meta-models/Muse-Glimmer-1.5-30B".into()),
     })
 }
 
-async fn health_handler(State(state): State<AppState>) -> Json<Value> {
+async fn health_handler(State(state): State<AppState>) -> Response {
     let caps = common_status_caps(&state);
     let profile = profile_of(&state);
     let (byrag_unreachable, byrag_retrieve_unsupported) = match &state.backend {
@@ -276,32 +285,69 @@ async fn health_handler(State(state): State<AppState>) -> Json<Value> {
         "retrieve": if byrag_degraded { "degraded" } else { "ok" },
         "degraded": byrag_degraded,
         "upstream_ok": if profile == "byrag" { json!(!byrag_unreachable) } else { Value::Null },
-        "checks": {
-            "store": !byrag_unreachable,
-            "retrieve": !byrag_degraded,
-            "fts": caps["fts"] == "ok",
-            "vector": caps["vector"] == "enabled",
-            "rerank": caps["rerank"] != "disabled",
-            "decision": caps["decision"] != "disabled",
-            "llm": caps["llm"] != "disabled"
-        }
+        "storage_profile_dual_configured": dual_profile_configured(),
+        "checks": health_checks(&state, byrag_unreachable, byrag_degraded, &caps)
     });
     if let Some(obj) = body.as_object_mut() {
-        for k in ["vector_enabled", "decision"] {
+        for k in ["vector_enabled", "decision", "decision_model"] {
             obj.insert(k.to_string(), caps[k].clone());
         }
+        if caps["vector_enabled"].as_bool().unwrap_or(false) {
+            obj.insert(
+                "embedding_model".into(),
+                std::env::var("JINA_EMBEDDING_MODEL")
+                    .or_else(|_| std::env::var("EMBEDDING_MODEL"))
+                    .unwrap_or_else(|_| "jinaai/jina-embeddings-v5-omni-small".into())
+                    .into(),
+            );
+        }
+        if profile == "byrag" && byrag_degraded {
+            obj.insert(
+                "capabilities_note".into(),
+                json!(
+                    "byrag profile delegates Qdrant/Neo4j/rerank/vector to upstream BY_RAG status"
+                ),
+            );
+        }
     }
-    Json(body)
+    let status = if byrag_degraded {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    (status, Json(body)).into_response()
 }
 
-async fn readyz_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ok = match &state.backend {
-        MemoryBackendHandle::Local(_) => {
-            match state.backend.as_backend().status().await.get("file_root") {
-                Some(_) => true,
-                None => true,
-            }
+fn health_checks(
+    state: &AppState,
+    byrag_unreachable: bool,
+    byrag_degraded: bool,
+    caps: &Value,
+) -> Value {
+    let mut checks = serde_json::Map::new();
+    checks.insert("store".into(), json!(!byrag_unreachable));
+    checks.insert("retrieve".into(), json!(!byrag_degraded));
+    if matches!(state.backend, MemoryBackendHandle::Local(_)) {
+        checks.insert("fts".into(), json!(caps["fts"] == "ok"));
+        if caps["vector_enabled"].as_bool().unwrap_or(false) {
+            checks.insert("vector".into(), json!(true));
         }
+        if caps["decision"] == "configured" {
+            checks.insert("decision".into(), json!(true));
+        }
+    }
+    Value::Object(checks)
+}
+
+async fn readyz_handler(State(state): State<AppState>) -> Response {
+    let ok = match &state.backend {
+        MemoryBackendHandle::Local(_) => state
+            .backend
+            .as_backend()
+            .status()
+            .await
+            .get("file_root")
+            .is_some(),
         MemoryBackendHandle::Byrag(b) => b.probe_startup().await.0,
     };
     let profile = profile_of(&state);
@@ -309,9 +355,9 @@ async fn readyz_handler(State(state): State<AppState>, headers: HeaderMap) -> Re
         "status": if ok { "ready" } else { "not_ready" },
         "mode": profile,
         "profile": profile,
-        "degraded": !ok
+        "degraded": !ok,
+        "storage_profile_dual_configured": dual_profile_configured(),
     });
-    let _ = headers;
     if ok {
         (StatusCode::OK, Json(payload)).into_response()
     } else {
@@ -319,12 +365,28 @@ async fn readyz_handler(State(state): State<AppState>, headers: HeaderMap) -> Re
     }
 }
 
-enum Ctx {
-    Service,
-    Gateway(Box<AuthPrincipal>),
+#[derive(Clone)]
+struct Ctx {
+    principal: AuthPrincipal,
+    is_service_key: bool,
 }
 
-async fn authorize(state: &AppState, headers: &HeaderMap, body: &Value) -> Result<Ctx, ApiError> {
+async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    if path == "/metrics" || path == "/metrics.json" {
+        return next.run(req).await;
+    }
+    let headers = req.headers().clone();
+    match authorize(&state, &headers) {
+        Ok(ctx) => {
+            req.extensions_mut().insert(ctx);
+            next.run(req).await
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+fn authorize(state: &AppState, headers: &HeaderMap) -> Result<Ctx, ApiError> {
     let key_header = headers
         .get("x-agent-memory-service-key")
         .and_then(|v| v.to_str().ok());
@@ -345,12 +407,15 @@ async fn authorize(state: &AppState, headers: &HeaderMap, body: &Value) -> Resul
         })
         .or_else(|| cookie_token(headers));
 
-    if let Some(key) = key_header {
+    if let Some(key) = key_header.filter(|k| !k.trim().is_empty()) {
         if let Some(expected) = &state.config.service_api_key {
             let ok =
                 key.len() == expected.len() && key.as_bytes().ct_eq(expected.as_bytes()).into();
             if ok && !matches!(state.config.auth_mode, AuthMode::JwtOnly) {
-                return Ok(Ctx::Service);
+                return Ok(Ctx {
+                    principal: server_service_principal(state),
+                    is_service_key: true,
+                });
             }
             if !matches!(state.config.auth_mode, AuthMode::JwtOnly) {
                 return Err(ApiError::new(401, "Unauthorized"));
@@ -361,52 +426,64 @@ async fn authorize(state: &AppState, headers: &HeaderMap, body: &Value) -> Resul
                 "AGENT_MEMORY_SERVICE_API_KEY must be configured",
             ));
         }
+    } else if key_header.is_some() {
+        return Err(ApiError::new(401, "Unauthorized"));
     }
 
-    if (matches!(state.config.auth_mode, AuthMode::JwtOnly) || bearer_token.is_some())
-        && !matches!(state.config.auth_mode, AuthMode::ServiceKeyOnly)
-    {
-        if let Some(token) = bearer_token {
-            let mut principal =
-                auth::authenticate_principal_with_headers(&state.config, &token, headers).map_err(
-                    |e| {
-                        if e.contains("x-workspace-id does not match") {
-                            ApiError::new(403, e)
-                        } else {
-                            ApiError::new(401, e)
-                        }
-                    },
-                )?;
-            // For service-level calls that only need principal (e.g. status), keep role resolved.
-            if principal.workspace_id.is_some() {
-                auth::assert_workspace_access(&state.config, &mut principal, false)
-                    .map_err(|e| ApiError::new(403, e))?;
-            }
-            return Ok(Ctx::Gateway(Box::new(principal)));
-        }
+    if matches!(state.config.auth_mode, AuthMode::ServiceKeyOnly) {
         return Err(ApiError::new(
             401,
             "Missing Authorization header or portal_access_token cookie",
         ));
     }
 
-    // Pure service-key path
-    if state.config.service_api_key.is_some() {
-        if key_header.is_some() {
-            return Err(ApiError::new(401, "Unauthorized"));
+    let token = bearer_token.ok_or_else(|| {
+        ApiError::new(
+            401,
+            "Missing Authorization header or portal_access_token cookie",
+        )
+    })?;
+    let mut principal = auth::authenticate_principal_with_headers(&state.config, &token, headers)
+        .map_err(|e| {
+        if e.contains("x-workspace-id does not match") {
+            ApiError::new(403, e)
+        } else {
+            ApiError::new(401, e)
         }
-        // Also allow end-user JWT only if auth_mode allows; already handled above.
-        return Err(ApiError::new(401, "Unauthorized"));
+    })?;
+    if principal.workspace_id.is_some() {
+        auth::assert_workspace_access(&state.config, &mut principal, false)
+            .map_err(|e| ApiError::new(403, e))?;
     }
-    if state.config.is_production || !state.config.allow_unauth_local_dev {
-        // If body provides tenant/workspace for service calls without configured key, Python rejects unless local dev allowed.
-        let _ = body;
-        return Err(ApiError::new(
-            500,
-            "AGENT_MEMORY_SERVICE_API_KEY must be configured",
-        ));
+    Ok(Ctx {
+        principal,
+        is_service_key: false,
+    })
+}
+
+fn server_service_principal(state: &AppState) -> AuthPrincipal {
+    let claims = Claims {
+        sub: "service".into(),
+        tenant_id: "service".into(),
+        exp: i64::MAX,
+        iat: None,
+        aud: None,
+        role: Some("service".into()),
+        workspace_id: None,
+        workspaces: None,
+        jti: None,
+    };
+    AuthPrincipal {
+        sub: claims.sub.clone(),
+        tenant_id: claims.tenant_id.clone(),
+        workspace_id: None,
+        role: Some(if state.config.allow_privileged_service_actor {
+            "admin".into()
+        } else {
+            "service".into()
+        }),
+        claims,
     }
-    Ok(Ctx::Service)
 }
 
 fn cookie_token(headers: &HeaderMap) -> Option<String> {
@@ -429,6 +506,8 @@ fn apply_gateway_scope(
     is_write: bool,
     is_proxy_shape: bool,
 ) -> Result<(), ApiError> {
+    // Deny client actor elevation before deriving any trusted scope fields.
+    sanitize_client_actor_fields(val.as_object(), principal, state)?;
     let obj = val
         .as_object_mut()
         .ok_or_else(|| ApiError::new(422, "object body required"))?;
@@ -464,13 +543,7 @@ fn apply_gateway_scope(
         }
     }
 
-    obj.insert(
-        "tenant_id".into(),
-        Value::String(principal.tenant_id.clone()),
-    );
-    obj.insert("workspace_id".into(), Value::String(ws.clone()));
-    obj.insert("actor_user_id".into(), Value::String(principal.sub.clone()));
-    obj.insert("actor_role".into(), Value::String(role.to_string()));
+    apply_derived_scope(obj, principal, &ws, role, true, true);
     let requested_user_top = obj
         .get("user_id")
         .and_then(|v| v.as_str())
@@ -556,9 +629,99 @@ fn apply_gateway_scope(
     Ok(())
 }
 
+fn sanitize_client_actor_fields(
+    obj: Option<&Map<String, Value>>,
+    principal: &AuthPrincipal,
+    state: &AppState,
+) -> Result<(), ApiError> {
+    let Some(obj) = obj else {
+        return Ok(());
+    };
+    if let Some(role) = obj
+        .get("actor_role")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let lower = role.to_ascii_lowercase();
+        let privileged = matches!(lower.as_str(), "service" | "admin" | "system");
+        let explicitly_allowed = state.config.allow_privileged_service_actor
+            && principal.role.as_deref() == Some("admin")
+            && matches!(lower.as_str(), "service" | "admin");
+        if privileged && !explicitly_allowed {
+            return Err(ApiError::new(
+                403,
+                "client-supplied privileged actor_role is forbidden",
+            ));
+        }
+    }
+    if let Some(actor) = obj
+        .get("actor_user_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if principal.role.as_deref() != Some("admin") && actor != principal.sub {
+            return Err(ApiError::new(
+                403,
+                "client-supplied actor_user_id is forbidden",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn apply_derived_scope(
+    obj: &mut Map<String, Value>,
+    principal: &AuthPrincipal,
+    ws: &str,
+    role: &str,
+    overwrite_workspace: bool,
+    overwrite_tenant: bool,
+) {
+    if overwrite_tenant || !obj.contains_key("tenant_id") {
+        obj.insert(
+            "tenant_id".into(),
+            Value::String(principal.tenant_id.clone()),
+        );
+    }
+    if overwrite_workspace || !ws.is_empty() || !obj.contains_key("workspace_id") {
+        obj.insert("workspace_id".into(), Value::String(ws.to_string()));
+    }
+    obj.insert("actor_user_id".into(), Value::String(principal.sub.clone()));
+    obj.insert("actor_role".into(), Value::String(role.to_string()));
+}
+
+fn scope_service_body(
+    val: &mut Value,
+    principal: &AuthPrincipal,
+    state: &AppState,
+    is_write: bool,
+    is_proxy_shape: bool,
+) -> Result<(), ApiError> {
+    if !val.is_object() {
+        return Ok(());
+    }
+    let role = if state.config.allow_privileged_service_actor {
+        "admin"
+    } else {
+        "service"
+    };
+    sanitize_client_actor_fields(val.as_object(), principal, state)?;
+    if is_write {
+        normalize_service_write_metadata(val);
+    }
+    let obj = val.as_object_mut().expect("validated object body");
+    // Service-key callers select their own tenant/workspace via the request body;
+    // only actor identity is server-derived. Overwriting tenant_id with literal
+    // "service" would collapse every tenant's data into one tenant namespace.
+    apply_derived_scope(obj, principal, "", role, false, false);
+    let _ = is_proxy_shape;
+    Ok(())
+}
+
 async fn dispatch<T: serde::Serialize>(
     state: &AppState,
-    ctx: &Ctx,
     path: &str,
     payload: &T,
 ) -> Result<Value, BackendError> {
@@ -570,32 +733,31 @@ async fn dispatch<T: serde::Serialize>(
         timeout,
     }) = &state.upstream
     {
-        if matches!(ctx, Ctx::Gateway(_)) {
-            let mut req = client
-                .post(format!("{base_url}{path}"))
-                .json(&body)
-                .timeout(*timeout);
-            if let Some(k) = service_key {
-                req = req.header("x-agent-memory-service-key", k.as_str());
-            }
-            let resp = req.send().await.map_err(|e| {
-                BackendError::unavailable(format!("memory service unreachable: {e}"))
-            })?;
-            let status = resp.status();
-            let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            if !status.is_success() {
-                let detail = val
-                    .get("detail")
-                    .and_then(|d| d.as_str())
-                    .unwrap_or("memory service error")
-                    .to_string();
-                return Err(BackendError::new(status.as_u16(), detail));
-            }
-            if val.get("status").and_then(|s| s.as_str()) == Some("success") {
-                return Ok(val.get("data").cloned().unwrap_or(Value::Null));
-            }
-            return Ok(val);
+        let mut req = client
+            .post(format!("{base_url}{path}"))
+            .json(&body)
+            .timeout(*timeout);
+        if let Some(k) = service_key {
+            req = req.header("x-agent-memory-service-key", k.as_str());
         }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| BackendError::unavailable(format!("memory service unreachable: {e}")))?;
+        let status = resp.status();
+        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            let detail = val
+                .get("detail")
+                .and_then(|d| d.as_str())
+                .unwrap_or("memory service error")
+                .to_string();
+            return Err(BackendError::new(status.as_u16(), detail));
+        }
+        if val.get("status").and_then(|s| s.as_str()) == Some("success") {
+            return Ok(val.get("data").cloned().unwrap_or(Value::Null));
+        }
+        return Ok(val);
     }
     let backend = state.backend.as_backend();
     match path {
@@ -658,12 +820,12 @@ fn parse_body(raw: &[u8]) -> Result<Value, ApiError> {
 
 async fn write_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
     raw: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let mut val = parse_body(&raw)?;
-    let ctx = authorize(&state, &headers, &val).await?;
-    if let Ctx::Gateway(p) = &ctx {
+    let p = &ctx.principal;
+    if !ctx.is_service_key {
         if p.workspace_id.is_none() {
             return Err(ApiError::new(400, "Missing x-workspace-id"));
         }
@@ -673,13 +835,13 @@ async fn write_handler(
                 .get("metadata")
                 .and_then(|m| m.get("memory_kind"))
                 .is_none();
-        apply_gateway_scope(&mut val, p.as_ref(), &state, true, is_proxy_shape)?;
+        apply_gateway_scope(&mut val, p, &state, true, is_proxy_shape)?;
     } else {
-        normalize_service_write_metadata(&mut val);
+        scope_service_body(&mut val, p, &state, true, false)?;
     }
     let req: WriteRequest =
         serde_json::from_value(val).map_err(|e| ApiError::new(422, format!("{e}")))?;
-    let data = dispatch(&state, &ctx, "/v1/memory/write", &req)
+    let data = dispatch(&state, "/v1/memory/write", &req)
         .await
         .map_err(|e| ApiError::from_backend(&e))?;
     Ok(Json(success_json(data)))
@@ -708,27 +870,31 @@ fn normalize_service_write_metadata(val: &mut Value) {
 
 async fn search_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
     raw: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let mut val = parse_body(&raw)?;
-    let ctx = authorize(&state, &headers, &val).await?;
-    if let Ctx::Gateway(p) = &ctx {
+    let p = &ctx.principal;
+    if !ctx.is_service_key {
         if p.workspace_id.is_none() {
             return Err(ApiError::new(400, "Missing x-workspace-id"));
         }
-        let has_top_k = val
-            .get("top_k")
-            .and_then(|v| v.as_i64())
-            .map(|n| n > 0)
-            .unwrap_or(false);
-        if !has_top_k {
-            val["top_k"] = json!(20);
-        }
-        apply_gateway_scope(&mut val, p.as_ref(), &state, false, true)?;
+    } else {
+        scope_service_body(&mut val, p, &state, false, true)?;
+    }
+    let has_top_k = val
+        .get("top_k")
+        .and_then(|v| v.as_i64())
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    if !has_top_k {
+        val["top_k"] = json!(20);
+    }
+    if !ctx.is_service_key {
+        apply_gateway_scope(&mut val, p, &state, false, true)?;
     }
     let req: SearchRequest = parse_with_scope(val)?;
-    let data = dispatch(&state, &ctx, "/v1/memory/search", &req)
+    let data = dispatch(&state, "/v1/memory/search", &req)
         .await
         .map_err(|e| ApiError::from_backend(&e))?;
     Ok(Json(success_json(data)))
@@ -736,19 +902,21 @@ async fn search_handler(
 
 async fn read_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
     raw: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let mut val = parse_body(&raw)?;
-    let ctx = authorize(&state, &headers, &val).await?;
-    if let Ctx::Gateway(p) = &ctx {
+    let p = &ctx.principal;
+    if !ctx.is_service_key {
         if p.workspace_id.is_none() {
             return Err(ApiError::new(400, "Missing x-workspace-id"));
         }
-        apply_gateway_scope(&mut val, p.as_ref(), &state, false, false)?;
+        apply_gateway_scope(&mut val, p, &state, false, false)?;
+    } else {
+        scope_service_body(&mut val, p, &state, false, false)?;
     }
     let req: ReadRequest = parse_with_scope(val)?;
-    let data = dispatch(&state, &ctx, "/v1/memory/read", &req)
+    let data = dispatch(&state, "/v1/memory/read", &req)
         .await
         .map_err(|e| ApiError::from_backend(&e))?;
     Ok(Json(success_json(data)))
@@ -756,19 +924,21 @@ async fn read_handler(
 
 async fn get_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
     raw: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let mut val = parse_body(&raw)?;
-    let ctx = authorize(&state, &headers, &val).await?;
-    if let Ctx::Gateway(p) = &ctx {
+    let p = &ctx.principal;
+    if !ctx.is_service_key {
         if p.workspace_id.is_none() {
             return Err(ApiError::new(400, "Missing x-workspace-id"));
         }
-        apply_gateway_scope(&mut val, p.as_ref(), &state, false, false)?;
+        apply_gateway_scope(&mut val, p, &state, false, false)?;
+    } else {
+        scope_service_body(&mut val, p, &state, false, false)?;
     }
     let req: GetRequest = parse_with_scope(val)?;
-    let data = dispatch(&state, &ctx, "/v1/memory/get", &req)
+    let data = dispatch(&state, "/v1/memory/get", &req)
         .await
         .map_err(|e| ApiError::from_backend(&e))?;
     Ok(Json(success_json(data)))
@@ -776,21 +946,23 @@ async fn get_handler(
 
 async fn delete_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
     raw: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let mut val = parse_body(&raw)?;
-    let ctx = authorize(&state, &headers, &val).await?;
-    if let Ctx::Gateway(p) = &ctx {
+    let p = &ctx.principal;
+    if !ctx.is_service_key {
         if p.workspace_id.is_none() {
             return Err(ApiError::new(400, "Missing x-workspace-id"));
         }
-        apply_gateway_scope(&mut val, p.as_ref(), &state, false, false)?;
+        apply_gateway_scope(&mut val, p, &state, false, false)?;
+    } else {
+        scope_service_body(&mut val, p, &state, false, false)?;
     }
     let req: DeleteRequest = parse_with_scope(val)?;
     req.validate_selector()
         .map_err(|e| ApiError::new(e.status, e.detail))?;
-    let data = dispatch(&state, &ctx, "/v1/memory/delete", &req)
+    let data = dispatch(&state, "/v1/memory/delete", &req)
         .await
         .map_err(|e| ApiError::from_backend(&e))?;
     Ok(Json(success_json(data)))
@@ -798,19 +970,21 @@ async fn delete_handler(
 
 async fn stats_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
     raw: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let mut val = parse_body(&raw)?;
-    let ctx = authorize(&state, &headers, &val).await?;
-    if let Ctx::Gateway(p) = &ctx {
+    let p = &ctx.principal;
+    if !ctx.is_service_key {
         if p.workspace_id.is_none() {
             return Err(ApiError::new(400, "Missing x-workspace-id"));
         }
-        apply_gateway_scope(&mut val, p.as_ref(), &state, false, false)?;
+        apply_gateway_scope(&mut val, p, &state, false, false)?;
+    } else {
+        scope_service_body(&mut val, p, &state, false, false)?;
     }
     let req: StatsRequest = parse_with_scope(val)?;
-    let data = dispatch(&state, &ctx, "/v1/memory/stats", &req)
+    let data = dispatch(&state, "/v1/memory/stats", &req)
         .await
         .map_err(|e| ApiError::from_backend(&e))?;
     Ok(Json(success_json(data)))
@@ -818,19 +992,21 @@ async fn stats_handler(
 
 async fn rebuild_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
     raw: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let mut val = parse_body(&raw)?;
-    let ctx = authorize(&state, &headers, &val).await?;
-    if let Ctx::Gateway(p) = &ctx {
+    let p = &ctx.principal;
+    if !ctx.is_service_key {
         if p.workspace_id.is_none() {
             return Err(ApiError::new(400, "Missing x-workspace-id"));
         }
-        apply_gateway_scope(&mut val, p.as_ref(), &state, false, false)?;
+        apply_gateway_scope(&mut val, p, &state, false, false)?;
+    } else {
+        scope_service_body(&mut val, p, &state, false, false)?;
     }
     let req: RebuildRequest = parse_with_scope(val)?;
-    let data = dispatch(&state, &ctx, "/v1/memory/index/rebuild", &req)
+    let data = dispatch(&state, "/v1/memory/index/rebuild", &req)
         .await
         .map_err(|e| ApiError::from_backend(&e))?;
     Ok(Json(success_json(data)))
@@ -838,12 +1014,12 @@ async fn rebuild_handler(
 
 async fn retrieve_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
     raw: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let mut val = parse_body(&raw)?;
-    let ctx = authorize(&state, &headers, &val).await?;
-    if let Ctx::Gateway(p) = &ctx {
+    let p = &ctx.principal;
+    if !ctx.is_service_key {
         if p.workspace_id.is_none() {
             return Err(ApiError::new(400, "Missing x-workspace-id"));
         }
@@ -861,15 +1037,9 @@ async fn retrieve_handler(
                 }
             }
         }
-        apply_gateway_scope(&mut val, p.as_ref(), &state, false, false)?;
-    } else if val
-        .get("actor_user_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .is_empty()
-        && val.get("actor_role").is_none()
-    {
-        val["actor_role"] = Value::String("service".into());
+        apply_gateway_scope(&mut val, p, &state, false, false)?;
+    } else {
+        scope_service_body(&mut val, p, &state, false, false)?;
     }
     let req: RetrieveRequest = parse_with_scope(val)?;
     let data = match state.backend.as_backend().retrieve(req).await {
@@ -883,10 +1053,8 @@ async fn retrieve_handler(
 
 async fn status_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    axum::extract::Extension(_ctx): axum::extract::Extension<Ctx>,
 ) -> Result<Json<Value>, ApiError> {
-    let ctx = authorize(&state, &headers, &Value::Null).await?;
-    let _ = ctx;
     let profile = profile_of(&state);
     let caps = common_status_caps(&state);
     let mut data = match &state.backend {
@@ -915,19 +1083,22 @@ async fn status_handler(
             "bulk_retrieve",
             "fts",
             "vector",
-            "rerank",
             "decision",
-            "llm",
             "vector_enabled",
-            "embedding_model",
-            "rerank_model",
             "decision_model",
-            "llm_model",
         ] {
             if k == "retrieve" || k == "bulk_retrieve" {
                 continue;
             }
             obj.entry(k.to_string()).or_insert_with(|| caps[k].clone());
+        }
+        if profile == "byrag" {
+            obj.insert(
+                "delegated_capabilities".into(),
+                json!(
+                    "Qdrant/Neo4j/rerank/vector are reported by upstream BY_RAG status, not by AMF"
+                ),
+            );
         }
         obj.insert(
             "retrieve".to_string(),
@@ -956,15 +1127,12 @@ async fn status_handler(
         }
         obj.insert(
             "checks".into(),
-            json!({
-                "store": !degraded,
-                "retrieve": obj.get("retrieve").and_then(|v| v.as_str()) != Some("unavailable"),
-                "fts": profile == "simple" || !degraded,
-                "vector": caps["vector"] == "enabled",
-                "rerank": caps["rerank"] != "disabled",
-                "decision": caps["decision"] != "disabled",
-                "llm": caps["llm"] != "disabled",
-            }),
+            health_checks(
+                &state,
+                degraded,
+                obj.get("retrieve").and_then(|v| v.as_str()) == Some("unavailable"),
+                &caps,
+            ),
         );
     }
     Ok(Json(success_json(data)))
@@ -972,32 +1140,26 @@ async fn status_handler(
 
 async fn context_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
     raw: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let mut val = parse_body(&raw)?;
-    let ctx = authorize(&state, &headers, &val).await?;
-    if let Ctx::Gateway(p) = &ctx {
+    let p = &ctx.principal;
+    if !ctx.is_service_key {
         if p.workspace_id.is_none() {
             return Err(ApiError::new(400, "Missing x-workspace-id"));
         }
-        apply_gateway_scope(&mut val, p.as_ref(), &state, false, false)?;
-        if val
-            .get("user_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .is_empty()
+        apply_gateway_scope(&mut val, p, &state, false, false)?;
+        let requested_uid = val.get("user_id").and_then(|v| v.as_str()).unwrap_or("");
+        if !requested_uid.is_empty() && requested_uid != p.sub && p.role.as_deref() != Some("admin")
         {
+            return Err(ApiError::new(403, "memory user scope denied"));
+        }
+        if requested_uid.is_empty() {
             val["user_id"] = Value::String(p.sub.clone());
         }
-    } else if val
-        .get("actor_user_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .is_empty()
-        && val.get("actor_role").is_none()
-    {
-        val["actor_role"] = Value::String("service".into());
+    } else {
+        scope_service_body(&mut val, p, &state, false, false)?;
     }
     let req: ContextRequest = parse_with_scope(val)?;
     let result = if let Some(planner) = &state.context_planner {
@@ -1017,6 +1179,7 @@ async fn context_handler(
         "prefix_stable": result.prefix_stable,
         "prompt_chars": result.prompt_chars,
         "degraded": result.degraded,
+        "state": result.state,
     }))))
 }
 

@@ -297,6 +297,8 @@ pub struct WorkspaceIndex {
     sqlite_path: PathBuf,
     sqlite: Mutex<Option<Connection>>,
     inner: RwLock<Inner>,
+    generation: std::sync::atomic::AtomicU64,
+    memory_gen: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, Clone)]
@@ -358,10 +360,18 @@ impl WorkspaceIndex {
                 tri_postings: HashMap::new(),
                 total_len: 0.0,
             }),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            memory_gen: std::sync::atomic::AtomicU64::new(0),
         };
         idx.init_sqlite()?;
         idx.load_from_disk()?;
         Ok(idx)
+    }
+
+    /// Monotonic counter of SQLite index mutations; used to detect commits that
+    /// completed between a workspace file check and the subsequent index load.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn init_sqlite(&self) -> Result<(), String> {
@@ -383,7 +393,8 @@ impl WorkspaceIndex {
                line_start INTEGER NOT NULL,
                content TEXT NOT NULL,
                tokens TEXT NOT NULL,
-               metadata_json TEXT NOT NULL
+               metadata_json TEXT NOT NULL,
+               vector BLOB
              );
              CREATE INDEX IF NOT EXISTS idx_docs_path ON docs(path);
              CREATE INDEX IF NOT EXISTS idx_docs_tier ON docs(tier);
@@ -395,40 +406,67 @@ impl WorkspaceIndex {
                INSERT INTO docs_fts(docs_fts, rowid, tokens) VALUES('delete', old.rowid, old.tokens);
              END;",
         ).map_err(|e| e.to_string())?;
+        let has_vector_col = conn
+            .prepare("PRAGMA table_info(docs)")
+            .and_then(|mut stmt| {
+                let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                for col in cols {
+                    if col.as_deref() == Ok("vector") {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .unwrap_or(false);
+        if !has_vector_col {
+            conn.execute("ALTER TABLE docs ADD COLUMN vector BLOB", [])
+                .map_err(|e| e.to_string())?;
+        }
         *self.sqlite.lock() = Some(conn);
         Ok(())
     }
 
     fn load_from_disk(&self) -> Result<(), String> {
-        let guard = self.sqlite.lock();
-        let Some(conn) = guard.as_ref() else {
-            return Ok(());
-        };
-        let mut stmt = conn.prepare("SELECT doc_key, path, entry_id, tier, scope, memory_kind, created_at, line_start, content, metadata_json FROM docs")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| {
-                let meta_s: String = r.get(9)?;
-                let meta: Map<String, Value> = serde_json::from_str(&meta_s).unwrap_or_default();
-                Ok(DocInput {
-                    doc_key: r.get(0)?,
-                    path: r.get(1)?,
-                    entry_id: r.get(2)?,
-                    tier: r.get(3)?,
-                    scope: r.get(4)?,
-                    memory_kind: r.get(5)?,
-                    created_at: r.get(6)?,
-                    line: r.get(7)?,
-                    content: r.get(8)?,
-                    metadata: meta,
-                    vector: None,
+        let rows_data: Vec<DocInput> = {
+            let guard = self.sqlite.lock();
+            let Some(conn) = guard.as_ref() else {
+                return Ok(());
+            };
+            let mut stmt = conn.prepare("SELECT doc_key, path, entry_id, tier, scope, memory_kind, created_at, line_start, content, metadata_json, vector FROM docs")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let meta_s: String = r.get(9)?;
+                    let meta: Map<String, Value> =
+                        serde_json::from_str(&meta_s).unwrap_or_default();
+                    let blob: Option<Vec<u8>> = r.get(10)?;
+                    Ok(DocInput {
+                        doc_key: r.get(0)?,
+                        path: r.get(1)?,
+                        entry_id: r.get(2)?,
+                        tier: r.get(3)?,
+                        scope: r.get(4)?,
+                        memory_kind: r.get(5)?,
+                        created_at: r.get(6)?,
+                        line: r.get(7)?,
+                        content: r.get(8)?,
+                        metadata: meta,
+                        vector: blob.as_deref().and_then(decode_vector_blob),
+                    })
                 })
-            })
-            .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?;
+            rows.flatten().collect()
+        };
         let mut inner = self.inner.write();
-        for row in rows.flatten() {
+        for row in rows_data {
             insert_inner(&mut inner, row);
         }
+        let gen = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        self.memory_gen
+            .store(gen, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -447,6 +485,10 @@ impl WorkspaceIndex {
             }
             tx.commit().map_err(|e| e.to_string())?;
         }
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.memory_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 
@@ -463,8 +505,8 @@ impl WorkspaceIndex {
         )
         .map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO docs (doc_key, path, entry_id, tier, scope, memory_kind, created_at, line_start, content, tokens, metadata_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![input.doc_key, input.path, input.entry_id, input.tier, input.scope, input.memory_kind, input.created_at, input.line, input.content, token_str, Value::Object(input.metadata.clone()).to_string()],
+            "INSERT INTO docs (doc_key, path, entry_id, tier, scope, memory_kind, created_at, line_start, content, tokens, metadata_json, vector) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![input.doc_key, input.path, input.entry_id, input.tier, input.scope, input.memory_kind, input.created_at, input.line, input.content, token_str, Value::Object(input.metadata.clone()).to_string(), input.vector.as_deref().and_then(encode_vector_blob)],
         ).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -479,6 +521,10 @@ impl WorkspaceIndex {
             conn.execute("DELETE FROM docs WHERE path = ?1", params![path])
                 .map_err(|e| e.to_string())?;
         }
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.memory_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(removed)
     }
 
@@ -492,10 +538,42 @@ impl WorkspaceIndex {
             conn.execute("DELETE FROM docs WHERE doc_key = ?1", params![doc_key])
                 .map_err(|e| e.to_string())?;
         }
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.memory_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(removed)
     }
 
     pub fn rebuild_from_files(&self, ws_root: &Path) -> Result<usize, String> {
+        // Snapshot persisted vectors from SQLite before clearing `docs` so rebuild
+        // restores vectors even though Markdown files do not embed vector blobs.
+        let mut vectors_by_key: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut vectors_by_path_line: HashMap<(String, i64), Vec<f32>> = HashMap::new();
+        {
+            let guard = self.sqlite.lock();
+            if let Some(conn) = guard.as_ref() {
+                let mut stmt = conn
+                    .prepare("SELECT doc_key, path, line_start, vector FROM docs WHERE vector IS NOT NULL")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, Option<Vec<u8>>>(3)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for (key, path, line, blob) in rows.flatten() {
+                    if let Some(vec) = blob.as_deref().and_then(decode_vector_blob) {
+                        vectors_by_path_line.insert((path, line), vec.clone());
+                        vectors_by_key.insert(key, vec);
+                    }
+                }
+            }
+        }
         self.remove_all()?;
         let files = list_md_files(ws_root);
         let mut count = 0;
@@ -520,6 +598,11 @@ impl WorkspaceIndex {
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| format!("{rel}:{}", entry.start_line));
+                let vector = vectors_by_key.get(&key).cloned().or_else(|| {
+                    vectors_by_path_line
+                        .get(&(rel.clone(), entry.start_line))
+                        .cloned()
+                });
                 let tier = meta
                     .get("tier")
                     .and_then(|v| v.as_str())
@@ -547,7 +630,7 @@ impl WorkspaceIndex {
                         .map(|s| s.to_string()),
                     content,
                     metadata: meta,
-                    vector: None,
+                    vector,
                 });
                 count += 1;
             }
@@ -557,6 +640,58 @@ impl WorkspaceIndex {
             self.upsert_docs(chunk)?;
         }
         Ok(count)
+    }
+
+    pub fn vector_count(&self) -> usize {
+        self.inner
+            .read()
+            .docs
+            .values()
+            .filter(|d| d.input.vector.is_some())
+            .count()
+    }
+
+    /// True when the derived SQLite index is missing or older than any Markdown
+    /// file in the workspace. WAL files are checked because commits in WAL mode
+    /// update `index.sqlite-wal` without touching `index.sqlite`'s mtime.
+    pub fn index_is_stale(&self, ws_root: &Path) -> bool {
+        if index_is_stale(ws_root, &self.sqlite_path) || self.is_empty_with_files(ws_root) {
+            return true;
+        }
+        // Also detect external deletions or new files that did not change mtime ordering.
+        let disk_paths: std::collections::HashSet<String> = list_md_files(ws_root)
+            .into_iter()
+            .filter_map(|p| {
+                p.strip_prefix(ws_root)
+                    .ok()
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+            })
+            .collect();
+        self.indexed_paths() != disk_paths
+    }
+
+    /// True when Markdown files exist on disk but the in-memory index is empty.
+    pub fn is_empty_with_files(&self, ws_root: &Path) -> bool {
+        self.indexed_count() == 0 && !list_md_files(ws_root).is_empty()
+    }
+
+    pub fn indexed_paths(&self) -> std::collections::HashSet<String> {
+        self.inner
+            .read()
+            .by_path
+            .keys()
+            .filter(|p| !p.is_empty())
+            .cloned()
+            .collect()
+    }
+
+    /// True when SQLite has unapplied in-memory updates (in-flight commit worker batch).
+    pub fn has_unapplied_memory_batch(&self) -> bool {
+        self.generation() != self.memory_generation()
+    }
+
+    pub fn memory_generation(&self) -> u64 {
+        self.memory_gen.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn remove_all(&self) -> Result<(), String> {
@@ -573,6 +708,10 @@ impl WorkspaceIndex {
             conn.execute("DELETE FROM docs", [])
                 .map_err(|e| e.to_string())?;
         }
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.memory_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 
@@ -593,6 +732,8 @@ impl WorkspaceIndex {
             }
             tx.commit().map_err(|e| e.to_string())?;
         }
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 
@@ -604,9 +745,15 @@ impl WorkspaceIndex {
         for input in upserts {
             insert_inner(&mut inner, input.clone());
         }
+        self.memory_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     pub fn mtime_path(&self) -> &Path {
+        &self.sqlite_path
+    }
+
+    pub fn sqlite_path(&self) -> &Path {
         &self.sqlite_path
     }
 
@@ -681,6 +828,7 @@ impl WorkspaceIndex {
         if q_terms.is_empty() {
             return Vec::new();
         }
+        let q_lower = query.trim().to_lowercase();
         let avgdl = if inner.total_len > 0.0 {
             inner.total_len / n_docs
         } else {
@@ -707,9 +855,40 @@ impl WorkspaceIndex {
                 }
             }
         }
+        // Trigram recall for exact substring queries (e.g. `fact` inside `STABLE_FACT_ALPHA`)
+        // that do not appear as standalone tokens because `_`/`-`/`.` stay in tokens.
+        // Every candidate must contain the full query substring verbatim; no fuzzy overlap.
+        let q_compact: String = q_lower.chars().filter(|c| !c.is_whitespace()).collect();
+        if q_compact.chars().count() >= 3 {
+            let q_tris: HashSet<u64> = trigrams(&q_compact);
+            let mut tri_counts: HashMap<String, usize> = HashMap::new();
+            for tri in &q_tris {
+                if let Some(keys) = inner.tri_postings.get(tri) {
+                    for k in keys {
+                        *tri_counts.entry(k.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+            for (doc_key, count) in tri_counts {
+                if count < q_tris.len() || candidate_scores.contains_key(&doc_key) {
+                    continue;
+                }
+                if let Some(doc) = inner.docs.get(&doc_key) {
+                    if doc_matches(doc, filters) {
+                        let compact_lower: String = doc
+                            .lower_content
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect();
+                        if compact_lower.contains(&q_compact) {
+                            candidate_scores.insert(doc_key, 0.5);
+                        }
+                    }
+                }
+            }
+        }
 
         let mut scored: Vec<(String, f64)> = Vec::new();
-        let q_lower = query.trim().to_lowercase();
         for (doc_key, base) in candidate_scores {
             let doc = &inner.docs[&doc_key];
             if !doc_matches(doc, filters) {
@@ -940,6 +1119,50 @@ pub fn list_md_files(root: &Path) -> Vec<PathBuf> {
     walk(root, &mut out);
     out.sort();
     out
+}
+
+fn encode_vector_blob(vec: &[f32]) -> Option<Vec<u8>> {
+    if vec.is_empty() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(vec.len() * 4);
+    for v in vec {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    Some(bytes)
+}
+
+fn decode_vector_blob(bytes: &[u8]) -> Option<Vec<f32>> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    Some(
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+    )
+}
+
+/// Staleness check shared by `WorkspaceIndex` and `LocalFileBackend`.
+/// Compares Markdown mtimes against both `index.sqlite` and `index.sqlite-wal`
+/// (WAL commits do not update the main SQLite file's mtime until checkpoint).
+pub fn index_is_stale(ws_root: &Path, sqlite_path: &Path) -> bool {
+    let modified_of = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let Some(main_time) = modified_of(sqlite_path) else {
+        return true;
+    };
+    let mut index_time = main_time;
+    let mut wal_path = sqlite_path.as_os_str().to_owned();
+    wal_path.push("-wal");
+    if let Some(wal_time) = modified_of(Path::new(&wal_path)) {
+        if wal_time > index_time {
+            index_time = wal_time;
+        }
+    }
+    list_md_files(ws_root)
+        .into_iter()
+        .any(|path| modified_of(&path).map(|t| t > index_time).unwrap_or(false))
 }
 
 pub type SharedIndex = Arc<WorkspaceIndex>;

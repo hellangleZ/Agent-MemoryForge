@@ -289,6 +289,9 @@ pub struct ContextRequest {
     pub user_id: Option<String>,
     #[serde(default)]
     pub conversation_id: Option<String>,
+    /// Required to include working-memory (WM) lane; WM reads are task-scoped.
+    #[serde(default)]
+    pub task_id: Option<String>,
     #[serde(default)]
     pub system_prompt: Option<String>,
     #[serde(default = "default_top_k")]
@@ -336,6 +339,13 @@ pub struct ContextData {
     pub prompt_chars: usize,
     #[serde(default)]
     pub degraded: bool,
+    /// Explicit outcome distinct from transport success: `ok`, `degraded`, or `empty`.
+    #[serde(default = "default_context_state")]
+    pub state: String,
+}
+
+fn default_context_state() -> String {
+    "ok".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

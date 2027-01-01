@@ -1,6 +1,8 @@
 use amf_api::{build_router, ApiConfig, AppState, AuthMode, GatewayUpstream};
 use amf_contract::{ContextRequest, MemoryBackend, SearchRequest, WriteRequest};
-use amf_memory_core::{backend_from_profile, ContextPlanner, MemoryBackendHandle};
+use amf_memory_core::{
+    backend_from_profile, ensure_single_authoritative_profile, ContextPlanner, MemoryBackendHandle,
+};
 use axum::http::StatusCode;
 use clap::{Parser, Subcommand};
 use figment::{
@@ -157,6 +159,26 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 
             let handle =
                 backend_from_profile(cli_profile.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
+            let authoritative = ensure_single_authoritative_profile(cli_profile.as_deref())
+                .map_err(|e| anyhow::anyhow!(e))?;
+            tracing::info!(
+                profile = authoritative,
+                dual_configured = amf_memory_core::dual_profile_configured(),
+                "storage profile authority resolved (exactly one backend writes)"
+            );
+            if let MemoryBackendHandle::Local(b) = &handle {
+                let b = b.clone();
+                let root = b.config.file_root.clone();
+                let reconciled = tokio::task::spawn_blocking(move || b.reconcile_all_workspaces())
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e))?
+                    .map_err(|e| anyhow::anyhow!(e.detail))?;
+                tracing::info!(
+                    root = %root.display(),
+                    reconciled_workspaces = reconciled,
+                    "startup index reconciliation complete"
+                );
+            }
             if let MemoryBackendHandle::Byrag(b) = &handle {
                 let (status_ok, bulk_ok) = b.probe_startup().await;
                 tracing::info!(
@@ -334,6 +356,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                                 query: "finance_mrr 中文".into(),
                                 user_id: Some("alice".into()),
                                 conversation_id: Some("conv1".into()),
+                                task_id: None,
                                 system_prompt: Some("You are helpful.".into()),
                                 top_k: 5,
                                 semantic_top_k: None,
@@ -368,10 +391,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Commands::Status { url, service_key } => {
             let client = amf_clients::build_http_client(10, 8);
-            let health = client
-                .get(format!("{}/health", url.trim_end_matches('/')))
-                .send()
-                .await?;
+            let mut health_req = client.get(format!("{}/health", url.trim_end_matches('/')));
+            if let Some(k) = service_key.as_deref() {
+                health_req = health_req.header("x-agent-memory-service-key", k);
+            }
+            let health = health_req.send().await?;
             let hstatus: StatusCode = health.status();
             let hbody: serde_json::Value = health.json().await.unwrap_or(serde_json::json!(null));
             let mut req = client.get(format!("{}/v1/memory/status", url.trim_end_matches('/')));
@@ -398,11 +422,23 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .filter(|s| !s.trim().is_empty());
             if let Some(addr) = http_addr {
                 let mut credentials = amf_server::McpCredentials::from_env();
-                if service_key.is_some() {
-                    credentials.service_key = service_key;
+                if let Some(key) = service_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    credentials.service_key = Some(key.to_string());
                 }
                 if jwt.is_some() {
                     credentials.jwt = jwt;
+                }
+                if credentials.service_key.is_none() && credentials.jwt.is_none() {
+                    return Err(anyhow::anyhow!(
+                        "HTTP MCP requires authentication: set MEMORY_SERVICE_API_KEY, --service-key, or MEMORY_JWT_TOKEN"
+                    ));
+                }
+                if credentials.service_key.is_some() {
+                    credentials.jwt = None;
                 }
                 let server =
                     std::sync::Arc::new(amf_server::McpServer::with_identity_and_credentials(

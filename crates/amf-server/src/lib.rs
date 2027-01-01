@@ -1,14 +1,17 @@
+use axum::middleware::Next;
 use axum::{
     body::Bytes,
     extract::State,
     http::{header, StatusCode},
+    middleware,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::post,
     Json, Router,
 };
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -62,6 +65,68 @@ impl McpCredentials {
             jwt: non_empty("MEMORY_JWT_TOKEN"),
             workspace_id: non_empty("MEMORY_WORKSPACE_ID"),
         }
+    }
+
+    fn expect_credentials(&self) -> Result<(), String> {
+        let has_key = self
+            .service_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_jwt = self
+            .jwt
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if has_key || has_jwt {
+            Ok(())
+        } else {
+            Err("MCP HTTP authentication is not configured".into())
+        }
+    }
+
+    fn authorize_http(&self, headers: &header::HeaderMap) -> Result<(), &'static str> {
+        let supplied = headers
+            .get("x-agent-memory-service-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(expected) = self
+            .service_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let ok = supplied
+                .map(|k| {
+                    k.len() == expected.len() && k.as_bytes().ct_eq(expected.as_bytes()).into()
+                })
+                .unwrap_or(false);
+            return if ok { Ok(()) } else { Err("Unauthorized") };
+        }
+        let expected_jwt = self.jwt.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(expected) = expected_jwt {
+            let token = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|h| {
+                    let mut parts = h.splitn(2, ' ');
+                    let scheme = parts.next().unwrap_or("");
+                    let token = parts.next().unwrap_or("").trim();
+                    if scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() {
+                        Some(token)
+                    } else {
+                        None
+                    }
+                });
+            let ok = token
+                .map(|t| {
+                    t.len() == expected.len() && t.as_bytes().ct_eq(expected.as_bytes()).into()
+                })
+                .unwrap_or(false);
+            return if ok { Ok(()) } else { Err("Unauthorized") };
+        }
+        Err("MCP HTTP authentication is not configured")
     }
 
     fn apply(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -135,6 +200,7 @@ impl McpServer {
                 json!({
                     "query": str_prop("Search/context query"),
                     "conversation_id": str_prop("Conversation scope (defaults to MEMORY_CONVERSATION_ID)"),
+                    "task_id": str_prop("Task scope required to include Working Memory (WM)"),
                     "user_id": str_prop("User scope (defaults to MEMORY_USER_ID)"),
                     "max_chars": int_prop("Maximum characters in returned context"),
                     "top_k": int_prop("Maximum number of retrieved items"),
@@ -144,8 +210,6 @@ impl McpServer {
                     "path_prefixes": string_array_prop("Path prefixes to include"),
                     "tenant_id": str_prop("Tenant ID"),
                     "workspace_id": str_prop("Workspace ID"),
-                    "actor_user_id": str_prop("Actor user ID"),
-                    "actor_role": str_prop("Actor role")
                 }),
                 json!(["query"])
             ),
@@ -159,16 +223,14 @@ impl McpServer {
                     "key": str_prop("Memory key"),
                     "value": {},
                     "metadata": {"type": "object"},
-                    "subject": str_prop("Graph subject"),
-                    "relation": str_prop("Graph relation"),
-                    "obj": str_prop("Graph object"),
+                    "subject": str_prop("Relation triple subject"),
+                    "relation": str_prop("Relation triple predicate"),
+                    "obj": str_prop("Relation triple object"),
                     "conversation_id": str_prop("Conversation scope"),
                     "task_id": str_prop("Task scope"),
                     "user_id": str_prop("User scope"),
                     "tenant_id": str_prop("Tenant ID"),
                     "workspace_id": str_prop("Workspace ID"),
-                    "actor_user_id": str_prop("Actor user ID"),
-                    "actor_role": str_prop("Actor role")
                 }),
                 json!(["tier", "content"])
             ),
@@ -187,8 +249,6 @@ impl McpServer {
                     "user_id": str_prop("User filter"),
                     "tenant_id": str_prop("Tenant ID"),
                     "workspace_id": str_prop("Workspace ID"),
-                    "actor_user_id": str_prop("Actor user ID"),
-                    "actor_role": str_prop("Actor role")
                 }),
                 json!(["query"])
             ),
@@ -207,8 +267,6 @@ impl McpServer {
                     "user_id": str_prop("User scope"),
                     "tenant_id": str_prop("Tenant ID"),
                     "workspace_id": str_prop("Workspace ID"),
-                    "actor_user_id": str_prop("Actor user ID"),
-                    "actor_role": str_prop("Actor role")
                 }),
                 json!(["tier"])
             ),
@@ -222,8 +280,6 @@ impl McpServer {
                     "user_id": str_prop("User filter"),
                     "tenant_id": str_prop("Tenant ID"),
                     "workspace_id": str_prop("Workspace ID"),
-                    "actor_user_id": str_prop("Actor user ID"),
-                    "actor_role": str_prop("Actor role")
                 }),
                 json!(["path"])
             ),
@@ -236,8 +292,6 @@ impl McpServer {
                     "entry_id": str_prop("Single entry id to delete"),
                     "tenant_id": str_prop("Tenant ID"),
                     "workspace_id": str_prop("Workspace ID"),
-                    "actor_user_id": str_prop("Actor user ID"),
-                    "actor_role": str_prop("Actor role")
                 }),
                 json!([])
             ),
@@ -247,8 +301,6 @@ impl McpServer {
                 json!({
                     "tenant_id": str_prop("Tenant ID"),
                     "workspace_id": str_prop("Workspace ID"),
-                    "actor_user_id": str_prop("Actor user ID"),
-                    "actor_role": str_prop("Actor role")
                 }),
                 json!([])
             ),
@@ -472,12 +524,32 @@ where
     Ok(())
 }
 
-/// Build an axum router for a minimal streamable HTTP MCP endpoint.
+/// Build an authenticated axum router for a minimal streamable HTTP MCP endpoint.
 pub fn streamable_http_router(server: Arc<McpServer>) -> Router {
     Router::new()
         .route("/mcp", post(mcp_http_post).get(mcp_http_get))
-        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .layer(middleware::from_fn_with_state(server.clone(), mcp_auth_mw))
         .with_state(server)
+}
+
+async fn mcp_auth_mw(
+    State(server): State<Arc<McpServer>>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    match server.credentials.expect_credentials() {
+        Ok(()) => match server.credentials.authorize_http(req.headers()) {
+            Ok(()) => next.run(req).await,
+            Err(detail) => {
+                (StatusCode::UNAUTHORIZED, Json(json!({"detail": detail}))).into_response()
+            }
+        },
+        Err(detail) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"detail": detail})),
+        )
+            .into_response(),
+    }
 }
 
 async fn mcp_http_get() -> Response {
@@ -515,6 +587,10 @@ pub async fn run_streamable_http_mcp(
     server: Arc<McpServer>,
     listen_addr: &str,
 ) -> anyhow::Result<()> {
+    server
+        .credentials
+        .expect_credentials()
+        .map_err(|e| anyhow::anyhow!(e))?;
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
     tracing::info!(addr = %listener.local_addr()?, "MCP streamable HTTP server listening");
     axum::serve(listener, streamable_http_router(server)).await?;
@@ -625,8 +701,6 @@ fn validate_args(name: &str, args: &Map<String, Value>) -> Result<(), String> {
         "obj",
         "tenant_id",
         "workspace_id",
-        "actor_user_id",
-        "actor_role",
         "conversation_id",
         "task_id",
         "user_id",
