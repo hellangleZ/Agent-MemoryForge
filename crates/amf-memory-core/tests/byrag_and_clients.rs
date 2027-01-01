@@ -171,6 +171,7 @@ async fn byrag_http_routes_and_service_key_no_jwt_forwarding() {
             ttl_s: None,
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -188,6 +189,7 @@ async fn byrag_http_routes_and_service_key_no_jwt_forwarding() {
             path_prefixes: None,
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -242,6 +244,7 @@ async fn byrag_fail_open_search_vs_fail_closed_write_and_bounded_retries() {
             path_prefixes: None,
             actor_user_id: None,
             actor_role: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -265,6 +268,7 @@ async fn byrag_fail_open_search_vs_fail_closed_write_and_bounded_retries() {
             path_prefixes: None,
             actor_user_id: None,
             actor_role: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -292,6 +296,7 @@ async fn byrag_fail_open_search_vs_fail_closed_write_and_bounded_retries() {
             ttl_s: None,
             actor_user_id: None,
             actor_role: None,
+            ..Default::default()
         })
         .await;
     assert!(w_err.is_err());
@@ -316,6 +321,7 @@ async fn byrag_fail_open_search_vs_fail_closed_write_and_bounded_retries() {
             scopes: None,
             actor_user_id: Some("a".into()),
             actor_role: Some("user".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -402,6 +408,7 @@ async fn build_context_makes_at_most_four_backend_calls() {
             max_search_queries: 2,
             actor_user_id: Some("u".into()),
             actor_role: Some("user".into()),
+            ..Default::default()
         },
     )
     .await
