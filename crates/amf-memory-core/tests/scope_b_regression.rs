@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn new_local(root: &std::path::Path) -> LocalFileBackend {
     LocalFileBackend::new(LocalConfig {
         file_root: root.to_path_buf(),
@@ -144,6 +146,7 @@ async fn startup_reconciles_missing_and_stale_index_from_markdown_files() {
     std::fs::remove_file(&index_path).unwrap();
 
     let restarted = new_local(dir.path());
+    restarted.reconcile_all_workspaces().unwrap();
     let hits = restarted
         .search(search_req("reconcile_marker_alpha"))
         .await
@@ -166,6 +169,7 @@ async fn startup_reconciles_missing_and_stale_index_from_markdown_files() {
         ),
     )
     .unwrap();
+    stale.reconcile_all_workspaces().unwrap();
     let hits = stale
         .search(search_req("reconcile_marker_beta"))
         .await
@@ -188,7 +192,7 @@ async fn startup_reconciles_missing_and_stale_index_from_markdown_files() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ttl_expires_all_tiers_in_search_and_read() {
+async fn ttl_expires_only_wm_on_read_and_not_other_tiers() {
     let dir = tempfile::tempdir().unwrap();
     let backend = new_local(dir.path());
     let past = json!(chrono::Utc::now().timestamp() as f64 - 10.0);
@@ -255,15 +259,22 @@ async fn ttl_expires_all_tiers_in_search_and_read() {
     assert_eq!(
         sem["hits"].as_array().unwrap().len(),
         1,
-        "only fresh semantic entry survives TTL filtering"
+        "non-WM semantic with past expires_at_s is NOT expired by search (Python parity)"
     );
     let hit = &sem["hits"][0];
     assert_eq!(hit["metadata"]["expires_at_s"], future);
-    assert!(
-        backend.search(search_req("ttl_graph")).await.unwrap()["hits"]
+    let sem_expired = backend.search(search_req("ttl_semantic_expired")).await.unwrap();
+    assert_eq!(sem_expired["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        backend
+            .search(search_req("ttl_graph"))
+            .await
+            .unwrap()["hits"]
             .as_array()
             .unwrap()
-            .is_empty()
+            .len(),
+        1,
+        "graph entries never expire via expires_at_s"
     );
 
     let pref = backend
@@ -284,7 +295,7 @@ async fn ttl_expires_all_tiers_in_search_and_read() {
         })
         .await
         .unwrap();
-    assert_eq!(pref, Value::Null);
+    assert_eq!(pref, json!("dark"), "preferences with past expires_at_s must remain readable");
 
     let stm = backend
         .read(ReadRequest {
@@ -304,13 +315,95 @@ async fn ttl_expires_all_tiers_in_search_and_read() {
         })
         .await
         .unwrap();
-    assert_eq!(stm, json!([]));
+    assert_eq!(
+        stm,
+        json!([{}]),
+        "stm with past expires_at_s must remain readable (no stm_summary -> {{}})"
+    );
+
+    // Non-WM Markdown files must NOT be physically deleted on search/read.
+    let ws_root = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .unwrap()
+        .path();
+    let non_wm_md_count = |sub: &str| -> usize {
+        fn walk(d: &std::path::Path) -> usize {
+            std::fs::read_dir(d)
+                .map(|it| {
+                    it.flatten()
+                        .map(|e| {
+                            let p = e.path();
+                            if p.is_dir() {
+                                walk(&p)
+                            } else if p.extension().map(|x| x == "md").unwrap_or(false) {
+                                1
+                            } else {
+                                0
+                            }
+                        })
+                        .sum()
+                })
+                .unwrap_or(0)
+        }
+        walk(&ws_root.join(sub))
+    };
+    assert!(non_wm_md_count("preferences") >= 1);
+    assert!(non_wm_md_count("stm") >= 1);
+    assert!(non_wm_md_count("memory") >= 1);
+
+    // WM TTL: Python only expires WM on `read(tier="wm")` via `expires_at_s`,
+    // then unlinks the Markdown and removes the index row.
+    let mut wm_req = write_req(
+        "wm",
+        "wm_expiring_marker",
+        json!({"task_id": "task_wm_exp", "ttl_s": 1, "user_id": "alice"}),
+        "alice",
+        "user",
+    );
+    wm_req.task_id = Some("task_wm_exp".into());
+    backend.write(wm_req).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    let wm_read = backend
+        .read(ReadRequest {
+            tenant_id: "t".into(),
+            workspace_id: "w".into(),
+            tier: "wm".into(),
+            conversation_id: None,
+            task_id: Some("task_wm_exp".into()),
+            user_id: None,
+            key: None,
+            query: None,
+            limit: None,
+            top_k: None,
+            scopes: None,
+            actor_user_id: Some("alice".into()),
+            actor_role: Some("user".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(wm_read, Value::Null, "expired WM read must return null");
+    assert!(!ws_root
+        .join("wm")
+        .join("alice--2bd806c97f0e00af1a1fc3328fa763a9")
+        .read_dir()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("task_wm_exp")));
 
     let ctx = build_context_for(&backend, ctx_req()).await.unwrap();
     assert!(ctx.content.contains("## Relevant Semantic Facts"));
     assert!(ctx.content.contains("ttl_semantic_fresh unique_token_s2"));
-    assert!(!ctx.content.contains("expired"));
-    assert!(!ctx.content.contains("dmF0dWJsaXNoZWRfdGhlbWU"));
+    let mut ctx_exp = ctx_req();
+    ctx_exp.query = "ttl_semantic_expired".into();
+    let ctx_exp = build_context_for(&backend, ctx_exp).await.unwrap();
+    assert!(
+        ctx_exp.content.contains("ttl_semantic_expired unique_token_s1"),
+        "non-WM semantic past expires_at_s must remain in context: {}",
+        ctx_exp.content
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -513,8 +606,8 @@ async fn byrag_http_filters_expired_entries_in_search_and_retrieve() {
             "/v1/memory/search",
             post(|| async {
                 Json(json!({"status": "success", "data": {"hits": [
-                    {"snippet": "expired_sem", "metadata": {"expires_at_s": 1.0}},
-                    {"snippet": "fresh_sem", "metadata": {"expires_at_s": 9999999999.0}}
+                    {"snippet": "expired_sem", "metadata": {"tier": "wm", "expires_at_s": 1.0}},
+                    {"snippet": "fresh_sem", "metadata": {"tier": "wm", "expires_at_s": 9999999999.0}}
                 ]}}))
             }),
         )
@@ -522,10 +615,10 @@ async fn byrag_http_filters_expired_entries_in_search_and_retrieve() {
             "/v1/memory/retrieve",
             post(|| async {
                 Json(json!({"status": "success", "data": {"results": [
-                    {"name": "preferences", "ok": true, "data": {"expired_key": "v", "metadata": {"expires_at_s": 1.0}}},
+                    {"name": "wm", "ok": true, "data": {"expired_key": "v", "metadata": {"tier": "wm", "expires_at_s": 1.0}}},
                     {"name": "semantic", "ok": true, "data": {"hits": [
-                        {"snippet": "expired_hit", "metadata": {"ttl_s": 1}},
-                        {"snippet": "fresh_hit", "metadata": {"expires_at_s": 9999999999.0}}
+                        {"snippet": "expired_hit", "metadata": {"tier": "wm", "expires_at_s": 1.0}},
+                        {"snippet": "fresh_hit", "metadata": {"tier": "wm", "expires_at_s": 9999999999.0}}
                     ]}}
                 ]}}))
             }),
@@ -556,7 +649,7 @@ async fn byrag_http_filters_expired_entries_in_search_and_retrieve() {
             actor_role: Some("user".into()),
             timeout_ms: None,
             queries: vec![
-                RetrieveQuery::new("preferences", "read"),
+                RetrieveQuery::new("wm", "read"),
                 RetrieveQuery::new("semantic", "search"),
             ],
         })
@@ -570,7 +663,7 @@ async fn byrag_http_filters_expired_entries_in_search_and_retrieve() {
     let pref = retrieve_data
         .results
         .iter()
-        .find(|r| r.name == "preferences")
+        .find(|r| r.name == "wm")
         .unwrap();
     assert!(
         pref.ok && (pref.data.is_none() || pref.data.as_ref() == Some(&json!({}))),
@@ -669,7 +762,10 @@ async fn local_vectors_persist_in_sqlite_across_restart_and_rebuild() {
     assert_eq!(r1["hits"][0]["snippet"], "beta_vec_marker", "{r1}");
 
     // Rebuild from Markdown (which stores no vectors) must preserve vectors in SQLite.
+    let _env_guard = ENV_LOCK.lock().await;
+    std::env::set_var("AGENT_MEMORY_INDEX_REBUILD_ENABLED", "1");
     first.rebuild_index("t", "w").await.unwrap();
+    std::env::remove_var("AGENT_MEMORY_INDEX_REBUILD_ENABLED");
     let r1_after_rebuild = first.search(q2.clone()).await.unwrap();
     assert_eq!(
         r1_after_rebuild["hits"][0]["snippet"], "beta_vec_marker",
