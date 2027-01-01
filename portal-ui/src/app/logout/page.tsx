@@ -1,7 +1,6 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { Sidebar } from '@/components/Sidebar';
 import { Card, CardContent } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { ToastProvider, useToast } from '@/components/ui/Toast';
@@ -13,15 +12,10 @@ import { LogOut, CheckCircle, ArrowRight } from 'lucide-react';
 type LogoutState = 'checking' | 'authenticated' | 'unauthenticated';
 type PortalVariant = 'admin' | 'customer';
 
-function LogoutShell({ children, variant }: { children: React.ReactNode; variant: PortalVariant }) {
+function LogoutShell({ children }: { children: React.ReactNode; variant: PortalVariant }) {
   return (
-    <main className="console-page min-h-screen px-6 py-8">
-      <div className="console-container grid gap-6 lg:grid-cols-[280px_1fr]">
-        <Sidebar variant={variant} />
-        <section className="flex min-h-[calc(100vh-4rem)] items-center justify-center">
-          {children}
-        </section>
-      </div>
+    <main className="console-page flex min-h-screen items-center justify-center px-6 py-8">
+      {children}
     </main>
   );
 }

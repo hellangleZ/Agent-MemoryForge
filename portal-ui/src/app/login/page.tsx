@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ArrowRight, Braces, Lock, User } from 'lucide-react';
 import { Badge } from '@/components/ui/Badge';
+import { ThemeToggleButton } from '@/components/layout/ThemeToggleButton';
 import { Button } from '@/components/ui/Button';
 import { clearToken, getMe, hasToken, isAuthError, login } from '@/lib/api';
 
@@ -79,7 +80,14 @@ export default function LoginPage() {
 
   return (
     <main className="console-page min-h-screen px-6 py-8">
-      <div className="console-container grid min-h-[calc(100vh-4rem)] items-center gap-10 lg:grid-cols-[1.05fr_0.95fr]">
+      <div className="mx-auto mb-6 flex w-full max-w-5xl items-center justify-between">
+        <Link href="/" className="flex items-center gap-2 text-sm font-semibold text-text-primary">
+          <Braces className="h-4 w-4 text-primary" />
+          Agent-MemoryForge
+        </Link>
+        <ThemeToggleButton />
+      </div>
+      <div className="console-container grid min-h-[calc(100vh-8rem)] items-center gap-10 lg:grid-cols-[1.05fr_0.95fr]">
         <section className="max-w-2xl">
           <Badge variant="info">Developer workspace</Badge>
           <h1 className="mt-6 text-balance text-4xl font-semibold tracking-[-0.04em] text-text-primary sm:text-5xl">
@@ -113,7 +121,7 @@ export default function LoginPage() {
             </div>
           ) : (
             <form onSubmit={handleSubmit} className="space-y-4">
-              {error && <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>}
+              {error && <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-500/25 dark:bg-red-500/10 dark:text-red-300">{error}</div>}
               <label className="block">
                 <span className="text-sm font-medium text-text-secondary">Username</span>
                 <span className="relative mt-1.5 block">
@@ -123,7 +131,7 @@ export default function LoginPage() {
                     type="text"
                     value={formData.username}
                     onChange={(event) => setFormData({ ...formData, username: event.target.value })}
-                    className="h-10 w-full rounded-md border bg-card pl-9 pr-3 text-sm text-text-primary shadow-sm outline-none transition-colors placeholder:text-text-muted focus:ring-2 focus:ring-ring/15"
+                    className="h-10 w-full rounded-lg border bg-card pl-9 pr-3 text-sm text-text-primary shadow-sm outline-none transition-colors placeholder:text-text-muted focus:border-ring/60 focus:ring-2 focus:ring-ring/15"
                     placeholder="username"
                     autoComplete="username"
                     required
@@ -139,7 +147,7 @@ export default function LoginPage() {
                     type="password"
                     value={formData.password}
                     onChange={(event) => setFormData({ ...formData, password: event.target.value })}
-                    className="h-10 w-full rounded-md border bg-card pl-9 pr-3 text-sm text-text-primary shadow-sm outline-none transition-colors placeholder:text-text-muted focus:ring-2 focus:ring-ring/15"
+                    className="h-10 w-full rounded-lg border bg-card pl-9 pr-3 text-sm text-text-primary shadow-sm outline-none transition-colors placeholder:text-text-muted focus:border-ring/60 focus:ring-2 focus:ring-ring/15"
                     placeholder="password"
                     autoComplete="current-password"
                     required

@@ -1,12 +1,11 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Sidebar } from '@/components/Sidebar';
 import { Card, CardHeader, CardContent } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge, StatusDot } from '@/components/ui/Badge';
 import { Input, Textarea } from '@/components/ui/Input';
-import { ToastProvider, useToast } from '@/components/ui/Toast';
+import { useToast } from '@/components/ui/Toast';
 import {
   applyWorkspaceConfig,
   getWorkspaceSecrets,
@@ -47,6 +46,7 @@ import {
   workspaceSecretRowsFromStatus,
   type WorkspaceSecretDraft,
 } from '@/lib/workspaceSecrets';
+import { AppShell } from '@/components/layout/AppShell';
 
 interface Tool {
   name: string;
@@ -570,12 +570,9 @@ function AdminToolsContent() {
 
   return (
     <div className="min-h-screen bg-background">
-      <div className="container mx-auto px-4 py-8">
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-4">
-          <div className="lg:col-span-1">
-            <Sidebar variant="admin" />
-          </div>
-          <div className="space-y-6 lg:col-span-3">
+      <AppShell variant="admin">
+      <div className="space-y-6">
+
             <Card className="p-6">
               <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
                 <div className="flex items-center gap-4">
@@ -896,17 +893,13 @@ function AdminToolsContent() {
                 )}
               </CardContent>
             </Card>
-          </div>
-        </div>
+          
       </div>
+    </AppShell>
     </div>
   );
 }
 
 export default function AdminToolsPage() {
-  return (
-    <ToastProvider>
-      <AdminToolsContent />
-    </ToastProvider>
-  );
+  return <AdminToolsContent />;
 }

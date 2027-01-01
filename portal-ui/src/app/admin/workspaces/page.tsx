@@ -1,11 +1,10 @@
 'use client';
 
 import { useState, useEffect, useCallback } from 'react';
-import { Sidebar } from '@/components/Sidebar';
 import { Card, CardHeader, CardContent } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
-import { ToastProvider, useToast } from '@/components/ui/Toast';
+import { useToast } from '@/components/ui/Toast';
 import { useTheme } from '@/lib/theme';
 import { motion } from 'framer-motion';
 import { cn } from '@/lib/utils';
@@ -19,6 +18,7 @@ import {
   X
 } from 'lucide-react';
 import { addWorkspaceMember, deleteWorkspaceMember, getWorkspaceMembers, getWorkspaces, deleteWorkspace, getWorkspaceById, Workspace, WorkspaceDetail, WorkspaceMember } from '@/lib/api';
+import { AppShell } from '@/components/layout/AppShell';
 
 interface WorkspaceDetailModalProps {
   workspace: WorkspaceDetail | null;
@@ -341,13 +341,9 @@ function WorkspacesContent() {
     <div className={cn(
       "min-h-screen bg-background transition-colors duration-300"
     )}>
-      <div className="container mx-auto px-4 py-8 relative z-10">
-        <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
-          <div className="lg:col-span-1">
-            <Sidebar variant="admin" />
-          </div>
+      <AppShell variant="admin">
+      <div className="space-y-6">
 
-          <div className="lg:col-span-3 space-y-6">
             <motion.div
               initial={{ opacity: 0, y: 20 }}
               animate={{ opacity: 1, y: 0 }}
@@ -553,9 +549,9 @@ function WorkspacesContent() {
                 </CardContent>
               </Card>
             </motion.div>
-          </div>
-        </div>
+          
       </div>
+    </AppShell>
 
       {/* Workspace Detail Modal */}
       {selectedWorkspace && (
@@ -575,9 +571,5 @@ function WorkspacesContent() {
 }
 
 export default function AdminWorkspacesPage() {
-  return (
-    <ToastProvider>
-      <WorkspacesContent />
-    </ToastProvider>
-  );
+  return <WorkspacesContent />;
 }

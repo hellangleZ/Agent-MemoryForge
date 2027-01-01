@@ -1,6 +1,39 @@
 // API Client for Agent-MemoryForge Portal
 // 继承Python portal的所有API功能
 
+import {
+  buildContextBody,
+  buildReadBody,
+  buildSearchBody,
+  buildWriteBody,
+  isPlainObject,
+  normalizeContextData,
+  normalizeHitList,
+  type ContextMemoryParams,
+  type MemoryContextData,
+  type MemoryHit,
+  type MemoryTier,
+  type ReadMemoryParams,
+  type SearchMemoryParams,
+  type WriteMemoryInput,
+} from './memory';
+
+export type {
+  ContextMemoryParams,
+  MemoryContextData,
+  MemoryHit,
+  MemoryRelationship,
+  MemoryTier,
+  PreferenceData,
+  PreferenceValueType,
+  ReadMemoryParams,
+  SearchMemoryParams,
+  SemanticCategory,
+  SemanticData,
+  StmData,
+  WriteMemoryInput,
+} from './memory';
+
 // Prefer same-origin relative requests (Next rewrites proxy to the gateway).
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE || '';
 let refreshInFlight: Promise<boolean> | null = null;
@@ -60,6 +93,51 @@ export function apiErrorStatus(error: unknown): number | null {
 export function isAuthError(error: unknown): boolean {
   const status = apiErrorStatus(error);
   return status === 401;
+}
+
+export interface ParsedApiError {
+  status: number | null;
+  body: Record<string, unknown> | null;
+  detail: string;
+}
+
+/** Extracts HTTP status and human-readable detail from errors thrown by requestJson. */
+export function parseApiError(error: unknown): ParsedApiError {
+  const status = apiErrorStatus(error);
+  const raw = error instanceof Error ? error.message : String(error || '');
+  let body: Record<string, unknown> | null = null;
+  try {
+    const parsed = JSON.parse(raw) as { status?: number; body?: unknown };
+    if (isPlainObject(parsed.body)) body = parsed.body;
+  } catch {
+    body = null;
+  }
+  if (!body) {
+    return { status, body: null, detail: raw || 'Request failed' };
+  }
+  let detail = '';
+  const d = body.detail ?? body.error ?? body.message;
+  if (typeof d === 'string') {
+    detail = d;
+  } else if (Array.isArray(d)) {
+    detail = d
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (isPlainObject(item) && item.msg !== undefined) return String(item.msg);
+        return JSON.stringify(item);
+      })
+      .join('; ');
+  } else if (d !== undefined && d !== null) {
+    detail = JSON.stringify(d);
+  }
+  if (!detail) detail = raw || `HTTP ${status || 'error'}`;
+  return { status, body, detail };
+}
+
+export function readableApiError(error: unknown, fallback = '请求失败'): string {
+  const parsed = parseApiError(error);
+  if (!parsed.detail || parsed.detail === 'Request failed') return fallback;
+  return parsed.status ? `${parsed.detail} (HTTP ${parsed.status})` : parsed.detail;
 }
 
 // Workspace management
@@ -326,21 +404,17 @@ export async function sendChatMessage(body: ChatRequest): Promise<Response> {
   return response;
 }
 
-// File-first memory APIs (proxied via gateway)
-export async function memorySearch(params: {
-  query: string;
-  top_k?: number;
-  tiers?: string[];
-  scopes?: string[];
-  memory_url?: string;
-}) {
-  return postJson<{ status: string; data: { hits: unknown[] } }>('/v1/memory/search', {
-    query: params.query,
-    top_k: params.top_k ?? 20,
-    tiers: params.tiers,
-    scopes: params.scopes,
-    memory_url: params.memory_url,
-  });
+// Canonical 3-tier memory APIs (proxied via gateway)
+export async function memorySearch(params: SearchMemoryParams) {
+  const res = await postJson<Record<string, unknown>>('/v1/memory/search', buildSearchBody(params));
+  const data = isPlainObject(res?.data) ? res.data : {};
+  return {
+    status: typeof res?.status === 'string' ? res.status : 'success',
+    data: {
+      ...data,
+      hits: normalizeHitList(data.hits),
+    },
+  };
 }
 
 export async function memoryGet(params: {
@@ -357,28 +431,55 @@ export async function memoryGet(params: {
   });
 }
 
-// Memory APIs
-export async function getMemory(type: string, params: Record<string, unknown>) {
-  const kind = params.kind === 'read' || type === 'read' ? 'read' : 'search';
-  const query: Record<string, unknown> = { ...params, name: type, kind };
-  delete query.tier;
-  return postJson('/v1/memory/retrieve', {
-    queries: [{ tier: type, ...query }],
-  });
+/**
+ * Reads private tiers via `/v1/memory/read`.
+ * Only `preferences` and `stm` are supported (`semantic` returns 422 — use search).
+ */
+export async function memoryRead(params: ReadMemoryParams) {
+  if ((params as { tier?: string }).tier === 'semantic') {
+    throw new Error('semantic memories are read through search; never call /read with tier=semantic');
+  }
+  const body = buildReadBody(params);
+  const res = await postJson<Record<string, unknown>>('/v1/memory/read', body);
+  return res;
+}
+
+/** @deprecated Use memoryRead / memorySearch with explicit tier parameters. */
+export async function getMemory(type: MemoryTier, params: Record<string, unknown>) {
+  const kind = params.kind === 'read' ? 'read' : 'search';
+  if (kind === 'read' && (type === 'stm' || type === 'preferences')) {
+    return memoryRead({ ...(params as Partial<ReadMemoryParams>), tier: type });
+  }
+  return memorySearch({ query: String(params.query || ''), tiers: [type], top_k: Number(params.top_k || 20) });
 }
 
 export async function getMemoryStats() {
-  return postJson<{ data: MemoryStats }>('/portal/v1/memory/stats', {});
+  return postJson<Record<string, unknown>>('/portal/v1/memory/stats', {});
 }
 
 export async function rebuildMemoryIndex(params?: { memory_url?: string }) {
   return postJson<{ status: string; data?: unknown }>('/portal/v1/memory/index/rebuild', {
-    memory_url: params?.memory_url,
+    ...(params?.memory_url ? { memory_url: params.memory_url } : {}),
   });
 }
 
-export async function storeMemory(type: string, params: Record<string, unknown>) {
-  return postJson('/v1/memory/write', { tier: type, ...params });
+export async function writeMemory(input: WriteMemoryInput) {
+  return postJson<Record<string, unknown>>('/v1/memory/write', buildWriteBody(input));
+}
+
+/** Sends an already-built `/v1/memory/write` JSON body verbatim. */
+export async function writeMemoryBody(body: Record<string, unknown>) {
+  return postJson<Record<string, unknown>>('/v1/memory/write', body);
+}
+
+/** @deprecated Use writeMemory with structured WriteMemoryInput. */
+export async function storeMemory(type: MemoryTier, params: Record<string, unknown>) {
+  return writeMemory({ ...(params as Partial<WriteMemoryInput>), tier: type });
+}
+
+export async function memoryContext(params: ContextMemoryParams): Promise<MemoryContextData> {
+  const res = await postJson<Record<string, unknown>>('/v1/memory/context', buildContextBody(params));
+  return normalizeContextData(res);
 }
 
 // Tool & Agent Discovery
@@ -692,28 +793,23 @@ export interface MonitoringAuditResponse {
   total: number;
 }
 
-// Memory Types
-export interface MemorySearchResult {
-  id: string;
-  memory_type: string;
-  content: Record<string, unknown>;
-  metadata?: Record<string, unknown>;
-  created_at?: string;
-  score?: number;
-}
-
+// Memory Types (3-tier canonical model)
 export interface MemoryStats {
-  stm: { count: number; size_bytes: number };
-  wm: { count: number; size_bytes: number };
-  ltm: { count: number; size_bytes: number };
-  knowledge_graph: { nodes: number; edges: number; size_bytes: number };
+  preferences?: { count: number; size_bytes: number } | number;
+  semantic?: { count: number; size_bytes: number } | number;
+  stm?: { count: number; size_bytes: number } | number;
+  by_tier?: Record<string, unknown>;
+  entries?: number;
   file_first?: {
     index?: {
       mtime_s?: number;
       stale?: boolean;
     };
   };
+  [key: string]: unknown;
 }
+
+export type { MemorySearchResult } from './memory';
 
 // ============ Admin Workspace Types ============
 
@@ -772,11 +868,83 @@ export interface RunDetail {
 
 export interface AdminUser {
   id: string;
-  email: string;
+  username?: string;
+  email?: string;
   role: string;
-  created_at: string;
+  created_at?: string | null;
   last_login?: string | null;
   tenant_id?: string | null;
+  is_active?: boolean;
+  byrag_sync_enabled?: boolean;
+}
+
+export function adminUserUsername(user: AdminUser): string {
+  return user.username || user.id;
+}
+
+export interface ByragSyncOutcome {
+  attempted?: boolean;
+  ok: boolean;
+  detail?: string;
+  internal_tenant_id?: string | null;
+}
+
+export interface AdminUserActiveResponse {
+  status: string;
+  username: string;
+  tenant_id: string;
+  is_active: boolean;
+  byrag_sync?: ByragSyncOutcome;
+  detail?: string;
+}
+
+export interface ByragBulkSyncResponse {
+  status?: string;
+  tenant_id?: string;
+  users_total?: number;
+  batches?: number;
+  synced_batches?: number;
+  ok: boolean;
+  byrag?: Record<string, unknown>;
+  errors?: string[];
+  detail?: string;
+}
+
+export async function setAdminUserActive(
+  action: 'disable' | 'enable',
+  payload: {
+    username: string;
+    tenant_id?: string;
+    workspace_id?: string;
+    strict_byrag_sync?: boolean;
+  }
+): Promise<AdminUserActiveResponse> {
+  return postJson<AdminUserActiveResponse>(`/portal/v1/admin/users/${action}`, payload);
+}
+
+export async function disableAdminUser(payload: {
+  username: string;
+  tenant_id?: string;
+  workspace_id?: string;
+  strict_byrag_sync?: boolean;
+}): Promise<AdminUserActiveResponse> {
+  return setAdminUserActive('disable', payload);
+}
+
+export async function enableAdminUser(payload: {
+  username: string;
+  tenant_id?: string;
+  workspace_id?: string;
+  strict_byrag_sync?: boolean;
+}): Promise<AdminUserActiveResponse> {
+  return setAdminUserActive('enable', payload);
+}
+
+export async function syncAdminUsersToByrag(payload: {
+  tenant_id: string;
+  workspace_id?: string;
+}): Promise<ByragBulkSyncResponse> {
+  return postJson<ByragBulkSyncResponse>('/portal/v1/admin/byrag/sync-users', payload);
 }
 
 export interface AdminUsersResponse {

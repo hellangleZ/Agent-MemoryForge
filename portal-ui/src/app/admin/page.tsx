@@ -2,11 +2,10 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Sidebar } from '@/components/Sidebar';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Card, CardContent } from '@/components/ui/Card';
-import { ToastProvider, useToast } from '@/components/ui/Toast';
+import { useToast } from '@/components/ui/Toast';
 import {
   AdminUsageItem,
   getAdminQuotas,
@@ -24,6 +23,7 @@ import {
   Users,
   Wrench,
 } from 'lucide-react';
+import { AppShell } from '@/components/layout/AppShell';
 
 interface OverviewState {
   users: number;
@@ -115,13 +115,9 @@ function AdminOverviewContent() {
 
   return (
     <div className="min-h-screen bg-background">
-      <div className="container mx-auto px-4 py-8">
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-4">
-          <div className="lg:col-span-1">
-            <Sidebar variant="admin" />
-          </div>
+      <AppShell variant="admin">
+      <div className="space-y-6">
 
-          <div className="space-y-6 lg:col-span-3">
             <Card className="p-6">
               <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
                 <div>
@@ -216,17 +212,13 @@ function AdminOverviewContent() {
                 )}
               </CardContent>
             </Card>
-          </div>
-        </div>
+          
       </div>
+    </AppShell>
     </div>
   );
 }
 
 export default function AdminOverviewPage() {
-  return (
-    <ToastProvider>
-      <AdminOverviewContent />
-    </ToastProvider>
-  );
+  return <AdminOverviewContent />;
 }

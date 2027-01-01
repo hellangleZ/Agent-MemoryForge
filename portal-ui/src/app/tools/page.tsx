@@ -1,15 +1,15 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Sidebar } from '@/components/Sidebar';
 import { Card, CardHeader, CardContent } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
-import { ToastProvider, useToast } from '@/components/ui/Toast';
+import { useToast } from '@/components/ui/Toast';
 import { apiErrorStatus, getTools, getToolsStatus, getToolsPolicy, updateToolsPolicy, ToolPolicy } from '@/lib/api';
 import { logError } from '@/lib/errorTracking';
 import { cn } from '@/lib/utils';
 import { AlertCircle, Filter, Loader2, Power, PowerOff, RefreshCw, Search, Terminal, Wrench, Zap } from 'lucide-react';
+import { AppShell } from '@/components/layout/AppShell';
 
 interface Tool {
   name: string;
@@ -171,13 +171,9 @@ function ToolsContent() {
 
   return (
     <div className="min-h-screen bg-background">
-      <div className="container mx-auto px-4 py-8">
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-4">
-          <div className="lg:col-span-1">
-            <Sidebar variant="customer" />
-          </div>
+      <AppShell variant="customer">
+      <div className="space-y-6">
 
-          <div className="space-y-6 lg:col-span-3">
             <Card className="p-6">
               <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
                 <div className="flex items-center gap-4">
@@ -263,7 +259,7 @@ function ToolsContent() {
                       const status = toolsStatus?.tools.find((item) => item.name === tool.name);
                       const isEnabled = status?.enabled ?? true;
                       return (
-                        <div key={`${namespaceOf(tool)}:${tool.name}`} className="rounded-md border bg-muted/20 p-4 transition-colors hover:bg-muted/40">
+                        <div key={`${namespaceOf(tool)}:${tool.name}`} data-testid={`tool-card-${tool.name}`} className="rounded-xl border bg-muted/20 p-4 transition-shadow hover:shadow-sm">
                           <div className="flex items-start justify-between gap-4">
                             <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-2">
@@ -319,17 +315,13 @@ function ToolsContent() {
                 )}
               </CardContent>
             </Card>
-          </div>
-        </div>
+          
       </div>
+    </AppShell>
     </div>
   );
 }
 
 export default function ToolsPage() {
-  return (
-    <ToastProvider>
-      <ToolsContent />
-    </ToastProvider>
-  );
+  return <ToolsContent />;
 }

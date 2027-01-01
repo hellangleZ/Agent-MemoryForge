@@ -1,74 +1,129 @@
 'use client';
 
+import {
+  forwardRef,
+  useId,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type SelectHTMLAttributes,
+  type TextareaHTMLAttributes,
+} from 'react';
 import { cn } from '@/lib/utils';
-import { InputHTMLAttributes, forwardRef, useId } from 'react';
+
+export const inputClassName =
+  'w-full rounded-lg border border-input bg-card px-3 text-sm text-text-primary shadow-sm transition-colors placeholder:text-text-muted focus:border-ring/60 focus:outline-none focus:ring-2 focus:ring-ring/15 disabled:cursor-not-allowed disabled:opacity-60';
+
+interface FieldWrapperProps {
+  label?: ReactNode;
+  hint?: ReactNode;
+  error?: string;
+  required?: boolean;
+  htmlFor?: string;
+  className?: string;
+}
+
+function FieldWrapper({ label, hint, error, required, htmlFor, className, children }: FieldWrapperProps & { children: ReactNode }) {
+  return (
+    <div className={cn('space-y-1.5', className)}>
+      {label && (
+        <label htmlFor={htmlFor} className="block text-xs font-medium text-text-secondary sm:text-sm">
+          {label}
+          {required && <span className="ml-1 text-red-500">*</span>}
+        </label>
+      )}
+      {children}
+      {hint && !error && <p className="text-xs leading-5 text-text-muted">{hint}</p>}
+      {error && <p className="text-xs text-red-600 dark:text-red-400">{error}</p>}
+    </div>
+  );
+}
 
 interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
-  label?: string;
+  label?: ReactNode;
+  hint?: ReactNode;
   error?: string;
 }
 
 export const Input = forwardRef<HTMLInputElement, InputProps>(
-  ({ className, label, error, id, ...props }, ref) => {
+  ({ className, label, hint, error, id, required, ...props }, ref) => {
     const generatedId = useId();
     const inputId = id || (label ? generatedId : undefined);
-
     return (
-      <div className="space-y-1.5">
-        {label && (
-          <label htmlFor={inputId} className="block text-sm font-medium text-text-secondary">
-            {label}
-          </label>
-        )}
+      <FieldWrapper label={label} hint={hint} error={error} required={required} htmlFor={inputId}>
         <input
           ref={ref}
           id={inputId}
-          className={cn(
-            'h-10 w-full rounded-md border bg-card px-3 text-sm text-text-primary shadow-sm transition-colors placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-ring/15',
-            error && 'border-red-300 focus:ring-red-500/15',
-            className
-          )}
+          required={required}
+          className={cn(inputClassName, 'h-9', error && 'border-red-400 focus:ring-red-500/15', className)}
           {...props}
         />
-        {error && <p className="text-sm text-red-600 dark:text-red-300">{error}</p>}
-      </div>
+      </FieldWrapper>
     );
   }
 );
-
 Input.displayName = 'Input';
 
-interface TextareaProps extends React.TextareaHTMLAttributes<HTMLTextAreaElement> {
-  label?: string;
+interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
+  label?: ReactNode;
+  hint?: ReactNode;
   error?: string;
 }
 
 export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(
-  ({ className, label, error, id, ...props }, ref) => {
+  ({ className, label, hint, error, id, required, ...props }, ref) => {
     const generatedId = useId();
     const textareaId = id || (label ? generatedId : undefined);
-
     return (
-      <div className="space-y-1.5">
-        {label && (
-          <label htmlFor={textareaId} className="block text-sm font-medium text-text-secondary">
-            {label}
-          </label>
-        )}
+      <FieldWrapper label={label} hint={hint} error={error} required={required} htmlFor={textareaId}>
         <textarea
           ref={ref}
           id={textareaId}
+          required={required}
           className={cn(
-            'min-h-[110px] w-full resize-y rounded-md border bg-card px-3 py-2 text-sm text-text-primary shadow-sm transition-colors placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-ring/15',
-            error && 'border-red-300 focus:ring-red-500/15',
+            inputClassName,
+            'min-h-[100px] resize-y py-2 leading-6',
+            error && 'border-red-400 focus:ring-red-500/15',
             className
           )}
           {...props}
         />
-        {error && <p className="text-sm text-red-600 dark:text-red-300">{error}</p>}
-      </div>
+      </FieldWrapper>
     );
   }
 );
-
 Textarea.displayName = 'Textarea';
+
+interface SelectProps extends SelectHTMLAttributes<HTMLSelectElement> {
+  label?: ReactNode;
+  hint?: ReactNode;
+  error?: string;
+}
+
+export const Select = forwardRef<HTMLSelectElement, SelectProps>(
+  ({ className, label, hint, error, id, required, children, ...props }, ref) => {
+    const generatedId = useId();
+    const selectId = id || generatedId;
+    return (
+      <FieldWrapper label={label} hint={hint} error={error} required={required} htmlFor={selectId}>
+        <select
+          ref={ref}
+          id={selectId}
+          required={required}
+          className={cn(inputClassName, 'h-9 pr-8', error && 'border-red-400')}
+          {...props}
+        >
+          {children}
+        </select>
+      </FieldWrapper>
+    );
+  }
+);
+Select.displayName = 'Select';
+
+export function Label({ children, className, htmlFor }: { children: ReactNode; className?: string; htmlFor?: string }) {
+  return (
+    <label htmlFor={htmlFor} className={cn('block text-xs font-medium text-text-secondary sm:text-sm', className)}>
+      {children}
+    </label>
+  );
+}
