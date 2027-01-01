@@ -56,16 +56,16 @@ async fn spawn_router(app: Router) -> String {
 
 #[test]
 fn retrieve_timeout_and_planner_defaults_and_clamps() {
-    assert_eq!(context_retrieve_timeout_ms_from(None), 900);
-    assert_eq!(context_retrieve_timeout_ms_from(Some("")), 900);
-    assert_eq!(context_retrieve_timeout_ms_from(Some("invalid")), 900);
-    assert_eq!(context_retrieve_timeout_ms_from(Some("750")), 750);
-    assert_eq!(clamp_context_retrieve_timeout_ms(0), 100);
-    assert_eq!(clamp_context_retrieve_timeout_ms(50), 100);
-    assert_eq!(clamp_context_retrieve_timeout_ms(100), 100);
-    assert_eq!(clamp_context_retrieve_timeout_ms(1000), 1000);
-    assert_eq!(clamp_context_retrieve_timeout_ms(1001), 1000);
-    assert_eq!(clamp_context_retrieve_timeout_ms(60_000), 1000);
+    assert_eq!(context_retrieve_timeout_ms_from(None), 2700);
+    assert_eq!(context_retrieve_timeout_ms_from(Some("")), 2700);
+    assert_eq!(context_retrieve_timeout_ms_from(Some("invalid")), 2700);
+    assert_eq!(context_retrieve_timeout_ms_from(Some("1500")), 1500);
+    assert_eq!(clamp_context_retrieve_timeout_ms(0), 300);
+    assert_eq!(clamp_context_retrieve_timeout_ms(50), 300);
+    assert_eq!(clamp_context_retrieve_timeout_ms(300), 300);
+    assert_eq!(clamp_context_retrieve_timeout_ms(3000), 3000);
+    assert_eq!(clamp_context_retrieve_timeout_ms(3001), 3000);
+    assert_eq!(clamp_context_retrieve_timeout_ms(60_000), 3000);
 
     assert!(!planner_enabled_from(None));
     assert!(!planner_enabled_from(Some("false")));
@@ -76,17 +76,20 @@ fn retrieve_timeout_and_planner_defaults_and_clamps() {
     assert_eq!(planner_budget_ms_from(Some("151")), 150);
     assert_eq!(planner_budget_ms_from(Some("1000")), 150);
 
-    assert_eq!(amf_memory_core::embedding_timeout_ms_from(None), 900);
-    assert_eq!(amf_memory_core::embedding_timeout_ms_from(Some("bad")), 900);
-    assert_eq!(amf_memory_core::embedding_timeout_ms_from(Some("0")), 900);
+    assert_eq!(amf_memory_core::embedding_timeout_ms_from(None), 2700);
     assert_eq!(
-        amf_memory_core::embedding_timeout_ms_from(Some("1200")),
-        1200
+        amf_memory_core::embedding_timeout_ms_from(Some("bad")),
+        2700
+    );
+    assert_eq!(amf_memory_core::embedding_timeout_ms_from(Some("0")), 2700);
+    assert_eq!(
+        amf_memory_core::embedding_timeout_ms_from(Some("3600")),
+        3600
     );
     assert_eq!(amf_memory_core::embedding_timeout_ms_from(Some("10")), 100);
     assert_eq!(
         amf_memory_core::embedding_timeout_ms_from(Some("99999")),
-        5000
+        15000
     );
 }
 
@@ -140,7 +143,7 @@ async fn context_sends_clamped_timeout_ms_in_retrieve_request() {
         .iter()
         .map(|b| b["timeout_ms"].as_u64().unwrap())
         .collect();
-    assert_eq!(sent, vec![900, 100, 1000]);
+    assert_eq!(sent, vec![900, 300, 3000]);
 }
 
 #[tokio::test]

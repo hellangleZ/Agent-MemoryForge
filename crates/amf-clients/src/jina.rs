@@ -264,7 +264,7 @@ impl JinaClient {
         if let Some(k) = &api_key {
             req = req.bearer_auth(k);
         }
-        let resp = req.timeout(Duration::from_secs(15)).send().await?;
+        let resp = req.timeout(Duration::from_secs(45)).send().await?;
         if !resp.status().is_success() {
             anyhow::bail!("embedding endpoint returned HTTP {}", resp.status());
         }
@@ -303,7 +303,7 @@ impl JinaClient {
         if let Some(k) = &self.api_key {
             req = req.bearer_auth(k);
         }
-        let resp = req.timeout(Duration::from_secs(15)).send().await?;
+        let resp = req.timeout(Duration::from_secs(45)).send().await?;
         if !resp.status().is_success() {
             anyhow::bail!("rerank endpoint returned HTTP {}", resp.status());
         }

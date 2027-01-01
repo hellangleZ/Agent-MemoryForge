@@ -29,8 +29,8 @@ impl ByragHttpBackend {
         Self::new(
             Client::builder()
                 .pool_max_idle_per_host(64)
-                .timeout(Duration::from_secs(5))
-                .connect_timeout(Duration::from_millis(500))
+                .timeout(Duration::from_secs(15))
+                .connect_timeout(Duration::from_millis(1500))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| e.to_string())?,
@@ -44,7 +44,7 @@ impl ByragHttpBackend {
                 std::env::var("AGENT_MEMORY_BYRAG_TIMEOUT_MS")
                     .ok()
                     .and_then(|s| s.parse().ok())
-                    .unwrap_or(2500),
+                    .unwrap_or(7500),
             ),
             std::env::var("AGENT_MEMORY_BYRAG_MAX_RETRIES")
                 .ok()
@@ -180,6 +180,18 @@ impl ByragHttpBackend {
         format!("{}{}", self.base_url, path)
     }
 
+    /// Effective per-HTTP-call timeout: never below `self.timeout`, and when the caller
+    /// supplied an explicit `timeout_ms` (e.g. retrieve budget), allow `timeout_ms` plus a
+    /// 2s network round-trip margin so cross-machine deploys never get cut by client timeout.
+    fn request_http_timeout(&self, body: Option<&Value>) -> Duration {
+        let budget_ms = body
+            .and_then(|b| b.get("timeout_ms"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let needed_ms = budget_ms.saturating_add(2_000);
+        self.timeout.max(Duration::from_millis(needed_ms))
+    }
+
     async fn request_json(
         &self,
         method: Method,
@@ -194,7 +206,7 @@ impl ByragHttpBackend {
             let mut req = self
                 .client
                 .request(method.clone(), self.endpoint(path))
-                .timeout(self.timeout)
+                .timeout(self.request_http_timeout(body))
                 .header("accept", "application/json");
             // Never forward end-user Authorization headers; only service key.
             if let Some(key) = &self.service_key {

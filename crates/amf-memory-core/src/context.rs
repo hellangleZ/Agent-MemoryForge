@@ -7,9 +7,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-pub const DEFAULT_BYRAG_RETRIEVE_TIMEOUT_MS: u64 = 900;
-pub const MIN_BYRAG_RETRIEVE_TIMEOUT_MS: u64 = 100;
-pub const MAX_BYRAG_RETRIEVE_TIMEOUT_MS: u64 = 1000;
+pub const DEFAULT_BYRAG_RETRIEVE_TIMEOUT_MS: u64 = 2700;
+pub const MIN_BYRAG_RETRIEVE_TIMEOUT_MS: u64 = 300;
+pub const MAX_BYRAG_RETRIEVE_TIMEOUT_MS: u64 = 3000;
 
 pub fn clamp_context_retrieve_timeout_ms(raw: u64) -> u64 {
     raw.clamp(MIN_BYRAG_RETRIEVE_TIMEOUT_MS, MAX_BYRAG_RETRIEVE_TIMEOUT_MS)

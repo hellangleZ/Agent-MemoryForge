@@ -357,7 +357,7 @@ impl LlmContextPlanner {
     pub fn with_settings(settings: ContextPlannerSettings) -> Self {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(1200))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self { settings, http }

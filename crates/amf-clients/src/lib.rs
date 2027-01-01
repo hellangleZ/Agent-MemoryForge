@@ -27,7 +27,7 @@ pub fn build_http_client(timeout_s: u64, max_idle_per_host: usize) -> Client {
     Client::builder()
         .pool_max_idle_per_host(max_idle_per_host)
         .pool_idle_timeout(Duration::from_secs(90))
-        .connect_timeout(Duration::from_secs(2))
+        .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(timeout_s))
         .redirect(reqwest::redirect::Policy::none())
         .tcp_keepalive(Duration::from_secs(30))
@@ -38,7 +38,7 @@ pub fn build_http_client(timeout_s: u64, max_idle_per_host: usize) -> Client {
 
 impl ClientBundle {
     pub fn from_env() -> Self {
-        let http = build_http_client(30, 64);
+        let http = build_http_client(90, 64);
         Self {
             jina: Arc::new(JinaClient::from_env(http.clone())),
             decision: Arc::new(DecisionClient::from_env(http.clone())),
