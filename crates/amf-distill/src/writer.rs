@@ -52,6 +52,7 @@ impl HttpMemoryBackend {
             .clamp(1.0, 300.0);
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs_f64(timeout_s))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
@@ -151,32 +152,54 @@ impl MemoryBackend for HttpMemoryBackend {
     }
     async fn write(&self, req: WriteRequest) -> Result<Value, BackendError> {
         let mut body = serde_json::to_value(&req)?;
-        // `amf-api`'s service-key path forbids non-self `actor_user_id` overrides and derives
-        // role=service (privileged in store), with private-tier ownership from user_id/metadata.
-        if self.service_key.is_some() {
-            if let Some(obj) = body.as_object_mut() {
-                obj.remove("actor_user_id");
-                obj.remove("actor_role");
-                let user_id = req
-                    .user_id
+        // Python `MemoryClient.with_actor(actor_user_id=job.user_id, actor_role="user")` always sends
+        // the acting user on `/v1/memory/write` (with `x-agent-memory-service-key` in the header);
+        // Python `_resolve_private_owner` rejects private-tier writes that omit it with 403.
+        if let Some(obj) = body.as_object_mut() {
+            let actor = req
+                .actor_user_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| req.user_id.clone().filter(|s| !s.trim().is_empty()))
+                .or_else(|| {
+                    obj.get("metadata")
+                        .and_then(|m| m.get("user_id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .filter(|s| !s.trim().is_empty())
+                });
+            if let Some(actor) = actor {
+                obj.insert("actor_user_id".into(), Value::String(actor.clone()));
+                let role = req
+                    .actor_role
                     .clone()
                     .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        obj.get("metadata")
-                            .and_then(|m| m.get("user_id"))
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                    });
-                if let Some(uid) = user_id {
+                    .unwrap_or_else(|| "user".into());
+                obj.insert("actor_role".into(), Value::String(role));
+            }
+            let owner = req
+                .user_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    obj.get("metadata")
+                        .and_then(|m| m.get("user_id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .filter(|s| !s.trim().is_empty())
+                });
+            if let Some(uid) = owner {
+                if !req.user_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
                     obj.insert("user_id".into(), Value::String(uid.clone()));
-                    let mut meta = obj
-                        .get("metadata")
-                        .and_then(|m| m.as_object())
-                        .cloned()
-                        .unwrap_or_default();
-                    meta.insert("user_id".into(), Value::String(uid));
-                    obj.insert("metadata".into(), Value::Object(meta));
                 }
+                let mut meta = obj
+                    .get("metadata")
+                    .and_then(|m| m.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                meta.entry("user_id".to_string())
+                    .or_insert_with(|| Value::String(uid));
+                obj.insert("metadata".into(), Value::Object(meta));
             }
         }
         self.post("/v1/memory/write", &body, Some(&req.workspace_id))
@@ -413,8 +436,8 @@ async fn already_written(
                 limit: Some(50),
                 top_k: None,
                 scopes: None,
-                actor_user_id: None,
-                actor_role: None,
+                actor_user_id: Some(job.user_id.clone()),
+                actor_role: Some("user".into()),
             })
             .await
         {
@@ -433,8 +456,8 @@ async fn already_written(
             scopes: None,
             memory_kinds: None,
             path_prefixes: None,
-            actor_user_id: None,
-            actor_role: None,
+            actor_user_id: Some(job.user_id.clone()),
+            actor_role: Some("user".into()),
         })
         .await
     {

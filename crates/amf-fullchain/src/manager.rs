@@ -52,9 +52,9 @@ pub struct FullChainConfig {
 
 impl FullChainConfig {
     pub fn from_env(repo_root: Option<PathBuf>) -> Self {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let state_root = repo_root.clone().unwrap_or_else(|| cwd.clone());
-        let log_root = Self::log_root_from(repo_root);
+        let root = repo_root
+            .clone()
+            .unwrap_or_else(Self::default_repo_root);
         let parse_list = |name: &str| {
             std::env::var(name).ok().and_then(|s| {
                 let v: Vec<String> = s
@@ -74,9 +74,9 @@ impl FullChainConfig {
             .map(|v| v == "1")
             .unwrap_or(false);
         Self {
-            logs_dir: log_root.join("logs/full_chain"),
-            pid_dir: state_root.join(".runtime/full_chain"),
-            repo_root: state_root,
+            logs_dir: root.join("logs/full_chain"),
+            pid_dir: root.join(".runtime/full_chain"),
+            repo_root: root,
             enabled,
             allowed_tenants: parse_list("FULL_CHAIN_CONTROL_ALLOWED_TENANTS"),
             allowed_workspaces: parse_list("FULL_CHAIN_CONTROL_ALLOWED_WORKSPACES"),
@@ -106,14 +106,13 @@ impl FullChainConfig {
 
     /// Python `_full_chain_manager_for_ctx`: `t_<tenant>__ws_<workspace>` slug.
     pub fn scoped(&self, tenant_id: &str, workspace_id: &str) -> Self {
-        let scope = format!(
-            "t_{}__ws_{}",
-            slug_fragment(tenant_id),
-            slug_fragment(workspace_id)
-        );
+        let scope = scope_slug(tenant_id, workspace_id);
         let mut out = self.clone();
-        out.logs_dir = self.logs_dir.join(&scope);
-        out.pid_dir = self.pid_dir.join(&scope);
+        out.logs_dir = self.repo_root.join("logs/full_chain").join(&scope);
+        out.pid_dir = self
+            .repo_root
+            .join(".runtime/full_chain")
+            .join(&scope);
         out
     }
 
@@ -161,6 +160,16 @@ fn slug_fragment(value: &str) -> String {
     } else {
         cleaned
     }
+}
+
+/// Python `portal_helpers._full_chain_manager_for_ctx`:
+/// `scope = f"t_{_slug(tenant_id)}__ws_{_slug(workspace_id)}"`.
+pub fn scope_slug(tenant_id: &str, workspace_id: &str) -> String {
+    format!(
+        "t_{}__ws_{}",
+        slug_fragment(tenant_id),
+        slug_fragment(workspace_id)
+    )
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -267,23 +276,40 @@ impl FullChainManager {
     }
 
     pub fn logs_path(&self, service_name: &str) -> Option<PathBuf> {
-        if !is_safe_service_name(service_name) {
+        if !self.is_known_log_service(service_name) {
             return None;
         }
         if let Ok(g) = self.inner.try_lock() {
             if let Some(entry) = g.get(service_name) {
                 if let Some(path) = &entry.info.log_path {
-                    return Some(path.clone());
+                    if let Some(safe) = confined_log_file(&self.config.logs_dir, path) {
+                        return Some(safe);
+                    }
                 }
             }
         }
         for dir in self.log_dir_candidates() {
             let candidate = dir.join(format!("{service_name}.log"));
-            if candidate.is_file() {
-                return Some(candidate);
+            if let Some(safe) = confined_log_file(&dir, &candidate) {
+                return Some(safe);
             }
         }
         None
+    }
+
+    /// Allow `known_services()` and service names this manager actually tracks (spawned services),
+    /// never arbitrary caller-supplied names that merely happen to end with `.log` on disk.
+    fn is_known_log_service(&self, service_name: &str) -> bool {
+        if !is_safe_service_name(service_name) {
+            return false;
+        }
+        if self.known_services.iter().any(|k| k == service_name) {
+            return true;
+        }
+        if let Ok(g) = self.inner.try_lock() {
+            return g.contains_key(service_name);
+        }
+        false
     }
 
     /// Search order for scoped logs (`t_<tenant>__ws_<workspace>`):
@@ -484,6 +510,7 @@ impl FullChainManager {
     ) -> Result<HashMap<String, ProcessInfo>, FullChainError> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_millis(500))
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -503,6 +530,15 @@ impl FullChainManager {
             out.insert(svc.name.clone(), info);
             started_names.push(svc.name.clone());
             if let Some(url) = health_urls.get(&svc.name) {
+                if !is_safe_health_check_url(url) {
+                    if rollback_on_failure {
+                        self.rollback(&started_names).await;
+                    }
+                    return Err(FullChainError::InvalidInput(format!(
+                        "unsafe health check URL for {}: scheme/userinfo not allowed",
+                        svc.name
+                    )));
+                }
                 if !wait_http_ok(&client, url, health_timeout_s).await {
                     if rollback_on_failure {
                         self.rollback(&started_names).await;
@@ -633,9 +669,36 @@ fn is_safe_service_name(name: &str) -> bool {
         && name.len() <= 128
         && name != "."
         && name != ".."
+        && !name.contains("..")
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn confined_log_file(base_dir: &std::path::Path, candidate: &std::path::Path) -> Option<PathBuf> {
+    if !candidate.is_file() {
+        return None;
+    }
+    let canon_dir = base_dir.canonicalize().ok()?;
+    let canon_file = candidate.canonicalize().ok()?;
+    if canon_file.parent()? != canon_dir {
+        return None;
+    }
+    Some(canon_file)
+}
+
+pub(crate) fn is_safe_health_check_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(u) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    u.host_str().map(|h| !h.is_empty()).unwrap_or(false)
 }
 
 async fn wait_http_ok(client: &reqwest::Client, url: &str, timeout_s: f64) -> bool {
@@ -643,8 +706,9 @@ async fn wait_http_ok(client: &reqwest::Client, url: &str, timeout_s: f64) -> bo
     while tokio::time::Instant::now() < deadline {
         if let Ok(resp) = client.get(url).send().await {
             let code = resp.status().as_u16();
-            // Python `_wait_http_ok` accepts 200 <= status < 500.
-            if (200..500).contains(&code) {
+            // Redirects are not followed (credential/SSRF hardening): treat 3xx and 5xx as not-ready;
+            // keep Python's acceptance of 4xx client-error responses (e.g. 401 on a live endpoint).
+            if (200..300).contains(&code) || (400..500).contains(&code) {
                 return true;
             }
         }

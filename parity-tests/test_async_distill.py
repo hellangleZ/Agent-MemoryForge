@@ -15,6 +15,7 @@ import json
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
@@ -314,7 +315,14 @@ def test_worker_processes_mock_llm_job_writes_tiers_acks_and_records_result(
     def _read(tier: str, **kw: Any) -> Any:
         r = server.client(service_key=server.service_key).post(
             "/v1/memory/read",
-            json_body={"tenant_id": "t_distill", "workspace_id": "ws_distill", "tier": tier, **kw},
+            json_body={
+                "tenant_id": "t_distill",
+                "workspace_id": "ws_distill",
+                "tier": tier,
+                "actor_user_id": kw.get("user_id", "u_distill"),
+                "actor_role": "admin",
+                **kw,
+            },
         )
         assert r.status == 200, f"read {tier} failed: {r.status} {r.text}"
         body = r.json()
@@ -396,6 +404,8 @@ def test_worker_parser_fences_garbage_and_empty_fallback(server, fake_redis, moc
                 "tier": "stm",
                 "conversation_id": conv_id,
                 "user_id": "u_parse",
+                "actor_user_id": "u_parse",
+                "actor_role": "admin",
             },
         )
         assert r.status == 200, r.text
@@ -451,6 +461,8 @@ def test_worker_safety_and_grounding_filters(server, fake_redis, mock_llm, tmp_p
                 "tier": "stm",
                 "conversation_id": conv_id,
                 "user_id": "u_filter",
+                "actor_user_id": "u_filter",
+                "actor_role": "admin",
             },
         ).json()
         pref_r = sc.post(
@@ -460,6 +472,8 @@ def test_worker_safety_and_grounding_filters(server, fake_redis, mock_llm, tmp_p
                 "workspace_id": "ws_filter",
                 "tier": "preferences",
                 "user_id": "u_filter",
+                "actor_user_id": "u_filter",
+                "actor_role": "admin",
             },
         ).json()
         sem_r = sc.post(
@@ -479,6 +493,8 @@ def test_worker_safety_and_grounding_filters(server, fake_redis, mock_llm, tmp_p
                 "workspace_id": "ws_filter",
                 "tier": "graph",
                 "query": "中文短句 finance_mrr",
+                "actor_user_id": "u_filter",
+                "actor_role": "admin",
             },
         ).json()
         return {
@@ -646,6 +662,8 @@ def test_worker_handles_malformed_job_and_continues(server, fake_redis, mock_llm
                     "tier": "stm",
                     "conversation_id": "conv_after_bad",
                     "user_id": "u_malformed",
+                    "actor_user_id": "u_malformed",
+                    "actor_role": "admin",
                 },
             )
             data = r.json().get("data") if r.status == 200 else None
@@ -709,6 +727,8 @@ def test_worker_recovers_orphaned_processing_job_without_lease(server, fake_redi
             "tier": "stm",
             "conversation_id": "conv_orphan",
             "user_id": "u_orphan",
+            "actor_user_id": "u_orphan",
+            "actor_role": "admin",
         },
     )
     data = r.json().get("data") if r.status == 200 else None
@@ -810,3 +830,152 @@ def test_worker_requeues_retryable_failure_with_attempt_and_eventual_dlq(fake_re
     assert qlens.get(f"{DEFAULT_QUEUE}:dlq", 0) == 1, f"expected job in DLQ after max_attempts=2: {qlens}"
     proc_pending = sum(v for k, v in qlens.items() if ":processing" in k)
     assert proc_pending == 0, f"requeued/DLQ job left unacked in processing list: {qlens}"
+
+
+@skip_no_worker
+def test_rust_worker_writes_all_four_tiers_to_original_python_memory_service(tmp_path) -> None:
+    """C-08 cross-language guard: Rust `amf-distill-worker` -> original Python uvicorn memory service.
+
+    Skips cleanly when the original Python source checkout is not present; set
+    `AMF_PYTHON_SRC_ROOT` to point at it (defaults to `/tmp/amf-src-d5519-0`).
+    """
+    import http.client
+    import os
+    import sys as _sys
+
+    src_root = os.environ.get("AMF_PYTHON_SRC_ROOT", "/tmp/amf-src-d5519-0")
+    if not (Path(src_root) / "agent_memory_service" / "app.py").is_file():
+        pytest.skip(f"original Python source not found at {src_root}")
+    py_exe = os.environ.get("AMF_PYTHON_EXE", _sys.executable)
+    service_key = "cross-lang-svc-key-" + os.urandom(8).hex()
+    file_root = tmp_path / "py_memory_root"
+    file_root.mkdir(parents=True, exist_ok=True)
+    port = free_port()
+    py_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PYTHONPATH": src_root,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "AGENT_MEMORY_FILE_ROOT": str(file_root),
+        "AGENT_MEMORY_SERVICE_API_KEY": service_key,
+        "MEMORY_SERVICE_API_KEY": service_key,
+        "AGENT_MEMORY_VECTOR_ENABLED": "0",
+    }
+    log_path = tmp_path / "py_memory.log"
+    with open(log_path, "wb") as logf:
+        proc = subprocess.Popen(
+            [
+                py_exe, "-m", "uvicorn", "agent_memory_service.app:create_app", "--factory",
+                "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning",
+            ],
+            cwd=str(tmp_path),
+            env=py_env,
+            stdout=logf,
+            stderr=subprocess.STDOUT,
+        )
+    base_url = f"http://127.0.0.1:{port}"
+
+    def _post(path: str, body: dict, hdr_key: bool = True) -> tuple[int, Any]:
+        hdrs = {"Content-Type": "application/json"}
+        if hdr_key:
+            hdrs["x-agent-memory-service-key"] = service_key
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request("POST", path, body=json.dumps(body), headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read()
+            try:
+                return resp.status, json.loads(raw.decode("utf-8"))
+            except Exception:
+                return resp.status, raw.decode("utf-8", errors="replace")
+        finally:
+            conn.close()
+
+    try:
+        ready = False
+        deadline = time.monotonic() + 25.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                conn.request("GET", "/health")
+                r = conn.getresponse()
+                r.read()
+                conn.close()
+                if r.status == 200:
+                    ready = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.2)
+        assert ready, f"Python memory service failed to start: {log_path.read_text(errors='replace')[-1500:]}"
+
+        fr = __import__("_helpers").FakeRedisServer().start()
+        llm = __import__("_helpers").MockLLMServer().start()
+        try:
+            llm.distill_response = json.dumps(
+                {
+                    "stm_summary": {"user_request": "预算与风格", "final_answer": "project_alpha 预算500万元"},
+                    "semantic_facts": [{"text": "项目预算是500万元 project_alpha budget", "importance": 0.95, "tags": ["budget"]}],
+                    "preferences": [{"key": "answer_style", "value": "中文简洁", "confidence": 0.95}],
+                    "kg_relations": [{"subject": "project_alpha", "relation": "has_budget", "obj": "500万元", "confidence": 0.9}],
+                },
+                ensure_ascii=False,
+            )
+            llm.default_answer = llm.distill_response
+            job = make_distill_job(
+                tenant_id="t_xdist", workspace_id="ws_xdist", user_id="alice",
+                conversation_id="conv_xdist_1", round_id=1,
+                messages=[{"role": "user", "content": "以后回答我都用中文短句。project_alpha 项目预算是500万元。请记住 answer_style 中文短句。"}],
+                last_user="以后回答我都用中文短句。project_alpha 项目预算是500万元。请记住 answer_style 中文短句。",
+                assistant_answer="好的。",
+            )
+            push_distill_job(fr, DEFAULT_QUEUE, job)
+            env = _queue_env(
+                fr,
+                MEMORY_SERVICE_URL=base_url,
+                MEMORY_SERVICE_API_KEY=service_key,
+                AGENT_MEMORY_SERVICE_API_KEY=service_key,
+            )
+            env.update(llm.env_for_distill())
+            env.update({
+                "MEMORY_SERVICE_URL": base_url,
+                "MEMORY_SERVICE_API_KEY": service_key,
+                "AGENT_MEMORY_SERVICE_API_KEY": service_key,
+            })
+            res = run_distill_worker(
+                binary=WORKER_BIN, once=True, memory_service_url=base_url, env=env, cwd=tmp_path, timeout=45.0,
+            )
+            assert res.returncode == 0, res.stderr[-2000:]
+            assert fr.resp_command("LLEN", f"{DEFAULT_QUEUE}:dlq") == 0, "unexpected DLQ entry on cross-language write"
+            result_doc = fr.get_json_key(f"{DEFAULT_RESULT_PREFIX}{job['job_id']}")
+            assert result_doc and result_doc.get("ok") is True, result_doc
+
+            scope_actor = {"actor_user_id": "alice", "actor_role": "user"}
+            sc, pref = _post("/v1/memory/read", {
+                "tenant_id": "t_xdist", "workspace_id": "ws_xdist", "tier": "preferences",
+                "user_id": "alice", **scope_actor,
+            })
+            assert sc == 200 and pref.get("data", {}).get("answer_style") == "中文简洁", (sc, pref)
+            sc, stm = _post("/v1/memory/read", {
+                "tenant_id": "t_xdist", "workspace_id": "ws_xdist", "tier": "stm",
+                "conversation_id": "conv_xdist_1", "user_id": "alice", **scope_actor,
+            })
+            assert sc == 200 and isinstance(stm.get("data"), list) and stm["data"], (sc, stm)
+            for tier in ("semantic", "graph"):
+                sc, sr = _post("/v1/memory/search", {
+                    "tenant_id": "t_xdist", "workspace_id": "ws_xdist", "query": "project_alpha",
+                    "tiers": [tier], "top_k": 10, **scope_actor,
+                })
+                hits = (sr.get("data") or {}).get("hits") if isinstance(sr, dict) else None
+                assert sc == 200 and hits, f"{tier} missing on Python memory: {sc} {sr}"
+        finally:
+            fr.stop()
+            llm.stop()
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
