@@ -1,0 +1,373 @@
+name: amf-rust-prod
+
+# Production Compose for the Rust full chain (standalone topology mirroring Python docker-compose.prod.yml):
+# - Only Caddy publishes host ports (80/443). `memory` (8001), `gateway` (8080), `portal` (3000),
+#   `redis` (6379), `postgres` (5432), and `neo4j` (7687/7474) are reachable only on the internal bridge network.
+# - Secrets use `${VAR:?...}` so Compose refuses to render without real values in `.env` / `--env-file`.
+# - `FULL_CHAIN_CONTROL_ENABLED` defaults to 0 (control plane disabled in production).
+# - Run with:
+#     cp .env.rust.example .env.rust   # edit all secrets first
+#     docker compose --env-file .env.rust -f docker-compose.rust.prod.yml up -d --build
+
+x-amf-build: &amf-build
+  context: .
+  dockerfile: Dockerfile.rust
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    networks:
+      - internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-agent_memory}
+      POSTGRES_USER: ${POSTGRES_USER:-agent_memory}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  neo4j:
+    image: neo4j:5
+    environment:
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:?set NEO4J_PASSWORD in .env}
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+    networks:
+      - internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:7474 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+
+  # Rust `amf` memory service on internal port 8001 (service-key + JWT unified auth; host ports NOT published).
+  memory:
+    build: *amf-build
+    command: ["serve", "--host", "0.0.0.0", "--port", "8001"]
+    environment:
+      APP_ENV: production
+      ENVIRONMENT: production
+      AMF_HOST: 0.0.0.0
+      AMF_PORT: "8001"
+      AMF_PROFILE: ${AMF_PROFILE:-simple}
+      AMF_AUTH_MODE: unified
+      AGENT_MEMORY_BACKEND: ${AGENT_MEMORY_BACKEND:-file_first}
+      AGENT_MEMORY_FILE_ROOT: /data/workspaces
+      AMF_RUNTIME_DIR: /app/.runtime
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_DB: "0"
+      AGENT_MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:?set AGENT_MEMORY_SERVICE_API_KEY in .env}
+      MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:?set AGENT_MEMORY_SERVICE_API_KEY in .env}
+      AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV: "0"
+      AGENT_MEMORY_SERVICE_ALLOW_PRIVILEGED_SERVICE_ACTOR: "0"
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:?set AUTH_JWT_SECRET in .env}
+      AUTH_JWT_ALG: ${AUTH_JWT_ALG:-HS256}
+      AUTH_JWT_AUDIENCE: ${AUTH_JWT_AUDIENCE:-portal}
+      AUTH_REFRESH_TOKEN_HASH_SECRET: ${AUTH_REFRESH_TOKEN_HASH_SECRET:?set AUTH_REFRESH_TOKEN_HASH_SECRET in .env}
+      PORTAL_SECRETS_KEY: ${PORTAL_SECRETS_KEY:?set PORTAL_SECRETS_KEY in .env}
+      # `memory` runs its own local memory backend; never proxy upstream from this container.
+      MEMORY_SERVICE_URL: ""
+      AMF_GATEWAY_UPSTREAM: ""
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
+      EMBEDDING_SERVICE_URL: ${EMBEDDING_SERVICE_URL:-http://127.0.0.1:7999/v1/embeddings}
+      AZURE_EMBEDDING_BASE_URL: ${AZURE_EMBEDDING_BASE_URL:-}
+      AZURE_EMBEDDING_API_KEY: ${AZURE_EMBEDDING_API_KEY:-}
+      AZURE_EMBEDDING_DEPLOYMENT: ${AZURE_EMBEDDING_DEPLOYMENT:-}
+      AGENT_MEMORY_VECTOR_ENABLED: ${AGENT_MEMORY_VECTOR_ENABLED:-0}
+      AGENT_MEMORY_VECTOR_BACKEND: ${AGENT_MEMORY_VECTOR_BACKEND:-pgvector}
+      AGENT_MEMORY_PGVECTOR_DSN: ${AGENT_MEMORY_PGVECTOR_DSN:-}
+      NEO4J_URI: ${NEO4J_URI:-}
+      NEO4J_USER: ${NEO4J_USER:-neo4j}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-}
+      AGENT_OBSERVABILITY_REDIS_ENABLED: ${AGENT_OBSERVABILITY_REDIS_ENABLED:-0}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - memory_data:/data/workspaces
+      - memory_runtime:/app/.runtime
+    networks:
+      - internal
+    depends_on:
+      redis:
+        condition: service_healthy
+    expose:
+      - "8001"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - "CMD"
+        - "curl"
+        - "-fsS"
+        - "-H"
+        - "x-agent-memory-service-key: $${AGENT_MEMORY_SERVICE_API_KEY}"
+        - "http://127.0.0.1:8001/v1/memory/status"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  # Rust `amf` product gateway on internal port 8080, proxying memory traffic to `memory:8001`.
+  # `memory:8001` is a DIFFERENT container than `gateway`, so `MEMORY_SERVICE_URL` does not loop.
+  gateway:
+    build: *amf-build
+    command: ["serve", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      APP_ENV: production
+      ENVIRONMENT: production
+      AMF_HOST: 0.0.0.0
+      AMF_PORT: "8080"
+      AMF_PROFILE: ${AMF_PROFILE:-simple}
+      AMF_AUTH_MODE: unified
+      AGENT_MEMORY_FILE_ROOT: /data/workspaces
+      AMF_RUNTIME_DIR: /app/.runtime
+      MEMORY_SERVICE_URL: ${MEMORY_SERVICE_URL:-http://memory:8001}
+      AMF_GATEWAY_UPSTREAM: ${AMF_GATEWAY_UPSTREAM:-http://memory:8001}
+      AGENT_GATEWAY_MEMORY_URL_ALLOWLIST: ${AGENT_GATEWAY_MEMORY_URL_ALLOWLIST:-}
+      AGENT_MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:?set AGENT_MEMORY_SERVICE_API_KEY in .env}
+      MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:?set AGENT_MEMORY_SERVICE_API_KEY in .env}
+      AGENT_GATEWAY_API_KEY: ${AGENT_GATEWAY_API_KEY:?set AGENT_GATEWAY_API_KEY in .env}
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:?set AUTH_JWT_SECRET in .env}
+      AUTH_JWT_ALG: ${AUTH_JWT_ALG:-HS256}
+      AUTH_JWT_AUDIENCE: ${AUTH_JWT_AUDIENCE:-portal}
+      AUTH_REFRESH_TOKEN_HASH_SECRET: ${AUTH_REFRESH_TOKEN_HASH_SECRET:?set AUTH_REFRESH_TOKEN_HASH_SECRET in .env}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-1}
+      AUTH_ACCESS_TOKEN_EXPIRES_IN_S: ${AUTH_ACCESS_TOKEN_EXPIRES_IN_S:-3600}
+      AUTH_REFRESH_TOKEN_TTL_S: ${AUTH_REFRESH_TOKEN_TTL_S:-2592000}
+      PORTAL_SECRETS_KEY: ${PORTAL_SECRETS_KEY:?set PORTAL_SECRETS_KEY in .env}
+      PORTAL_SIGNUP_ENABLED: ${PORTAL_SIGNUP_ENABLED:-0}
+      PLATFORM_ADMIN_TENANTS: ${PLATFORM_ADMIN_TENANTS:-admin}
+      PORTAL_CORS_ORIGINS: ${PORTAL_CORS_ORIGINS:-}
+      LOGIN_RATE_LIMIT_MAX: ${LOGIN_RATE_LIMIT_MAX:-20}
+      LOGIN_RATE_LIMIT_WINDOW_S: ${LOGIN_RATE_LIMIT_WINDOW_S:-60}
+      LOGIN_RATE_LIMIT_DISABLED: ${LOGIN_RATE_LIMIT_DISABLED:-0}
+      LOGIN_RATE_LIMIT_TRUSTED_PROXIES: ${LOGIN_RATE_LIMIT_TRUSTED_PROXIES:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_DB: "0"
+      AGENT_OBSERVABILITY_REDIS_ENABLED: ${AGENT_OBSERVABILITY_REDIS_ENABLED:-1}
+      AGENT_OBSERVABILITY_MAX_EVENTS: ${AGENT_OBSERVABILITY_MAX_EVENTS:-50000}
+      AGENT_OBSERVABILITY_MAX_METRICS: ${AGENT_OBSERVABILITY_MAX_METRICS:-50000}
+      AGENT_CONVERSATION_TTL_SECONDS: ${AGENT_CONVERSATION_TTL_SECONDS:-86400}
+      AGENT_GATEWAY_HISTORY_ROUNDS: ${AGENT_GATEWAY_HISTORY_ROUNDS:-10}
+      AGENT_GATEWAY_LLM_STREAMING: ${AGENT_GATEWAY_LLM_STREAMING:-1}
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai-like}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      OPENAI_API_VERSION: ${OPENAI_API_VERSION:-}
+      OPENAI_API_STYLE: ${OPENAI_API_STYLE:-auto}
+      AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT:-}
+      AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
+      AZURE_OPENAI_DEPLOYMENT: ${AZURE_OPENAI_DEPLOYMENT:-}
+      AZURE_OPENAI_MODEL: ${AZURE_OPENAI_MODEL:-}
+      AZURE_OPENAI_API_VERSION: ${AZURE_OPENAI_API_VERSION:-}
+      AZURE_OPENAI_API_STYLE: ${AZURE_OPENAI_API_STYLE:-}
+      AGENT_STEP_MODE_ENABLED: ${AGENT_STEP_MODE_ENABLED:-0}
+      PREFERENCE_REQUIRE_CONFIRMATION: ${PREFERENCE_REQUIRE_CONFIRMATION:-0}
+      MEMORY_DISTILL_ENABLED: ${MEMORY_DISTILL_ENABLED:-1}
+      MEMORY_DISTILL_EVERY_N_ROUNDS: ${MEMORY_DISTILL_EVERY_N_ROUNDS:-1}
+      MEMORY_DISTILL_PROVIDER: ${MEMORY_DISTILL_PROVIDER:-}
+      MEMORY_DISTILL_MODEL: ${MEMORY_DISTILL_MODEL:-}
+      MEMORY_DISTILL_TEMPERATURE: ${MEMORY_DISTILL_TEMPERATURE:-0.2}
+      MEMORY_DISTILL_MAX_OUTPUT_TOKENS: ${MEMORY_DISTILL_MAX_OUTPUT_TOKENS:-800}
+      MEMORY_DISTILL_TIMEOUT_S: ${MEMORY_DISTILL_TIMEOUT_S:-45}
+      CONTEXT_PLANNER_ENABLED: ${CONTEXT_PLANNER_ENABLED:-0}
+      CONTEXT_PLANNER_PROVIDER: ${CONTEXT_PLANNER_PROVIDER:-openai-like}
+      CONTEXT_PLANNER_MODEL: ${CONTEXT_PLANNER_MODEL:-}
+      CONTEXT_PLANNER_TEMPERATURE: ${CONTEXT_PLANNER_TEMPERATURE:-0.1}
+      CONTEXT_PLANNER_MAX_OUTPUT_TOKENS: ${CONTEXT_PLANNER_MAX_OUTPUT_TOKENS:-600}
+      CONTEXT_PLANNER_MAX_ATTEMPTS: ${CONTEXT_PLANNER_MAX_ATTEMPTS:-6}
+      CONTEXT_PLANNER_RETRY_BASE_SLEEP_S: ${CONTEXT_PLANNER_RETRY_BASE_SLEEP_S:-0.5}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
+      EMBEDDING_SERVICE_URL: ${EMBEDDING_SERVICE_URL:-}
+      AZURE_EMBEDDING_BASE_URL: ${AZURE_EMBEDDING_BASE_URL:-}
+      AZURE_EMBEDDING_API_KEY: ${AZURE_EMBEDDING_API_KEY:-}
+      AZURE_EMBEDDING_DEPLOYMENT: ${AZURE_EMBEDDING_DEPLOYMENT:-}
+      NEO4J_URI: ${NEO4J_URI:-}
+      NEO4J_USER: ${NEO4J_USER:-neo4j}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-}
+      AGENT_MEMORY_PGVECTOR_DSN: ${AGENT_MEMORY_PGVECTOR_DSN:-}
+      AGENT_WORKSPACE_MCP_HTTP_ALLOWED_HOSTS: ${AGENT_WORKSPACE_MCP_HTTP_ALLOWED_HOSTS:-mcp.context7.com,mcp.neon.tech,mcp.supabase.com,supabase.com}
+      AGENT_WORKSPACE_MCP_HTTP_ALLOW_PRIVATE: ${AGENT_WORKSPACE_MCP_HTTP_ALLOW_PRIVATE:-0}
+      AGENT_WORKSPACE_MCP_STDIO_ENABLED: ${AGENT_WORKSPACE_MCP_STDIO_ENABLED:-0}
+      AGENT_WORKSPACE_MCP_STDIO_ALLOWED_COMMANDS: ${AGENT_WORKSPACE_MCP_STDIO_ALLOWED_COMMANDS:-}
+      AGENT_WORKSPACE_MCP_USE_OPERATOR_FALLBACK: ${AGENT_WORKSPACE_MCP_USE_OPERATOR_FALLBACK:-0}
+      FULL_CHAIN_CONTROL_ENABLED: ${FULL_CHAIN_CONTROL_ENABLED:-0}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - gateway_runtime:/app/.runtime
+      - gateway_logs:/app/logs
+    networks:
+      - internal
+    depends_on:
+      memory:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    expose:
+      - "8080"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  distill_worker:
+    build: *amf-build
+    command: ["distill_worker"]
+    environment:
+      MEMORY_SERVICE_URL: ${DISTILL_MEMORY_SERVICE_URL:-http://memory:8001}
+      MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:?set AGENT_MEMORY_SERVICE_API_KEY in .env}
+      AGENT_MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:?set AGENT_MEMORY_SERVICE_API_KEY in .env}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_DB: "0"
+      MEMORY_DISTILL_ENABLED: ${MEMORY_DISTILL_ENABLED:-1}
+      MEMORY_DISTILL_PROVIDER: ${MEMORY_DISTILL_PROVIDER:-}
+      MEMORY_DISTILL_MODEL: ${MEMORY_DISTILL_MODEL:-}
+      MEMORY_DISTILL_TEMPERATURE: ${MEMORY_DISTILL_TEMPERATURE:-0.2}
+      MEMORY_DISTILL_MAX_OUTPUT_TOKENS: ${MEMORY_DISTILL_MAX_OUTPUT_TOKENS:-800}
+      MEMORY_DISTILL_TIMEOUT_S: ${MEMORY_DISTILL_TIMEOUT_S:-45}
+      MEMORY_DISTILL_LLM_MAX_ATTEMPTS: ${MEMORY_DISTILL_LLM_MAX_ATTEMPTS:-8}
+      MEMORY_DISTILL_RETRY_BASE_SLEEP_S: ${MEMORY_DISTILL_RETRY_BASE_SLEEP_S:-0.8}
+      MEMORY_DISTILL_STORE_PREFERENCES: ${MEMORY_DISTILL_STORE_PREFERENCES:-1}
+      MEMORY_DISTILL_PREFERENCE_REQUIRE_CONFIRMATION: ${MEMORY_DISTILL_PREFERENCE_REQUIRE_CONFIRMATION:-0}
+      MEMORY_DISTILL_PREFERENCE_MIN_CONFIDENCE: ${MEMORY_DISTILL_PREFERENCE_MIN_CONFIDENCE:-0.8}
+      MEMORY_DISTILL_OPENAI_BASE_URL: ${MEMORY_DISTILL_OPENAI_BASE_URL:-}
+      MEMORY_DISTILL_OPENAI_API_KEY: ${MEMORY_DISTILL_OPENAI_API_KEY:-}
+      MEMORY_DISTILL_OPENAI_API_STYLE: ${MEMORY_DISTILL_OPENAI_API_STYLE:-}
+      MEMORY_DISTILL_AZURE_OPENAI_ENDPOINT: ${MEMORY_DISTILL_AZURE_OPENAI_ENDPOINT:-}
+      MEMORY_DISTILL_AZURE_OPENAI_API_KEY: ${MEMORY_DISTILL_AZURE_OPENAI_API_KEY:-}
+      MEMORY_DISTILL_AZURE_OPENAI_DEPLOYMENT: ${MEMORY_DISTILL_AZURE_OPENAI_DEPLOYMENT:-}
+      MEMORY_DISTILL_AZURE_OPENAI_API_VERSION: ${MEMORY_DISTILL_AZURE_OPENAI_API_VERSION:-}
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai-like}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      OPENAI_API_VERSION: ${OPENAI_API_VERSION:-}
+      OPENAI_API_STYLE: ${OPENAI_API_STYLE:-auto}
+      AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT:-}
+      AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
+      AZURE_OPENAI_DEPLOYMENT: ${AZURE_OPENAI_DEPLOYMENT:-}
+      AZURE_OPENAI_API_VERSION: ${AZURE_OPENAI_API_VERSION:-}
+      RUST_LOG: ${RUST_LOG:-info}
+    networks:
+      - internal
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      memory:
+        condition: service_healthy
+
+  portal:
+    build:
+      context: ./portal-ui
+      dockerfile: Dockerfile
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3000"
+      NEXT_PUBLIC_API_BASE: ""
+      PORTAL_API_PROXY_TARGET: http://gateway:8080
+      NEXT_PUBLIC_PORTAL_PORT: ${PORTAL_PORT:-3000}
+      NEXT_PUBLIC_SHOW_TOOL_TRACE: ${NEXT_PUBLIC_SHOW_TOOL_TRACE:-0}
+    networks:
+      - internal
+    expose:
+      - "3000"
+    restart: unless-stopped
+    depends_on:
+      gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3000/', r => process.exit(r.statusCode < 500 ? 0 : 1)).on('error', () => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # TLS termination via Caddy. Set CADDY_SITE_ADDRESS to your real domain for automatic ACME certificates;
+  # default `localhost` uses Caddy's local CA for local HTTPS smoke tests.
+  caddy:
+    image: caddy:2
+    environment:
+      CADDY_SITE_ADDRESS: ${CADDY_SITE_ADDRESS:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+        mode: 0444
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - internal
+    restart: unless-stopped
+    depends_on:
+      gateway:
+        condition: service_healthy
+      portal:
+        condition: service_healthy
+
+configs:
+  caddyfile:
+    content: |
+      ${CADDY_SITE_ADDRESS:-localhost} {
+      	encode zstd gzip
+
+      	header {
+      		X-Content-Type-Options nosniff
+      		X-Frame-Options DENY
+      		Referrer-Policy no-referrer
+      	}
+
+      	@api path /portal/v1/* /v1/* /health /healthz /readyz /metrics /metrics.json /api/*
+      	handle @api {
+      		reverse_proxy gateway:8080
+      	}
+
+      	handle {
+      		reverse_proxy portal:3000
+      	}
+      }
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  redis_data:
+  postgres_data:
+  neo4j_data:
+  neo4j_logs:
+  memory_data:
+  memory_runtime:
+  gateway_runtime:
+  gateway_logs:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,283 @@
+# Agent-MemoryForge Rust Deployment Guide
+
+This guide covers running the Rust implementation (`amf` and `amf-distill-worker`) in Docker Compose,
+as a local multi-process stack (`FullChainManager` / `/v1/full-chain/*`), or behind Caddy with HTTPS.
+The original Python deployment files (`Dockerfile`, `docker-compose.yml`, `docker-compose.prod.yml`,
+`deploy/Caddyfile`) are unchanged.
+
+## 1. Artifacts and Binaries
+
+`Dockerfile.rust` is a two-stage build:
+
+1. **Builder (`rust:1-bookworm`)**: runs `cargo build --release --locked -p amf-server --bin amf`
+   and `cargo build --release --locked -p amf-distill-worker --bin amf-distill-worker`.
+2. **Runtime (`debian:bookworm-slim`)**: installs `ca-certificates`, `curl` (for container healthchecks),
+   and `tini` (PID 1 signal forwarding), and copies `/usr/local/bin/amf` and
+   `/usr/local/bin/amf-distill-worker` plus `/usr/local/bin/amf-entrypoint`.
+
+### Entrypoint contract
+
+| Command / mode | Effect |
+|---|---|
+| No args (with `CMD ["serve"]` default) | `exec amf serve` (`AMF_HOST`, `AMF_PORT` read by clap, defaults `0.0.0.0:8001`) |
+| `serve --host 0.0.0.0 --port 8080` | `exec amf serve --host 0.0.0.0 --port 8080` |
+| `distill_worker` / `worker` / `distill` | `exec amf-distill-worker` (extra args such as `--once` are forwarded) |
+| `AMF_CONTAINER_ROLE=distill_worker` with no args | `exec amf-distill-worker` |
+| `mcp`, `bench`, `status` | Forwarded to `amf <subcommand>` |
+| `amf ...` or `amf-distill-worker ...` | Direct binary invocation |
+| Shell/binary path (`/bin/sh`, `./script.sh`, ...) | Executed directly |
+
+Default runtime env in the image: `AMF_HOST=0.0.0.0`, `AMF_PORT=8001`, `AGENT_MEMORY_FILE_ROOT=/data/workspaces`,
+`AMF_RUNTIME_DIR=/app/.runtime`, `AGENT_MEMORY_BACKEND=file_first`. Persistent volumes:
+`/data` (Markdown + SQLite memory files) and `/app/.runtime` (portal auth DB, usage DB, portal config JSON).
+
+## 2. Compose Topologies
+
+Two Rust compose files are provided; neither modifies Python compose files.
+
+### A. Local development: `docker-compose.rust.yml`
+
+Default topology (starts with no profiles):
+
+| Service | Binary / Image | Host port | Container port | Notes |
+|---|---|---|---|---|
+| `gateway` | `Dockerfile.rust` (`amf serve`) | `${GATEWAY_PORT:-8080}` | `8080` | Unified Rust server: memory, `/portal/v1/*`, chat/runs/agents, full-chain, `/healthz`, `/metrics` |
+| `distill_worker` | `Dockerfile.rust` (`distill_worker` -> `amf-distill-worker`) | none | none | Consumes Redis `am:distill:queue`, writes via `MEMORY_SERVICE_URL` (default `http://gateway:8080`) |
+| `redis` | `redis:7-alpine` | none (`expose: 6379`) | `6379` | AOF persistence, distill queue + conversation store |
+| `portal` | `./portal-ui/Dockerfile` (Next.js 15) | `${PORTAL_PORT:-3000}` | `3000` | Next.js rewrites proxy `/portal/v1/*`, `/v1/*`, `/api/*` to `PORTAL_API_PROXY_TARGET=http://gateway:8080` |
+
+Optional profiles:
+
+- `memory` (port `8001` internal, never published on the host): `docker compose -f docker-compose.rust.yml up -d memory gateway`
+- `vector` — local Python ONNX `embedding` container on `${EMBEDDING_PORT:-7999}` (mounts `HOST_MODEL_PATH`, default `./models`).
+  Alternatively skip the local model container and set `EMBEDDING_SERVICE_URL` to an external OpenAI-compatible
+  endpoint (for example A102 or vLLM).
+- `infra` — `postgres` (`pgvector/pgvector:pg16`) and `neo4j:5` on the internal bridge network (not published on host).
+
+Quick start (development):
+
+```bash
+cp .env.rust.example .env.rust
+# Optional: edit LLM keys (OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL) for real chat answers.
+docker compose --env-file .env.rust -f docker-compose.rust.yml up -d --build
+curl -fsS http://127.0.0.1:8080/healthz
+# Portal UI: http://localhost:3000  (default dev admin: admin / AdminPass123!)
+```
+
+### B. Production: `docker-compose.rust.prod.yml`
+
+Mirrors the standalone service topology of `docker-compose.prod.yml` using Rust binaries:
+
+```
+internet ──> caddy (80/443, TLS termination, Let's Encrypt via CADDY_SITE_ADDRESS)
+               ├── /portal/v1/*, /v1/*, /health, /healthz, /readyz, /metrics, /api/* ──> gateway:8080 (Rust amf)
+               └── everything else (UI pages, static assets)                       ──> portal:3000 (Next.js)
+gateway:8080 ──(MEMORY_SERVICE_URL=http://memory:8001)──> memory:8001 (Rust amf memory service)
+gateway:8080 ──> redis:6379 (conversations, Redis observability)
+distill_worker ──> redis:6379 (queue) and memory:8001 (memory writes)
+```
+
+Security properties of `docker-compose.rust.prod.yml`:
+
+- **Only Caddy publishes host ports** (`80` and `443`). `memory` (`8001`), `gateway` (`8080`), `portal` (`3000`),
+  `redis` (`6379`), `postgres` (`5432`), and `neo4j` (`7687`/`7474`) are only on the internal bridge network.
+  `memory` also uses `expose: ["8001"]`, never `ports:`.
+- **Required secrets** (`${VAR:?set VAR in .env}` interpolation, checked by Compose before starting):
+  `POSTGRES_PASSWORD`, `NEO4J_PASSWORD`, `AGENT_MEMORY_SERVICE_API_KEY`, `AGENT_GATEWAY_API_KEY`,
+  `AUTH_JWT_SECRET`, `AUTH_REFRESH_TOKEN_HASH_SECRET`, `PORTAL_SECRETS_KEY`.
+- **Startup fail-closed checks** (`ApiConfig::validate`, `secrets_key_from_env`):
+  `APP_ENV=production` rejects `AUTH_JWT_SECRET=dev-secret`, missing `MEMORY_SERVICE_API_KEY`,
+  `AGENT_MEMORY_SERVICE_ALLOW_PRIVILEGED_SERVICE_ACTOR=1`, and `PORTAL_SECRETS_KEY` equal to `dev-secret`
+  or equal to `AUTH_JWT_SECRET`.
+- **HTTPS cookies**: `AUTH_COOKIE_SECURE=${AUTH_COOKIE_SECURE:-1}` and HSTS header
+  `Strict-Transport-Security: max-age=31536000; includeSubDomains` on all responses.
+- **Rate limiting**: `LOGIN_RATE_LIMIT_TRUSTED_PROXIES` defaults to private Docker/LAN ranges
+  (`172.16.0.0/12,10.0.0.0/8,192.168.0.0/16`) so `X-Forwarded-For` is honored only from Caddy/proxy peers.
+- **Control plane**: `FULL_CHAIN_CONTROL_ENABLED=${FULL_CHAIN_CONTROL_ENABLED:-0}` (disabled by default).
+
+Run in production:
+
+```bash
+cp .env.rust.example .env.rust
+# Set strong random secrets (generate each separately):
+#   python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
+# Set CADDY_SITE_ADDRESS=memory.example.com and AUTH_COOKIE_SECURE=1 (HTTPS).
+# Set PORTAL_SIGNUP_ENABLED=0 unless public signup is desired; create initial users via bootstrap admin.
+# Set LLM env (LLM_PROVIDER=openai-like + OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL, or Azure OpenAI).
+docker compose --env-file .env.rust -f docker-compose.rust.prod.yml up -d --build
+docker compose --env-file .env.rust -f docker-compose.rust.prod.yml ps
+curl -fsS https://memory.example.com/healthz
+```
+
+### Portal UI and backend URL consistency
+
+`portal-ui/src/lib/api.ts` and `portal-ui/src/components/ChatWindow.tsx` use:
+
+- `NEXT_PUBLIC_API_BASE` (default `""`, i.e. same-origin relative requests), calling `/portal/v1/*`
+  (`/portal/v1/login`, `/portal/v1/token/refresh`, `/portal/v1/logout`, `/portal/v1/me`, etc.) and `/v1/*`
+  (`/v1/chat/stream`, `/v1/memory/search`, `/v1/memory/get`, `/v1/runs`, `/v1/runs/{trace_id}`).
+- Auth is cookie-based (`portal_access_token` and `portal_refresh_token`, HttpOnly). `api.ts` sends
+  `credentials: 'include'` and automatically retries once through `POST /portal/v1/token/refresh`
+  on `401` for non-auth endpoints.
+- `portal-ui/next.config.js` rewrites `/portal/v1/:path*` and `/v1/:path*` to `${PORTAL_API_PROXY_TARGET}`.
+  Both compose files set `PORTAL_API_PROXY_TARGET=http://gateway:8080` and `NEXT_PUBLIC_API_BASE=""`,
+  so browser requests stay same-origin and no CORS preflight is needed for the Portal UI.
+- In `docker-compose.rust.prod.yml`, Caddy also routes API prefixes directly to `gateway:8080` and all UI
+  routes to `portal:3000`, so both direct-origin and Next-rewrite paths work.
+
+## 3. Avoiding Memory Proxy Loops (`MEMORY_SERVICE_URL` vs `AMF_GATEWAY_UPSTREAM`)
+
+In `crates/amf-server/src/main.rs` (outside Worker D's write scope), `--upstream-url` currently has
+`#[arg(long, env = "MEMORY_SERVICE_URL")]` (line 48). Whenever `upstream_url` is `Some(...)`, `amf-api`'s
+`dispatch()` (line 853+) forwards `/v1/memory/*` HTTP calls to that URL.
+
+Therefore:
+
+- **Single-binary unified deployment** (`docker-compose.rust.yml` `gateway` container): leave
+  `MEMORY_SERVICE_URL` and `AMF_GATEWAY_UPSTREAM` **unset/empty**. `main.rs` sets
+  `default_memory_service_url` to the server's own bound `actual_addr` and `state.upstream` stays `None`,
+  so memory calls run in-process with no HTTP hop.
+- **Split topology** (`docker-compose.rust.prod.yml` with separate `memory` and `gateway` containers):
+  set `MEMORY_SERVICE_URL=http://memory:8001` and `AMF_GATEWAY_UPSTREAM=http://memory:8001` on `gateway`,
+  and leave them **empty** on the `memory` container itself so `memory` never proxies upstream.
+- **`/v1/full-chain/start` spawned processes**: `memory_service` child is started with `MEMORY_SERVICE_URL=""`,
+  `AMF_GATEWAY_UPSTREAM=""` (and `AMF_PORT=memory_port`), while `gateway` child gets
+  `MEMORY_SERVICE_URL=http://127.0.0.1:<memory_port>` and `AMF_GATEWAY_UPSTREAM` pointing to `memory_service`.
+- **Recommended upstream cleanup for coordinator/integration** (tracked outside Worker D):
+  change `crates/amf-server/src/main.rs:48` from `#[arg(long, env = "MEMORY_SERVICE_URL")]` to
+  `#[arg(long, env = "AMF_GATEWAY_UPSTREAM")]` and sync `api_cfg.default_memory_service_url` with
+  `upstream_url` when `upstream_url` is `Some`. Until that lands, follow the rules above.
+
+## 4. Optional pgvector, Neo4j, and Embedding Endpoints
+
+- **`simple` profile (default)**: uses file-first Markdown + SQLite FTS indexes under
+  `AGENT_MEMORY_FILE_ROOT` (defaults to `/data/workspaces` in containers). Redis is only needed for
+  async distill queues, cross-process conversation store, and optional Redis observability. pgvector and
+  Neo4j are not required.
+- **pgvector**: set `AGENT_MEMORY_VECTOR_ENABLED=1`, `AGENT_MEMORY_VECTOR_BACKEND=pgvector`, and
+  `AGENT_MEMORY_PGVECTOR_DSN=postgresql://<user>:<pass>@postgres:5432/<db>`. `postgres` service is
+  pre-configured in both Rust compose files (`pgvector/pgvector:pg16`). Start dev compose with
+  `docker compose --profile infra -f docker-compose.rust.yml up -d`.
+- **Neo4j**: set `NEO4J_URI` (e.g. `bolt://neo4j:7687`), `NEO4J_USER`, `NEO4J_PASSWORD`. Note that current
+  Rust file-first graph indexing is an in-memory/local graph model rather than Python's Neo4j session
+  driver; `NEO4J_*` is currently probed by dependency checks and used by `amf-clients` HTTP helpers.
+- **Embeddings**:
+  - External OpenAI-compatible endpoint (e.g. A102): set `EMBEDDING_PROVIDER=local`,
+    `EMBEDDING_SERVICE_URL=http://<host>:<port>/v1/embeddings` (or `https://...`). The local ONNX container
+    is only needed if you want to self-host the ONNX model from `MODEL_PATH` (`HOST_MODEL_PATH`).
+  - Local ONNX service: enable profile `vector` (`docker compose --profile vector ... up -d`) with
+    `HOST_MODEL_PATH` pointing to a folder containing model subdirectories. Exposes `GET /health` and
+    `POST /v1/embeddings` on port `7999`. (This optional model-runner container uses the Python `Dockerfile`
+    solely for `embedding_service.py`, since Rust does not bundle the ONNX runtime; all AMF services run Rust.)
+
+## 5. Full-Chain Process Management (`/v1/full-chain/*`)
+
+Matches Python `agent_runtime/product/full_chain_manager.py` and `core_routes.py` / `portal_helpers.py`.
+
+### Authorization chain (exact evaluation order)
+
+1. `Depends(_require_api_key)`: if `AGENT_GATEWAY_API_KEY` is non-empty, require header `x-api-key`
+   to match exactly, else `401 {"detail":"Unauthorized"}`.
+2. `Depends(_bearer_token_from_headers)`: `Authorization: Bearer <jwt>` or `portal_access_token` cookie;
+   missing or malformed header returns `401`.
+3. `Depends(_require_workspace_id)`: `x-workspace-id` header required; missing/empty returns `400 {"detail":"Missing x-workspace-id"}`.
+4. JWT validation (`AUTH_JWT_SECRET`, `AUTH_JWT_ALG`, `AUTH_JWT_AUDIENCE`, default `portal`): invalid/expired or missing
+   `sub`/`tenant_id` returns `401 {"detail":"Invalid access token"}`.
+5. `_require_full_chain_rbac`: caller must have `role == "admin"` (looked up in `AuthStore` if user exists,
+   else derived from tenant `admin` / `admin_*` / `admin:`) AND `tenant_id` in
+   `{"admin"} ∪ PLATFORM_ADMIN_TENANTS ∪ PORTAL_PLATFORM_ADMIN_TENANTS`; otherwise `403 {"detail":"platform admin required"}`.
+6. Optional allowlists (exact env names from Python `portal_helpers.py` — note `FULL_CHAIN_CONTROL_ALLOWED_*`,
+   **not** `FULL_CHAIN_ALLOWED_*`):
+   - `FULL_CHAIN_CONTROL_ALLOWED_TENANTS` (comma-separated) -> `403 {"detail":"tenant not allowed"}`.
+   - `FULL_CHAIN_CONTROL_ALLOWED_WORKSPACES` -> `403 {"detail":"workspace not allowed"}`.
+   - `FULL_CHAIN_CONTROL_ALLOWED_ACTIONS` (`dependencies` uses `services`, plus `status`, `services`,
+     `stop`, `logs`, `logs_stream`, `start`, `restart`) -> `403 {"detail":"action not allowed"}`.
+7. `_require_full_chain_control_enabled`: `FULL_CHAIN_CONTROL_ENABLED` must be the exact string `"1"`,
+   otherwise `403 {"detail":"Full-chain control disabled"}`.
+8. Audit events (`action = "full_chain.<action>"`, resource `full_chain` or `full_chain:<service>`) are
+   recorded to `state.obs` when an `ObsStore` is attached to `FullChainState` (`FullChainState::from_env`
+   leaves `obs` as `None` unless injected by the server; RBAC and route behavior are unaffected).
+
+### Routes and responses
+
+| Method & path | Action | Behavior |
+|---|---|---|
+| `GET /healthz` | public | `200 {"ok": true}` |
+| `GET /v1/full-chain/services` | `services` | `200 {"status":"success","data":{"services":["memory_service","gateway","distill_worker"]}}` (exact 3 Python services in `FullChainManager._known_services`) |
+| `GET /v1/full-chain/status` | `status` | `200 {"status":"success","data":{<name>:{"pid":int,"started_at_s":float,"log_path":str|null}}}` for running tracked processes (and live PID-file processes with `started_at_s=0.0`, `log_path` set) |
+| `GET /v1/full-chain/dependencies` | `services` | Concurrent bounded probes of `redis` (RESP `PING` with `AUTH`/`SELECT`), `neo4j` (HTTP tx or Bolt handshake), `embedding` (`GET /health` / URL), `memory` (`GET /health` with fallback `/healthz`), and `postgres` (TCP check when configured). Default timeout `800ms` per probe (`FULL_CHAIN_DEP_PROBE_TIMEOUT_MS`, 50..5000 ms). Python parity: returns `503 {"detail":"dependency <first_failed> not ready: <detail>"}` if `redis`/`neo4j`/`embedding`/`memory` (or configured `postgres`) is down; otherwise `200 {"status":"success","data":{...}}`. |
+| `POST /v1/full-chain/stop` | `stop` | Stops all running services in the caller's `(tenant_id, workspace_id)` scope; `200 {"status":"success"}` |
+| `GET /v1/full-chain/logs?service=<name>&tail=200` | `logs` | `tail` clamped to `[1, 2000]` (Python parity: `tail<1` becomes `1`). Reads `logs/full_chain/t_<tenant>__ws_<ws>/<service>.log` (resolved in Python `_REPO_ROOT`, env `FULL_CHAIN_REPO_ROOT`/`AMF_REPO_ROOT`, then process cwd); `200 {"status":"success","data":{"service":...,"logs":[...]}}` or `404 {"detail":"log not found"}`. Service names are restricted to safe alphanumeric/`._-` segments (no path traversal). |
+| `GET /v1/full-chain/logs/stream?service=<name>&tail=200&interval_s=1.0&max_events=200` | `logs_stream` | `text/event-stream`; `tail` clamped to `>=0`, `max_events` to `>=1`. Emits `data: <line>\n\n` and sleeps `interval_s` **between** lines (never after reaching `max_events`, matching Python). `404` if log file missing. |
+| `POST /v1/full-chain/start` | `start` | Body `FullChainStartRequest` (`memory_port=8001`, `gateway_port=8080`, `memory_url="http://127.0.0.1:8001"`, `verbose=false`, `start_distill_worker=false`, `restart=false`, `require_dependencies_healthy=true`). Ports outside `1024..=65535` return `400 {"detail":"invalid memory/gateway port"}`. Spawns `memory_service` (`amf serve --port <memory_port>`), `gateway` (`amf serve --port <gateway_port>`), and optionally `distill_worker` (`amf-distill-worker`) in their own process groups. When `require_dependencies_healthy=true`, polls `<memory_url>/health` and `http://127.0.0.1:<gateway_port>/health` and **rolls back** spawned processes on failure (`503`). Returns `{"status":"success","data":{"memory_service":{"pid":...,"log_path":...},"gateway":...}}`. |
+| `POST /v1/full-chain/restart` | `restart` | Parses the same `FullChainStartRequest`, forces `restart=true` (stops existing target services first, then starts the group, with the same readiness check and rollback). Returns same shape as `start`. |
+
+### Process lifecycle and leak prevention (`FullChainManager`)
+
+- **Known services**: `known_services()` returns `["memory_service", "gateway", "distill_worker"]`,
+  matching Python `full_chain_manager.py` (`_known_services` is a 3-item list; `embedding_service` is a
+  separate compose service, not a `FullChainManager` known service).
+- **Idempotent `start`**: an already-running tracked child (or a live PID recorded in `<service>.pid`) is returned
+  as-is without spawning a duplicate.
+- **Process groups**: on Unix each child is spawned in a new process group (`process_group(0)`).
+  `stop` sends `SIGTERM` to the process group (and PID), waits up to `timeout_s` (default `2.0s`), then sends
+  `SIGKILL` to the group and reaps the child. Grandchildren are killed with the parent, so test runs never leak
+  processes.
+- **Pid files and scoping**: pid files live under `<cwd>/.runtime/full_chain/t_<tenant>__ws_<ws>/<service>.pid`
+  (or `<cwd>/.runtime/full_chain/` for an unscoped manager). Directories are created lazily on write, never on
+  read-only status/log requests, so `.runtime` is never created in the repo checkout root by temp-cwd servers.
+  `status()` unlinks stale pid files for dead PIDs and reports live external PID-file processes with `started_at_s=0.0`.
+- **Rollback (`start_group`)**: if a spawn fails or `health_urls` check for a service fails, all services started
+  during that `start_group` call (and the failing service) are stopped in reverse order and their pid files removed.
+
+## 6. Security Middleware, CORS, and Login Rate Limiting
+
+`amf-ops` applies three outer layers in `apply_middleware` (outermost first: CORS -> security headers -> login rate limit -> routes):
+
+1. **Security headers** (enabled unless `PORTAL_SECURITY_HEADERS_ENABLED` is false, and present on every response
+   including `401`/`429`/SSE responses, matching Python `response.headers.setdefault`):
+   - `X-Content-Type-Options: nosniff`
+   - `X-Frame-Options: DENY`
+   - `Referrer-Policy: no-referrer`
+   - `Permissions-Policy: camera=(), microphone=(), geolocation=()`
+   - `Strict-Transport-Security: max-age=31536000; includeSubDomains` **only** when `APP_ENV` or `ENVIRONMENT` is
+     `prod` or `production` (case-insensitive). Handler-provided headers are never overwritten.
+2. **CORS**:
+   - Python `app.py` at `9496a68` installs **no** `CORSMiddleware` (Portal UI uses same-origin Next.js rewrites).
+   - In Rust, `PORTAL_CORS_ORIGINS` (aliases `CORS_ALLOW_ORIGINS`, `AGENT_GATEWAY_CORS_ORIGINS`, `ALLOWED_ORIGINS`)
+     configures explicit allowed origins when non-empty; unset/empty origins default to `*`.
+   - Credentials: `PORTAL_CORS_ALLOW_CREDENTIALS` defaults to `true` only when origins are explicit (non-`*`);
+     wildcard `*` **always** disables `Access-Control-Allow-Credentials` so `*`+credentials can never be emitted.
+   - Allowed methods: `GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD`. Allowed headers include `Authorization`,
+     `Content-Type`, `Accept`, `Origin`, `x-workspace-id`, `x-tenant-id`, `x-trace-id`, `x-request-id`, `x-api-key`,
+     `x-agent-memory-service-key`. Exposed headers: `Content-Type`, `Content-Disposition`, `Retry-After`.
+3. **Login rate limiting** (per-process in-memory sliding window, non-blocking — lock is only held for in-memory
+   map updates, never across `await`):
+   - Applies **only** to `POST /portal/v1/login`, `POST /portal/v1/signup`, `POST /portal/v1/token/refresh`.
+   - Defaults: `LOGIN_RATE_LIMIT_MAX=20`, `LOGIN_RATE_LIMIT_WINDOW_S=60` (both clamped to `>=1`; invalid strings fall back to defaults).
+   - Disable via `LOGIN_RATE_LIMIT_DISABLED=1` (also `true`/`yes`/`on`, case-insensitive). Note Python uses
+     `LOGIN_RATE_LIMIT_DISABLED`, **not** `DISABLE_RATE_LIMIT` (the latter is ignored, as in Python).
+   - Throttled response: `429 {"detail":"Too many attempts; please slow down."}` with `Retry-After: <seconds>`
+     (`max(1, int(window - elapsed) + 1)`).
+   - **Trusted proxies & X-Forwarded-For**: `LOGIN_RATE_LIMIT_TRUSTED_PROXIES` (or fallback `TRUSTED_PROXIES`)
+     accepts comma-separated IPs, CIDRs (`strict=False`), or `*`. By default no proxies are trusted and
+     `X-Forwarded-For` is **ignored** (spoofing cannot bypass limits). When the peer IP is trusted, XFF is
+     walked right-to-left skipping trusted hops; the first non-trusted valid IP is used, an invalid non-trusted
+     candidate returns the peer IP, and an all-trusted chain returns `chain[0]`.
+   - **Bounded memory**: `_MAX_TRACKED_IPS = 10_000`. Expired entries are cleaned every 500 inserts or once per
+     window, and overflow evicts the oldest entries by last-seen timestamp; when all 10,000 slots are active
+     inside the window, new unknown IPs are throttled with `429` rather than growing the map without bound.
+
+## 7. Healthchecks and Operational Notes
+
+- Container image built-in `HEALTHCHECK` calls `curl -fsS http://127.0.0.1:${AMF_PORT:-8001}/healthz`.
+- `docker-compose.rust.prod.yml` overrides healthchecks per service:
+  `memory` calls `GET /v1/memory/status` with header `x-agent-memory-service-key` (authenticated service probe),
+  `gateway` calls `GET /healthz` (public, returns `{"ok":true}`), `redis` calls `redis-cli ping`, `postgres` calls
+  `pg_isready`, and `portal` uses Node `http.get` on `/`.
+- `/health` and `/readyz` on the unified server are currently mounted inside `amf-api`'s authenticated
+  `protected_memory_router` (`/health` returns the detailed Rust health document with `status`, `backend`, `profile`,
+  `checks`, etc.; `/readyz` returns `{"status":"ready"|"not_ready", ...}`). `/healthz` is unauthenticated `{"ok":true}`.
+  Integration note: making `/readyz` public with Python gateway dependency details is tracked by the coordinator in `amf-api`.
+- Logs from spawned full-chain children go to `logs/full_chain/t_<tenant>__ws_<ws>/<service>.log` (appended, closed
+  in the parent immediately after spawn so fds do not leak). Container stdout/stderr is JSON-formatted via `tracing-subscriber`.

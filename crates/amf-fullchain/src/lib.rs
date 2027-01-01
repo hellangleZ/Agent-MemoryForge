@@ -1,7 +1,6 @@
 //! Full-chain process management and `/v1/full-chain/*` + `/healthz` HTTP routes.
-//!
-//! Owner: **Worker D** (`crates/amf-fullchain/**`).
 
+pub mod dependencies;
 pub mod manager;
 pub mod routes;
 

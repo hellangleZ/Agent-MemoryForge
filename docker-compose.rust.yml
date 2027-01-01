@@ -1,135 +1,314 @@
 name: amf-rust-parity
 
+# Development / local full-stack Compose for the Rust implementation.
+# Python `docker-compose.yml` and `docker-compose.prod.yml` are untouched.
+#
+# Default topology:
+# - redis: Redis 7 with AOF persistence (queue + conversation store + optional audit store).
+# - gateway: unified Rust `amf serve` on port 8080 hosting `/portal/v1/*`, `/v1/chat*`,
+#   `/v1/runs*`, `/v1/agents`, `/v1/full-chain/*`, `/healthz`, `/metrics`, and `/v1/memory/*`.
+#   `MEMORY_SERVICE_URL` is intentionally left unset so `amf` uses its own bound address for
+#   portal memory calls without creating an upstream proxy loop (`--upstream-url` binds MEMORY_SERVICE_URL).
+# - memory: Rust `amf serve` memory-only node on internal port 8001 (`expose: 8001`, never published
+#   to the host), started with profile `split` (or on demand). When running profile `split`, point
+#   the gateway at it via `MEMORY_SERVICE_URL=http://memory:8001` (see docs/RUST_DEPLOYMENT.md).
+# - distill_worker: standalone `amf-distill-worker` binary consuming Redis distill jobs.
+# - portal: Next.js Portal UI built from `portal-ui/Dockerfile`, proxying `/portal/v1/*`, `/v1/*`
+#   and `/api/*` to `http://gateway:8080` via Next.js rewrites (same-origin cookies).
+# - embedding: optional local ONNX embedding service (profile `vector`) or external OpenAI-compatible
+#   endpoint via `EMBEDDING_SERVICE_URL` (e.g., A102). `memory`/`gateway` do not hard-depend on it.
+# - postgres / neo4j: optional profile `infra` (pgvector + graph backends). Not required by default `simple`.
+
+x-amf-build: &amf-build
+  context: .
+  dockerfile: Dockerfile.rust
+
+x-amf-common-env: &amf-common-env
+  APP_ENV: ${APP_ENV:-development}
+  ENVIRONMENT: ${ENVIRONMENT:-development}
+  AMF_HOST: 0.0.0.0
+  AMF_PROFILE: ${AMF_PROFILE:-simple}
+  AGENT_MEMORY_BACKEND: ${AGENT_MEMORY_BACKEND:-file_first}
+  AGENT_MEMORY_FILE_ROOT: /data/workspaces
+  AMF_RUNTIME_DIR: /app/.runtime
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_DB: "0"
+  MEMORY_SERVICE_API_KEY: ${MEMORY_SERVICE_API_KEY:-}
+  AGENT_MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:-}
+  AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV: ${AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV:-1}
+  AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-dev-secret}
+  AUTH_JWT_ALG: ${AUTH_JWT_ALG:-HS256}
+  AUTH_JWT_AUDIENCE: ${AUTH_JWT_AUDIENCE:-portal}
+  AUTH_REFRESH_TOKEN_HASH_SECRET: ${AUTH_REFRESH_TOKEN_HASH_SECRET:-dev-refresh-hash-secret}
+  AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-0}
+  PORTAL_SECRETS_KEY: ${PORTAL_SECRETS_KEY:-dev-portal-secrets-key-change-me}
+  PORTAL_SIGNUP_ENABLED: ${PORTAL_SIGNUP_ENABLED:-1}
+  PORTAL_CORS_ORIGINS: ${PORTAL_CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+  LOGIN_RATE_LIMIT_MAX: ${LOGIN_RATE_LIMIT_MAX:-20}
+  LOGIN_RATE_LIMIT_WINDOW_S: ${LOGIN_RATE_LIMIT_WINDOW_S:-60}
+  LOGIN_RATE_LIMIT_DISABLED: ${LOGIN_RATE_LIMIT_DISABLED:-0}
+  LOGIN_RATE_LIMIT_TRUSTED_PROXIES: ${LOGIN_RATE_LIMIT_TRUSTED_PROXIES:-}
+  EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
+  EMBEDDING_SERVICE_URL: ${EMBEDDING_SERVICE_URL:-http://embedding:7999/v1/embeddings}
+  AGENT_MEMORY_VECTOR_ENABLED: ${AGENT_MEMORY_VECTOR_ENABLED:-0}
+  LLM_PROVIDER: ${LLM_PROVIDER:-openai-like}
+  OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+  OPENAI_API_STYLE: ${OPENAI_API_STYLE:-auto}
+  AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT:-}
+  AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
+  AZURE_OPENAI_DEPLOYMENT: ${AZURE_OPENAI_DEPLOYMENT:-}
+  AZURE_OPENAI_API_VERSION: ${AZURE_OPENAI_API_VERSION:-}
+  AZURE_OPENAI_API_STYLE: ${AZURE_OPENAI_API_STYLE:-}
+  MEMORY_DISTILL_ENABLED: ${MEMORY_DISTILL_ENABLED:-1}
+  MEMORY_DISTILL_EVERY_N_ROUNDS: ${MEMORY_DISTILL_EVERY_N_ROUNDS:-1}
+  MEMORY_DISTILL_QUEUE_KEY: ${MEMORY_DISTILL_QUEUE_KEY:-am:distill:queue}
+  MEMORY_DISTILL_DEDUPE_SET_KEY: ${MEMORY_DISTILL_DEDUPE_SET_KEY:-am:distill:dedupe}
+  PREFERENCE_REQUIRE_CONFIRMATION: ${PREFERENCE_REQUIRE_CONFIRMATION:-0}
+  AGENT_STEP_MODE_ENABLED: ${AGENT_STEP_MODE_ENABLED:-0}
+  CONTEXT_PLANNER_ENABLED: ${CONTEXT_PLANNER_ENABLED:-0}
+  RUST_LOG: ${RUST_LOG:-info}
+
 services:
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
+    networks:
+      - internal
+    expose:
+      - "6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 20
 
-  # Unified Rust memory service + product gateway (memory routes, portal /portal/v1/*,
-  # chat/runs/agents, and /v1/full-chain/* + /healthz all mounted on one Axum server).
-  amf:
-    build:
-      context: .
-      dockerfile: Dockerfile.rust
-    command: ["serve", "--host", "0.0.0.0", "--port", "8080"]
+  # Internal memory service (port 8001). Not exposed on the host (security parity with Python compose).
+  # Enabled via `--profile split` or `docker compose -f docker-compose.rust.yml up memory gateway`.
+  memory:
+    build: *amf-build
+    command: ["serve", "--host", "0.0.0.0", "--port", "8001"]
     environment:
-      APP_ENV: ${APP_ENV:-development}
-      AMF_HOST: 0.0.0.0
-      AMF_PORT: "8080"
-      AMF_PROFILE: ${AMF_PROFILE:-simple}
-      AGENT_MEMORY_BACKEND: file_first
-      AGENT_MEMORY_FILE_ROOT: /data/workspaces
-      MEMORY_SERVICE_URL: http://127.0.0.1:8080
-      REDIS_HOST: redis
-      REDIS_PORT: "6379"
-      REDIS_DB: "0"
-      MEMORY_SERVICE_API_KEY: ${MEMORY_SERVICE_API_KEY:-dev-rust-service-key-change-me}
-      AGENT_MEMORY_SERVICE_API_KEY: ${MEMORY_SERVICE_API_KEY:-dev-rust-service-key-change-me}
-      AGENT_GATEWAY_API_KEY: ${AGENT_GATEWAY_API_KEY:-}
-      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-dev-rust-jwt-secret-change-me}
-      AUTH_REFRESH_TOKEN_HASH_SECRET: ${AUTH_REFRESH_TOKEN_HASH_SECRET:-dev-rust-refresh-secret-change-me}
-      PORTAL_SECRETS_KEY: ${PORTAL_SECRETS_KEY:-dev-rust-portal-secrets-key-change-me}
-      PORTAL_SIGNUP_ENABLED: ${PORTAL_SIGNUP_ENABLED:-1}
-      PORTAL_CORS_ORIGINS: ${PORTAL_CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
-      PORTAL_AUTH_DB: /app/.runtime/portal_auth.db
-      PORTAL_USAGE_DB: /app/.runtime/usage.db
-      PORTAL_CONFIG_PATH: /app/.runtime/portal_config.json
-      AMF_BOOTSTRAP_ADMIN_USERNAME: ${AMF_BOOTSTRAP_ADMIN_USERNAME:-admin}
-      AMF_BOOTSTRAP_ADMIN_PASSWORD: ${AMF_BOOTSTRAP_ADMIN_PASSWORD:-admin12345}
-      AMF_BOOTSTRAP_ADMIN_TENANT: ${AMF_BOOTSTRAP_ADMIN_TENANT:-admin}
-      MEMORY_DISTILL_ENABLED: ${MEMORY_DISTILL_ENABLED:-1}
-      MEMORY_DISTILL_QUEUE_KEY: ${MEMORY_DISTILL_QUEUE_KEY:-am:distill:queue}
-      MEMORY_DISTILL_DEDUPE_SET_KEY: ${MEMORY_DISTILL_DEDUPE_SET_KEY:-am:distill:dedupe}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
-      OPENAI_MODEL: ${OPENAI_MODEL:-}
-      OPENAI_API_STYLE: ${OPENAI_API_STYLE:-auto}
-      AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
-      AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT:-}
-      AZURE_OPENAI_DEPLOYMENT: ${AZURE_OPENAI_DEPLOYMENT:-}
-      FULL_CHAIN_CONTROL_ENABLED: ${FULL_CHAIN_CONTROL_ENABLED:-0}
+      <<: *amf-common-env
+      AMF_PORT: "8001"
+      AMF_AUTH_MODE: ${MEMORY_AUTH_MODE:-service}
+      AGENT_OBSERVABILITY_REDIS_ENABLED: ${AGENT_OBSERVABILITY_REDIS_ENABLED:-0}
+      AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV: "0"
+      MEMORY_SERVICE_URL: ""
+      AMF_GATEWAY_UPSTREAM: ""
     volumes:
-      - amf_data:/data
-      - amf_runtime:/app/.runtime
-    ports:
-      - "${GATEWAY_PORT:-8080}:8080"
+      - memory_data:/data/workspaces
+      - memory_runtime:/app/.runtime
+    networks:
+      - internal
     depends_on:
       redis:
         condition: service_healthy
+    expose:
+      - "8001"
     healthcheck:
-      # Authenticated health probe using the internal service key (PR #2 auth stays on /health).
-      test: ["CMD-SHELL", "curl -fsS -H \"x-agent-memory-service-key: $$MEMORY_SERVICE_API_KEY\" http://127.0.0.1:8080/health || exit 1"]
+      test:
+        - "CMD"
+        - "curl"
+        - "-fsS"
+        - "-H"
+        - "x-agent-memory-service-key: ${AGENT_MEMORY_SERVICE_API_KEY:-dev-local-memory-key}"
+        - "http://127.0.0.1:8001/v1/memory/status"
       interval: 10s
       timeout: 5s
       retries: 12
       start_period: 10s
 
-  amf-distill-worker:
-    build:
-      context: .
-      dockerfile: Dockerfile.rust
-    command: ["/usr/local/bin/amf-distill-worker"]
+  gateway:
+    build: *amf-build
+    # Unified single-binary mode by default: `MEMORY_SERVICE_URL` and `AMF_GATEWAY_UPSTREAM`
+    # stay unset so gateway memory calls resolve to this listener's own address.
+    # For split topology (profile `split`), set `MEMORY_SERVICE_URL=http://memory:8001` and
+    # `AMF_GATEWAY_UPSTREAM=http://memory:8001` in `.env.rust` (documented in docs/RUST_DEPLOYMENT.md).
+    command: ["serve", "--host", "0.0.0.0", "--port", "8080"]
     environment:
-      MEMORY_DISTILL_ENABLED: ${MEMORY_DISTILL_ENABLED:-1}
-      REDIS_HOST: redis
-      REDIS_PORT: "6379"
-      REDIS_DB: "0"
-      MEMORY_SERVICE_URL: http://amf:8080
-      MEMORY_SERVICE_API_KEY: ${MEMORY_SERVICE_API_KEY:-dev-rust-service-key-change-me}
-      MEMORY_DISTILL_QUEUE_KEY: ${MEMORY_DISTILL_QUEUE_KEY:-am:distill:queue}
-      MEMORY_DISTILL_DEDUPE_SET_KEY: ${MEMORY_DISTILL_DEDUPE_SET_KEY:-am:distill:dedupe}
-      MEMORY_DISTILL_PROVIDER: ${MEMORY_DISTILL_PROVIDER:-openai-like}
-      MEMORY_DISTILL_MODEL: ${MEMORY_DISTILL_MODEL:-gpt-4o-mini}
-      MEMORY_DISTILL_OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      MEMORY_DISTILL_OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
-      OPENAI_MODEL: ${OPENAI_MODEL:-}
-      AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
-      AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT:-}
-      AZURE_OPENAI_DEPLOYMENT: ${AZURE_OPENAI_DEPLOYMENT:-}
+      <<: *amf-common-env
+      AMF_PORT: "8080"
+      MEMORY_SERVICE_URL: ${MEMORY_SERVICE_URL:-}
+      AMF_GATEWAY_UPSTREAM: ${AMF_GATEWAY_UPSTREAM:-}
+      AGENT_MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:-dev-local-memory-key}
+      AGENT_OBSERVABILITY_REDIS_ENABLED: ${AGENT_OBSERVABILITY_REDIS_ENABLED:-0}
+      AGENT_GATEWAY_API_KEY: ${AGENT_GATEWAY_API_KEY:-}
+      AMF_BOOTSTRAP_ADMIN_USERNAME: ${AMF_BOOTSTRAP_ADMIN_USERNAME:-admin}
+      AMF_BOOTSTRAP_ADMIN_PASSWORD: ${AMF_BOOTSTRAP_ADMIN_PASSWORD:-AdminPass123!}
+      AMF_BOOTSTRAP_ADMIN_TENANT: ${AMF_BOOTSTRAP_ADMIN_TENANT:-admin}
+      FULL_CHAIN_CONTROL_ENABLED: ${FULL_CHAIN_CONTROL_ENABLED:-0}
+      FULL_CHAIN_CONTROL_ALLOWED_TENANTS: ${FULL_CHAIN_CONTROL_ALLOWED_TENANTS:-}
+      FULL_CHAIN_CONTROL_ALLOWED_WORKSPACES: ${FULL_CHAIN_CONTROL_ALLOWED_WORKSPACES:-}
+      FULL_CHAIN_CONTROL_ALLOWED_ACTIONS: ${FULL_CHAIN_CONTROL_ALLOWED_ACTIONS:-}
+      PLATFORM_ADMIN_TENANTS: ${PLATFORM_ADMIN_TENANTS:-admin}
+      AGENT_MEMORY_PGVECTOR_DSN: ${AGENT_MEMORY_PGVECTOR_DSN:-}
+      NEO4J_URI: ${NEO4J_URI:-}
+    volumes:
+      - gateway_data:/data/workspaces
+      - gateway_runtime:/app/.runtime
+      - gateway_logs:/app/logs
+    networks:
+      - internal
     depends_on:
       redis:
         condition: service_healthy
-      amf:
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  distill_worker:
+    build: *amf-build
+    command: ["distill_worker"]
+    environment:
+      MEMORY_SERVICE_URL: ${DISTILL_MEMORY_SERVICE_URL:-http://gateway:8080}
+      MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:-dev-local-memory-key}
+      AGENT_MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:-dev-local-memory-key}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_DB: "0"
+      MEMORY_DISTILL_ENABLED: ${MEMORY_DISTILL_ENABLED:-1}
+      MEMORY_DISTILL_EVERY_N_ROUNDS: ${MEMORY_DISTILL_EVERY_N_ROUNDS:-1}
+      MEMORY_DISTILL_PROVIDER: ${MEMORY_DISTILL_PROVIDER:-openai-like}
+      MEMORY_DISTILL_MODEL: ${MEMORY_DISTILL_MODEL:-gpt-4o-mini}
+      MEMORY_DISTILL_TEMPERATURE: ${MEMORY_DISTILL_TEMPERATURE:-0.2}
+      MEMORY_DISTILL_MAX_OUTPUT_TOKENS: ${MEMORY_DISTILL_MAX_OUTPUT_TOKENS:-800}
+      MEMORY_DISTILL_TIMEOUT_S: ${MEMORY_DISTILL_TIMEOUT_S:-45}
+      MEMORY_DISTILL_LLM_MAX_ATTEMPTS: ${MEMORY_DISTILL_LLM_MAX_ATTEMPTS:-8}
+      MEMORY_DISTILL_RETRY_BASE_SLEEP_S: ${MEMORY_DISTILL_RETRY_BASE_SLEEP_S:-0.8}
+      MEMORY_DISTILL_STORE_PREFERENCES: ${MEMORY_DISTILL_STORE_PREFERENCES:-1}
+      MEMORY_DISTILL_PREFERENCE_REQUIRE_CONFIRMATION: ${MEMORY_DISTILL_PREFERENCE_REQUIRE_CONFIRMATION:-0}
+      MEMORY_DISTILL_PREFERENCE_MIN_CONFIDENCE: ${MEMORY_DISTILL_PREFERENCE_MIN_CONFIDENCE:-0.8}
+      MEMORY_DISTILL_QUEUE_KEY: ${MEMORY_DISTILL_QUEUE_KEY:-am:distill:queue}
+      MEMORY_DISTILL_DEDUPE_SET_KEY: ${MEMORY_DISTILL_DEDUPE_SET_KEY:-am:distill:dedupe}
+      MEMORY_DISTILL_OPENAI_BASE_URL: ${MEMORY_DISTILL_OPENAI_BASE_URL:-${OPENAI_BASE_URL:-}}
+      MEMORY_DISTILL_OPENAI_API_KEY: ${MEMORY_DISTILL_OPENAI_API_KEY:-${OPENAI_API_KEY:-}}
+      MEMORY_DISTILL_OPENAI_API_STYLE: ${MEMORY_DISTILL_OPENAI_API_STYLE:-}
+      MEMORY_DISTILL_AZURE_OPENAI_ENDPOINT: ${MEMORY_DISTILL_AZURE_OPENAI_ENDPOINT:-${AZURE_OPENAI_ENDPOINT:-}}
+      MEMORY_DISTILL_AZURE_OPENAI_API_KEY: ${MEMORY_DISTILL_AZURE_OPENAI_API_KEY:-${AZURE_OPENAI_API_KEY:-}}
+      MEMORY_DISTILL_AZURE_OPENAI_DEPLOYMENT: ${MEMORY_DISTILL_AZURE_OPENAI_DEPLOYMENT:-${AZURE_OPENAI_DEPLOYMENT:-}}
+      MEMORY_DISTILL_AZURE_OPENAI_API_VERSION: ${MEMORY_DISTILL_AZURE_OPENAI_API_VERSION:-${AZURE_OPENAI_API_VERSION:-}}
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai-like}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      OPENAI_API_STYLE: ${OPENAI_API_STYLE:-auto}
+      AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT:-}
+      AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
+      AZURE_OPENAI_DEPLOYMENT: ${AZURE_OPENAI_DEPLOYMENT:-}
+      RUST_LOG: ${RUST_LOG:-info}
+    networks:
+      - internal
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      gateway:
         condition: service_healthy
 
-  portal-ui:
+  portal:
     build:
       context: ./portal-ui
       dockerfile: Dockerfile
     environment:
       HOST: 0.0.0.0
       PORT: "3000"
-      NEXT_PUBLIC_API_BASE: ""
-      PORTAL_API_PROXY_TARGET: http://amf:8080
-      NEXT_PUBLIC_PORTAL_PORT: "3000"
+      NEXT_PUBLIC_API_BASE: ${NEXT_PUBLIC_API_BASE:-}
+      PORTAL_API_PROXY_TARGET: http://gateway:8080
+      NEXT_PUBLIC_PORTAL_PORT: ${PORTAL_PORT:-3000}
       NEXT_PUBLIC_SHOW_TOOL_TRACE: ${NEXT_PUBLIC_SHOW_TOOL_TRACE:-0}
+    networks:
+      - internal
     ports:
-      - "${PORTAL_UI_PORT:-3000}:3000"
+      - "${PORTAL_PORT:-3000}:3000"
     depends_on:
-      - amf
+      gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3000/', r => process.exit(r.statusCode < 500 ? 0 : 1)).on('error', () => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
 
-  # Optional Jina embedding service (Python, profile "vector") for local semantic retrieval.
+  # Optional local ONNX embedding service (profile `vector`).
+  # Note: Python Dockerfile is used here ONLY for the optional local ONNX model runner;
+  # all AMF services run Rust binaries. Or set EMBEDDING_SERVICE_URL to an external OpenAI-compatible endpoint (A102).
   embedding:
     profiles: ["vector"]
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     command: ["python", "-m", "uvicorn", "embedding_service:app", "--host", "0.0.0.0", "--port", "7999"]
     environment:
-      MODEL_PATH: /models
+      MODEL_PATH: ${MODEL_PATH:-/models}
     volumes:
       - ${HOST_MODEL_PATH:-./models}:/models:ro
+    networks:
+      - internal
     ports:
       - "${EMBEDDING_PORT:-7999}:7999"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7999/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # Optional Postgres/pgvector + Neo4j (profile `infra`).
+  postgres:
+    profiles: ["infra"]
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-agent_memory}
+      POSTGRES_USER: ${POSTGRES_USER:-agent_memory}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-postgres-password}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - internal
+    expose:
+      - "5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  neo4j:
+    profiles: ["infra"]
+    image: neo4j:5
+    environment:
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-change-me-neo4j-password}
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+    networks:
+      - internal
+    expose:
+      - "7474"
+      - "7687"
+
+networks:
+  internal:
+    driver: bridge
 
 volumes:
   redis_data:
-  amf_data:
-  amf_runtime:
+  memory_data:
+  memory_runtime:
+  gateway_data:
+  gateway_runtime:
+  gateway_logs:
+  postgres_data:
+  neo4j_data:
+  neo4j_logs:
