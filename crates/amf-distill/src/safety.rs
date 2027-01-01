@@ -70,6 +70,12 @@ pub fn contains_synthetic_marker(value: &Value) -> bool {
                     }
                 }
             }
+            let marker = map.get("marker").or_else(|| map.get("memory_test_marker"));
+            if let Some(m) = marker.filter(|v| !v.is_null()) {
+                if contains_synthetic_marker(m) {
+                    return true;
+                }
+            }
             map.values().any(contains_synthetic_marker)
         }
         _ => false,
@@ -81,6 +87,28 @@ pub fn is_safe_preference(key: &str, value: &Value) -> bool {
     map.insert("key".into(), Value::String(key.to_string()));
     map.insert("value".into(), value.clone());
     !contains_synthetic_marker(&Value::Object(map))
+}
+
+pub fn filter_preferences(prefs: &Map<String, Value>) -> Map<String, Value> {
+    prefs
+        .iter()
+        .filter(|(k, v)| is_safe_preference(k, v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+pub fn filter_memory_entries(entries: &[Value]) -> Vec<Map<String, Value>> {
+    entries
+        .iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            if is_safe_memory_payload(item) {
+                Some(obj.clone())
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 pub fn is_safe_memory_payload(payload: &Value) -> bool {
@@ -197,9 +225,24 @@ pub fn is_user_grounded(candidate_text: &str, user_messages: &[&str]) -> bool {
     if overlap.len() >= 2 {
         return true;
     }
-    overlap.iter().any(|t| {
-        t.chars().count() >= 4 || evidence_tokens(t).iter().any(|g| g.chars().count() >= 3)
-    })
+    overlap
+        .iter()
+        .any(|t| t.chars().count() >= 4 || contains_cjk_run_of_three(t))
+}
+
+fn contains_cjk_run_of_three(s: &str) -> bool {
+    let mut run = 0usize;
+    for ch in s.chars() {
+        if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+            run += 1;
+            if run >= 3 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
 }
 
 pub fn has_memory_write_directive(text: &str) -> bool {
@@ -259,4 +302,70 @@ pub fn should_persist_distilled_memory(
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn synthetic_markers_and_preference_filters() {
+        assert!(contains_synthetic_marker(
+            &json!({"text": "FAKE_MEMORY_BULK", "metadata": {"source": "manual_bulk_fake_seed"}})
+        ));
+        assert!(contains_synthetic_marker(&json!(
+            "这是测试记忆，不应该进入真实上下文"
+        )));
+        assert!(contains_synthetic_marker(&json!(
+            "Zhou Boyang / 周博洋 (fake memory test)"
+        )));
+        let mut p = Map::new();
+        p.insert("response_style".into(), json!("中文简洁"));
+        p.insert("bulk_pref_013".into(), json!("FAKE_MEMORY_BULK"));
+        assert_eq!(filter_preferences(&p).len(), 1);
+    }
+
+    #[test]
+    fn grounding_and_durable_rules_match_python() {
+        let meta = json!({"source": "distill"}).as_object().unwrap().clone();
+        assert!(should_persist_distilled_memory(
+            "用户正在建设企业级 agent memory 平台",
+            &meta,
+            &["我们现在做的是企业级 agent memory 平台"],
+            true,
+        ));
+        assert!(!should_persist_distilled_memory(
+            "用户正在做电商/交易系统项目",
+            &meta,
+            &["你记得我现在在做什么产品吗？"],
+            true,
+        ));
+        assert!(!should_persist_distilled_memory(
+            "我猜你正在做一个电商/交易系统项目",
+            &meta,
+            &["你记得我现在在做什么产品吗？"],
+            false,
+        ));
+        assert!(is_user_grounded(
+            "用户偏好中文简洁回答",
+            &["以后请用中文简洁回答"]
+        ));
+        let q = [
+            "我现在这个 Northstar DW Ops 里，finance_mrr 的 freshness SLA 是什么？它上游依赖什么？",
+        ];
+        assert!(!allows_durable_distill_from_user_messages(
+            q.iter().copied()
+        ));
+        let directive = ["请记住：marts.finance_mrr 的 freshness SLA 是每天 08:30 Asia/Shanghai，上游依赖 fact_orders。"];
+        assert!(allows_durable_distill_from_user_messages(
+            directive.iter().copied()
+        ));
+        assert!(should_persist_distilled_memory(
+            "marts.finance_mrr 的 freshness SLA 是每天 08:30 Asia/Shanghai，上游依赖 fact_orders。",
+            &meta,
+            &directive,
+            true,
+        ));
+    }
 }

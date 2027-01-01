@@ -3,11 +3,10 @@ use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::sync::Mutex;
 
 use crate::{job::DistillJob, settings::DistillSettings};
 
@@ -113,6 +112,10 @@ pub trait DistillQueue: Send + Sync {
 }
 
 fn process_worker_id(worker_id: Option<&str>) -> String {
+    process_worker_id_pub(worker_id)
+}
+
+pub fn process_worker_id_pub(worker_id: Option<&str>) -> String {
     static PROCESS_ID: once_cell::sync::Lazy<String> =
         once_cell::sync::Lazy::new(|| uuid::Uuid::new_v4().simple().to_string());
     worker_id
@@ -125,20 +128,58 @@ fn process_worker_id(worker_id: Option<&str>) -> String {
 pub struct RedisDistillQueue {
     pub settings: DistillSettings,
     client: redis::Client,
+    manager: tokio::sync::OnceCell<redis::aio::ConnectionManager>,
 }
 
 impl RedisDistillQueue {
     pub fn new(settings: DistillSettings) -> anyhow::Result<Self> {
-        let client = redis::Client::open(settings.redis_url())?;
-        Ok(Self { settings, client })
+        let url = if let Ok(u) =
+            std::env::var("MEMORY_DISTILL_REDIS_URL").or_else(|_| std::env::var("REDIS_URL"))
+        {
+            if u.trim().is_empty() {
+                settings.redis_url()
+            } else {
+                u
+            }
+        } else {
+            settings.redis_url()
+        };
+        let client = redis::Client::open(url)?;
+        Ok(Self {
+            settings,
+            client,
+            manager: tokio::sync::OnceCell::new(),
+        })
     }
 
     async fn conn(&self) -> anyhow::Result<redis::aio::ConnectionManager> {
-        let cfg = redis::aio::ConnectionManagerConfig::new()
+        // Uses a tokio OnceCell so we only dial once per queue instance while preserving the
+        // tightened scaffold timeouts (800ms connect / 3s response / 1 retry).
+        let mgr = self
+            .manager
+            .get_or_try_init(|| async {
+                let cfg = redis::aio::ConnectionManagerConfig::new()
+                    .set_connection_timeout(Duration::from_millis(800))
+                    .set_response_timeout(std::time::Duration::from_millis(3000))
+                    .set_number_of_retries(1);
+                let client = self.client.clone();
+                let m = redis::aio::ConnectionManager::new_with_config(client, cfg).await?;
+                anyhow::Ok(m)
+            })
+            .await?;
+        Ok(mgr.clone())
+    }
+
+    async fn fresh_conn(
+        &self,
+        block_timeout_s: u64,
+    ) -> redis::RedisResult<redis::aio::MultiplexedConnection> {
+        let cfg = redis::AsyncConnectionConfig::new()
             .set_connection_timeout(Duration::from_millis(800))
-            .set_response_timeout(Duration::from_millis(3000))
-            .set_number_of_retries(1);
-        Ok(redis::aio::ConnectionManager::new_with_config(self.client.clone(), cfg).await?)
+            .set_response_timeout(Duration::from_secs(block_timeout_s + 15));
+        self.client
+            .get_multiplexed_async_connection_with_config(&cfg)
+            .await
     }
 
     async fn acquire_lease(&self, job_id: &str, worker_id: &str) -> anyhow::Result<bool> {
@@ -154,6 +195,17 @@ impl RedisDistillQueue {
             .query_async(&mut conn)
             .await?;
         Ok(res.is_some())
+    }
+
+    async fn release_lease(&self, job_id: &str, worker_id: &str) {
+        if let Ok(mut conn) = self.conn().await {
+            let key = job_lease_key(&self.settings, job_id);
+            if let Ok(Some(cur)) = conn.get::<_, Option<String>>(&key).await {
+                if cur == worker_id {
+                    let _: redis::RedisResult<i64> = conn.del(&key).await;
+                }
+            }
+        }
     }
 
     async fn renew_lease(&self, job_id: &str, worker_id: &str) -> bool {
@@ -278,26 +330,49 @@ impl DistillQueue for RedisDistillQueue {
     ) -> anyhow::Result<Option<DistillJob>> {
         let wid = process_worker_id(worker_id);
         let processing = worker_processing_key(&self.settings, &wid);
-        let mut conn = self.conn().await?;
-        let raw: Option<Vec<u8>> = redis::cmd("BRPOPLPUSH")
-            .arg(&self.settings.queue_key)
-            .arg(&processing)
-            .arg(timeout_s)
-            .query_async(&mut conn)
-            .await?;
-        let Some(raw) = raw else {
-            return Ok(None);
-        };
-        let job = DistillJob::from_json(&raw)?;
-        if !self.acquire_lease(&job.job_id, &wid).await.unwrap_or(true) {
-            let _: i64 = conn.lrem(&processing, 1, &raw).await.unwrap_or(0);
-            let _: () = conn.rpush(&self.settings.queue_key, &raw).await?;
-            return Ok(None);
+        // Dedicated non-pooled connection: BRPOPLPUSH blocks up to timeout_s, which would exceed
+        // the 3s response timeout on the shared ConnectionManager.
+        let mut conn = self.fresh_conn(timeout_s).await?;
+        for _ in 0..1024 {
+            let raw: Option<Vec<u8>> = redis::cmd("BRPOPLPUSH")
+                .arg(&self.settings.queue_key)
+                .arg(&processing)
+                .arg(timeout_s)
+                .query_async(&mut conn)
+                .await?;
+            let Some(raw) = raw else {
+                return Ok(None);
+            };
+            let job = match DistillJob::from_json(&raw) {
+                Ok(j) if !j.job_id.trim().is_empty() => j,
+                _ => {
+                    let mut mgr = self.conn().await?;
+                    let _: redis::RedisResult<i64> = mgr.lrem(&processing, 1, &raw).await;
+                    tracing::warn!("discarding malformed distill queue payload");
+                    continue;
+                }
+            };
+            if !self.acquire_lease(&job.job_id, &wid).await.unwrap_or(false) {
+                let _: i64 = redis::cmd("LREM")
+                    .arg(&processing)
+                    .arg(1)
+                    .arg(&raw)
+                    .query_async(&mut conn)
+                    .await
+                    .unwrap_or(0);
+                let _: () = redis::cmd("RPUSH")
+                    .arg(&self.settings.queue_key)
+                    .arg(&raw)
+                    .query_async(&mut conn)
+                    .await?;
+                return Ok(None);
+            }
+            let _: Result<(), _> = conn
+                .sadd(format!("{}:workers", processing_key(&self.settings)), &wid)
+                .await;
+            return Ok(Some(job));
         }
-        let _: Result<(), _> = conn
-            .sadd(format!("{}:workers", processing_key(&self.settings)), &wid)
-            .await;
-        Ok(Some(job))
+        Ok(None)
     }
 
     async fn heartbeat_distill_job(
@@ -334,14 +409,12 @@ impl DistillQueue for RedisDistillQueue {
             if let Ok(candidate) = DistillJob::from_json(&item) {
                 if candidate.job_id == job.job_id {
                     let n: i64 = conn.lrem(&processing, 1, &item).await.unwrap_or(0);
-                    let _: Result<(), _> = redis::cmd("DEL")
-                        .arg(job_lease_key(&self.settings, &job.job_id))
-                        .query_async(&mut conn)
-                        .await;
+                    self.release_lease(&job.job_id, &wid).await;
                     return Ok(n);
                 }
             }
         }
+        self.release_lease(&job.job_id, &wid).await;
         Ok(0)
     }
 
@@ -559,206 +632,36 @@ impl DistillQueue for RedisDistillQueue {
     }
 }
 
-struct LocalInner {
-    queue: VecDeque<DistillJob>,
-    dedupe: HashSet<String>,
-    processing: HashMap<String, VecDeque<(DistillJob, String, Instant)>>,
-    results: HashMap<String, Value>,
-    dlq: Vec<DistillJob>,
-}
+pub use crate::local_queue::LocalDistillQueue;
 
-pub struct LocalDistillQueue {
-    settings: DistillSettings,
-    inner: Mutex<LocalInner>,
-}
-
-impl LocalDistillQueue {
-    pub fn new(settings: DistillSettings) -> Self {
-        Self {
-            settings,
-            inner: Mutex::new(LocalInner {
-                queue: VecDeque::new(),
-                dedupe: HashSet::new(),
-                processing: HashMap::new(),
-                results: HashMap::new(),
-                dlq: Vec::new(),
-            }),
-        }
-    }
-}
-
-#[async_trait]
-impl DistillQueue for LocalDistillQueue {
-    async fn enqueue_distill_job(&self, job: &DistillJob) -> anyhow::Result<EnqueueResult> {
-        if !self.settings.enabled {
-            return Ok(EnqueueResult {
-                status: "skipped".into(),
-                reason: Some("disabled".into()),
-                job_id: None,
-            });
-        }
-        let mut g = self.inner.lock().await;
-        if !g.dedupe.insert(job.job_id.clone()) {
-            return Ok(EnqueueResult {
-                status: "skipped".into(),
-                reason: Some("duplicate".into()),
-                job_id: Some(job.job_id.clone()),
-            });
-        }
-        g.queue.push_back(job.clone());
-        Ok(EnqueueResult {
-            status: "queued".into(),
-            reason: None,
-            job_id: Some(job.job_id.clone()),
+fn is_local_queue_backend() -> bool {
+    std::env::var("DISTILL_QUEUE_BACKEND")
+        .or_else(|_| std::env::var("MEMORY_DISTILL_QUEUE_BACKEND"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "local" | "sqlite" | "memory"
+            )
         })
-    }
+        .unwrap_or(false)
+}
 
-    async fn pop_distill_job(
-        &self,
-        timeout_s: u64,
-        worker_id: Option<&str>,
-    ) -> anyhow::Result<Option<DistillJob>> {
-        let wid = process_worker_id(worker_id);
-        let deadline = Instant::now() + Duration::from_secs(timeout_s);
-        loop {
-            {
-                let mut g = self.inner.lock().await;
-                if let Some(job) = g.queue.pop_front() {
-                    let lease_until =
-                        Instant::now() + Duration::from_secs(lease_ttl(&self.settings) as u64);
-                    let raw = job.to_json()?;
-                    g.processing.entry(wid.clone()).or_default().push_back((
-                        job.clone(),
-                        raw,
-                        lease_until,
-                    ));
-                    return Ok(Some(job));
-                }
-            }
-            if Instant::now() >= deadline || timeout_s == 0 {
-                return Ok(None);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+fn shared_local_queue(settings: &DistillSettings) -> Arc<LocalDistillQueue> {
+    static LOCAL_QUEUES: once_cell::sync::Lazy<
+        std::sync::Mutex<HashMap<String, Arc<LocalDistillQueue>>>,
+    > = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+    let key = std::env::var("MEMORY_DISTILL_LOCAL_QUEUE_PATH")
+        .or_else(|_| std::env::var("DISTILL_LOCAL_QUEUE_PATH"))
+        .unwrap_or_default();
+    if let Ok(mut map) = LOCAL_QUEUES.lock() {
+        if let Some(q) = map.get(&key) {
+            return q.clone();
         }
+        let q = LocalDistillQueue::from_env(settings.clone());
+        map.insert(key, q.clone());
+        return q;
     }
-
-    async fn heartbeat_distill_job(
-        &self,
-        job_id: &str,
-        worker_id: Option<&str>,
-    ) -> anyhow::Result<bool> {
-        let wid = process_worker_id(worker_id);
-        let mut g = self.inner.lock().await;
-        let Some(q) = g.processing.get_mut(&wid) else {
-            return Ok(false);
-        };
-        for item in q.iter_mut() {
-            if item.0.job_id == job_id {
-                item.2 = Instant::now() + Duration::from_secs(lease_ttl(&self.settings) as u64);
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    async fn ack_distill_job(
-        &self,
-        job: &DistillJob,
-        worker_id: Option<&str>,
-    ) -> anyhow::Result<i64> {
-        let wid = process_worker_id(worker_id);
-        let mut g = self.inner.lock().await;
-        if let Some(q) = g.processing.get_mut(&wid) {
-            let before = q.len();
-            q.retain(|item| item.0.job_id != job.job_id);
-            return Ok((before - q.len()) as i64);
-        }
-        Ok(0)
-    }
-
-    async fn recover_processing_jobs(
-        &self,
-        max_jobs: usize,
-        worker_id: Option<&str>,
-    ) -> anyhow::Result<usize> {
-        let wid = process_worker_id(worker_id);
-        let mut g = self.inner.lock().await;
-        let now = Instant::now();
-        let keys: Vec<String> = g.processing.keys().cloned().collect();
-        let mut recovered = 0;
-        for k in keys {
-            if recovered >= max_jobs {
-                break;
-            }
-            let mut to_requeue = Vec::new();
-            if let Some(q) = g.processing.get_mut(&k) {
-                q.retain(|item| {
-                    let own = k == wid;
-                    let expired = item.2 <= now;
-                    if (own || expired) && recovered < max_jobs {
-                        to_requeue.push(item.0.clone());
-                        recovered += 1;
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
-            for j in to_requeue.into_iter().rev() {
-                g.queue.push_front(j);
-            }
-        }
-        Ok(recovered)
-    }
-
-    async fn record_job_result(&self, job_id: &str, result: Value, ok: bool) -> anyhow::Result<()> {
-        self.inner.lock().await.results.insert(
-            job_id.to_string(),
-            json!({"ok": ok, "result": result, "ts_s": chrono::Utc::now().timestamp_micros() as f64 / 1_000_000.0}),
-        );
-        Ok(())
-    }
-
-    async fn dead_letter_job(
-        &self,
-        job: &DistillJob,
-        error: &str,
-        worker_id: Option<&str>,
-    ) -> anyhow::Result<()> {
-        let wid = process_worker_id(worker_id);
-        let mut g = self.inner.lock().await;
-        if let Some(q) = g.processing.get_mut(&wid) {
-            q.retain(|item| item.0.job_id != job.job_id);
-        }
-        g.dlq.push(job.clone());
-        g.results.insert(
-            job.job_id.clone(),
-            json!({"ok": false, "result": {"status": "failed", "error": error, "attempt": job.attempt, "non_retryable": true}, "ts_s": chrono::Utc::now().timestamp_micros() as f64 / 1_000_000.0}),
-        );
-        Ok(())
-    }
-
-    async fn requeue_with_backoff(
-        &self,
-        job: &DistillJob,
-        error: &str,
-        worker_id: Option<&str>,
-    ) -> anyhow::Result<()> {
-        let attempt = job.attempt + 1;
-        if attempt >= self.settings.max_attempts {
-            self.dead_letter_job(job, error, worker_id).await?;
-            return Ok(());
-        }
-        let wid = process_worker_id(worker_id);
-        let mut g = self.inner.lock().await;
-        if let Some(q) = g.processing.get_mut(&wid) {
-            q.retain(|item| item.0.job_id != job.job_id);
-        }
-        let mut next = job.clone();
-        next.attempt = attempt;
-        g.queue.push_back(next);
-        Ok(())
-    }
+    LocalDistillQueue::from_env(settings.clone())
 }
 
 /// Free-function mirror of Python's `enqueue_distill_job(*, settings, job)`.
@@ -773,14 +676,8 @@ pub async fn enqueue_distill_job(
             job_id: None,
         });
     }
-    if std::env::var("DISTILL_QUEUE_BACKEND").ok().as_deref() == Some("local") {
-        static FALLBACK: once_cell::sync::Lazy<Arc<LocalDistillQueue>> =
-            once_cell::sync::Lazy::new(|| {
-                let mut s = DistillSettings::from_env();
-                s.enabled = true;
-                Arc::new(LocalDistillQueue::new(s))
-            });
-        return FALLBACK.enqueue_distill_job(job).await;
+    if is_local_queue_backend() {
+        return shared_local_queue(settings).enqueue_distill_job(job).await;
     }
     let q = RedisDistillQueue::new(settings.clone())?;
     q.enqueue_distill_job(job).await

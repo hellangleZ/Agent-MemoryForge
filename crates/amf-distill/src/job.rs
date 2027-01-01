@@ -5,15 +5,20 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DistillJob {
     pub job_id: String,
+    #[serde(default)]
     pub attempt: i64,
     pub tenant_id: String,
     pub workspace_id: String,
     pub user_id: String,
     pub conversation_id: String,
+    #[serde(default)]
     pub round_id: i64,
     pub messages: Vec<Map<String, Value>>,
+    #[serde(default)]
     pub last_user: String,
+    #[serde(default)]
     pub assistant_answer: String,
+    #[serde(default = "default_created_at_s")]
     pub created_at_s: f64,
     #[serde(default)]
     pub prior_stm_summaries: Vec<Map<String, Value>>,
@@ -37,8 +42,24 @@ impl DistillJob {
     }
 
     pub fn from_json(raw: &[u8]) -> Result<Self, serde_json::Error> {
-        serde_json::from_slice(raw)
+        // Accept extended envelopes (enqueued_at / created_at / metadata) while keeping
+        // serialization byte-identical to Python's DistillJob dataclass for LREM/ack parity.
+        let mut v: Value = serde_json::from_slice(raw)?;
+        if let Some(obj) = v.as_object_mut() {
+            if !obj.contains_key("created_at_s") {
+                if let Some(c) = obj.get("created_at").and_then(|x| x.as_f64()) {
+                    obj.insert("created_at_s".into(), Value::from(c));
+                } else if let Some(c) = obj.get("enqueued_at").and_then(|x| x.as_f64()) {
+                    obj.insert("created_at_s".into(), Value::from(c));
+                }
+            }
+        }
+        serde_json::from_value(v)
     }
+}
+
+fn default_created_at_s() -> f64 {
+    chrono::Utc::now().timestamp_micros() as f64 / 1_000_000.0
 }
 
 fn python_json_separators(compact: &[u8]) -> Vec<u8> {
@@ -237,4 +258,6 @@ pub struct DistillResult {
     pub preferences: Vec<Map<String, Value>>,
     #[serde(default)]
     pub kg_relations: Vec<Map<String, Value>>,
+    #[serde(default)]
+    pub wm: Vec<Map<String, Value>>,
 }

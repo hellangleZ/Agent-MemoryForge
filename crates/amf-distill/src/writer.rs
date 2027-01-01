@@ -2,33 +2,62 @@ use amf_contract::{
     BackendError, DeleteRequest, GetRequest, MemoryBackend, ReadRequest, RebuildRequest,
     RetrieveData, RetrieveRequest, SearchRequest, StatsRequest, WriteRequest,
 };
-use serde_json::{Map, Value};
-use std::sync::Arc;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Semaphore;
 
 /// HTTP `MemoryBackend` mirroring Python's `MemoryClient(base_url)` for the standalone distill worker.
+///
+/// Auth rules:
+/// - Service key is sent in `x-agent-memory-service-key` (never logged).
+/// - User JWTs are never sent to `/v1/memory/*` alongside service key. Explicit
+///   `MEMORY_DISTILL_SERVICE_URL` / `MEMORY_SERVICE_URL` is a trusted internal service endpoint.
+/// - For JWT-mode deployments (`MEMORY_DISTILL_SERVICE_TOKEN` or explicit `bearer` auth), sends
+///   `Authorization: Bearer <jwt>` and `x-workspace-id`.
 pub struct HttpMemoryBackend {
     base_url: String,
     client: reqwest::Client,
     service_key: Option<String>,
+    bearer_token: Option<String>,
 }
 
 impl HttpMemoryBackend {
     pub fn new(base_url: &str) -> anyhow::Result<Self> {
-        let service_key = std::env::var("MEMORY_SERVICE_API_KEY")
-            .ok()
+        Self::with_service_key(base_url, None)
+    }
+
+    pub fn with_service_key(base_url: &str, service_key: Option<String>) -> anyhow::Result<Self> {
+        let service_key = service_key
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("MEMORY_SERVICE_API_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             .or_else(|| {
                 std::env::var("AGENT_MEMORY_SERVICE_API_KEY")
                     .ok()
                     .filter(|s| !s.trim().is_empty())
             });
+        let bearer_token = std::env::var("MEMORY_DISTILL_SERVICE_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("AGENT_MEMORY_GATEWAY_ACCESS_TOKEN").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let timeout_s = std::env::var("MEMORY_DISTILL_HTTP_TIMEOUT_S")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(30.0)
+            .clamp(1.0, 300.0);
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs_f64(timeout_s))
             .build()?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             client,
             service_key,
+            bearer_token,
         })
     }
 
@@ -36,31 +65,82 @@ impl HttpMemoryBackend {
         self.service_key = key;
     }
 
-    async fn post<T: serde::Serialize>(&self, path: &str, body: &T) -> Result<Value, BackendError> {
-        let mut req = self
-            .client
-            .post(format!("{}{}", self.base_url, path))
-            .json(body);
+    fn build_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        workspace_id: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let url = format!("{}{}", self.base_url, path);
+        let mut req = self.client.request(method, url);
         if let Some(k) = &self.service_key {
+            // Service-key auth only; never attach a user JWT alongside the internal service key.
             req = req.header("x-agent-memory-service-key", k.as_str());
+        } else if let Some(tok) = &self.bearer_token {
+            req = req.bearer_auth(tok);
+            if let Some(ws) = workspace_id {
+                req = req.header("x-workspace-id", ws);
+            }
+        }
+        req
+    }
+
+    async fn post<T: serde::Serialize>(
+        &self,
+        path: &str,
+        body: &T,
+        workspace_id: Option<&str>,
+    ) -> Result<Value, BackendError> {
+        let ws_owned = body
+            .workspace_for_header()
+            .or_else(|| workspace_id.map(str::to_string));
+        let mut req = self
+            .build_request(reqwest::Method::POST, path, ws_owned.as_deref())
+            .json(body);
+        if self.service_key.is_none() {
+            if let Some(ws) = &ws_owned {
+                req = req.header("x-workspace-id", ws);
+            }
         }
         let resp = req
             .send()
             .await
             .map_err(|e| BackendError::unavailable(format!("memory service unreachable: {e}")))?;
         let status = resp.status();
-        let val: Value = resp.json().await.unwrap_or(Value::Null);
+        let text = resp.text().await.unwrap_or_default();
+        let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if !status.is_success() {
             let detail = val
                 .get("detail")
-                .and_then(|d| d.as_str())
-                .unwrap_or("memory service error");
-            return Err(BackendError::new(status.as_u16(), detail.to_string()));
+                .map(|d| {
+                    d.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| d.to_string())
+                })
+                .unwrap_or_else(|| text.chars().take(300).collect());
+            return Err(BackendError::new(status.as_u16(), detail));
         }
         if val.get("status").and_then(|s| s.as_str()) == Some("success") {
             return Ok(val.get("data").cloned().unwrap_or(Value::Null));
         }
         Ok(val)
+    }
+}
+
+trait WorkspaceHeader {
+    fn workspace_for_header(&self) -> Option<String>;
+}
+
+impl<T: serde::Serialize> WorkspaceHeader for T {
+    fn workspace_for_header(&self) -> Option<String> {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|v| {
+                v.get("workspace_id")
+                    .and_then(|w| w.as_str())
+                    .map(str::to_string)
+            })
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -71,28 +151,52 @@ impl MemoryBackend for HttpMemoryBackend {
     }
     async fn write(&self, req: WriteRequest) -> Result<Value, BackendError> {
         let mut body = serde_json::to_value(&req)?;
-        // `amf-api`'s service-key path forbids non-self `actor_user_id` overrides
-        // (`sanitize_client_actor_fields`). User ownership is conveyed via `user_id` / metadata
-        // and `scope_service_body` derives server-side `actor_user_id`/`actor_role`.
+        // `amf-api`'s service-key path forbids non-self `actor_user_id` overrides and derives
+        // role=service (privileged in store), with private-tier ownership from user_id/metadata.
         if self.service_key.is_some() {
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("actor_user_id");
                 obj.remove("actor_role");
+                let user_id = req
+                    .user_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        obj.get("metadata")
+                            .and_then(|m| m.get("user_id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    });
+                if let Some(uid) = user_id {
+                    obj.insert("user_id".into(), Value::String(uid.clone()));
+                    let mut meta = obj
+                        .get("metadata")
+                        .and_then(|m| m.as_object())
+                        .cloned()
+                        .unwrap_or_default();
+                    meta.insert("user_id".into(), Value::String(uid));
+                    obj.insert("metadata".into(), Value::Object(meta));
+                }
             }
         }
-        self.post("/v1/memory/write", &body).await
+        self.post("/v1/memory/write", &body, Some(&req.workspace_id))
+            .await
     }
     async fn search(&self, req: SearchRequest) -> Result<Value, BackendError> {
-        self.post("/v1/memory/search", &req).await
+        self.post("/v1/memory/search", &req, Some(&req.workspace_id))
+            .await
     }
     async fn read(&self, req: ReadRequest) -> Result<Value, BackendError> {
-        self.post("/v1/memory/read", &req).await
+        self.post("/v1/memory/read", &req, Some(&req.workspace_id))
+            .await
     }
     async fn get(&self, req: GetRequest) -> Result<Value, BackendError> {
-        self.post("/v1/memory/get", &req).await
+        self.post("/v1/memory/get", &req, Some(&req.workspace_id))
+            .await
     }
     async fn delete(&self, req: DeleteRequest) -> Result<Value, BackendError> {
-        self.post("/v1/memory/delete", &req).await
+        self.post("/v1/memory/delete", &req, Some(&req.workspace_id))
+            .await
     }
     async fn stats(&self, tenant_id: &str, workspace_id: &str) -> Result<Value, BackendError> {
         self.post(
@@ -103,6 +207,7 @@ impl MemoryBackend for HttpMemoryBackend {
                 actor_user_id: None,
                 actor_role: None,
             },
+            Some(workspace_id),
         )
         .await
     }
@@ -117,33 +222,31 @@ impl MemoryBackend for HttpMemoryBackend {
                 tenant_id: tenant_id.to_string(),
                 workspace_id: workspace_id.to_string(),
             },
+            Some(workspace_id),
         )
         .await
     }
     async fn retrieve(&self, req: RetrieveRequest) -> Result<RetrieveData, BackendError> {
-        let val = self.post("/v1/memory/retrieve", &req).await?;
+        let val = self
+            .post("/v1/memory/retrieve", &req, Some(&req.workspace_id))
+            .await?;
         serde_json::from_value(val).map_err(|e| BackendError::internal(e.to_string()))
     }
     async fn status(&self) -> Value {
-        let mut req = self
-            .client
-            .get(format!("{}/v1/memory/status", self.base_url));
-        if let Some(k) = &self.service_key {
-            req = req.header("x-agent-memory-service-key", k.as_str());
-        }
-        match req.send().await {
+        match self
+            .build_request(reqwest::Method::GET, "/v1/memory/status", None)
+            .send()
+            .await
+        {
             Ok(r) => r.json().await.unwrap_or(Value::Null),
             Err(e) => serde_json::json!({"status": "unavailable", "error": e.to_string()}),
         }
     }
 }
 
-use crate::{
-    job::{DistillJob, DistillResult},
-    safety::{
-        allows_durable_distill_from_user_messages, is_safe_preference,
-        should_persist_distilled_memory,
-    },
+use crate::job::{DistillJob, DistillResult};
+use crate::safety::{
+    allows_durable_distill_from_user_messages, is_safe_preference, should_persist_distilled_memory,
 };
 
 fn env_bool(name: &str, default: bool) -> bool {
@@ -165,42 +268,41 @@ fn env_f64(name: &str, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
-static RESPONSE_PREF_KEY_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(
-    || {
-        regex::Regex::new(r"(?i)(answer|reply|response|language|locale|style|tone|format|verbosity|concise|brief|lang|回答|回复|语言|风格|格式|语气|长短)").unwrap()
-    },
-);
-static RESPONSE_PREF_TEXT_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(
-    || {
-        regex::Regex::new(
-            r"(?i)((以后|后续|之后|接下来|always|future|from now on).{0,24}(回答|回复|respond|reply|answer)|(回答|回复|respond|reply|answer).{0,32}(中文|英文|短句|简短|简洁|精简|风格|格式|语气|language|style|tone|format|concise|brief|short)|(中文|英文|短句|简短|简洁|精简|language|style|tone|format|concise|brief|short).{0,32}(回答|回复|respond|reply|answer))",
-        )
-        .unwrap()
-    },
-);
+static RESPONSE_PREF_KEY_RE: OnceLock<regex::Regex> = OnceLock::new();
+static RESPONSE_PREF_TEXT_RE: OnceLock<regex::Regex> = OnceLock::new();
 
-fn is_response_pref_key_python(key: &str) -> bool {
-    RESPONSE_PREF_KEY_RE.is_match(key)
+fn response_pref_key_re() -> &'static regex::Regex {
+    RESPONSE_PREF_KEY_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)(answer|reply|response|language|locale|style|tone|format|verbosity|concise|brief|lang|回答|回复|语言|风格|格式|语气|长短)").unwrap()
+    })
 }
 
-fn is_response_pref_text(text: &str, preferences: &[(String, String)]) -> bool {
+fn response_pref_text_re() -> &'static regex::Regex {
+    RESPONSE_PREF_TEXT_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)((以后|后续|之后|接下来|always|future|from now on).{0,24}(回答|回复|respond|reply|answer)|(回答|回复|respond|reply|answer).{0,32}(中文|英文|短句|简短|简洁|精简|风格|格式|语气|language|style|tone|format|concise|brief|short)|(中文|英文|短句|简短|简洁|精简|language|style|tone|format|concise|brief|short).{0,32}(回答|回复|respond|reply|answer))").unwrap()
+    })
+}
+
+fn is_response_pref_key(key: &str) -> bool {
+    response_pref_key_re().is_match(key)
+}
+
+pub fn is_response_preference_text(text: &str, preferences: &[(String, String)]) -> bool {
     let t = text.trim();
     if t.is_empty() {
         return false;
     }
-    if RESPONSE_PREF_TEXT_RE.is_match(t) {
+    if response_pref_text_re().is_match(t) {
         return true;
     }
-    let lower = t.to_ascii_lowercase();
+    let lower = t.to_lowercase();
     for (key, value) in preferences {
         let v = value.trim();
         if v.is_empty() {
             continue;
         }
-        if !lower.contains(&v.to_ascii_lowercase()) {
-            continue;
-        }
-        if is_response_pref_key_python(key) || RESPONSE_PREF_TEXT_RE.is_match(&format!("回答 {v}"))
+        if lower.contains(&v.to_lowercase())
+            && (is_response_pref_key(key) || response_pref_text_re().is_match(&format!("回答 {v}")))
         {
             return true;
         }
@@ -214,17 +316,16 @@ fn is_user_response_pref_relation(
     obj: &str,
     preferences: &[(String, String)],
 ) -> bool {
-    let subj = subject.trim().to_ascii_lowercase();
     if !matches!(
-        subj.as_str(),
+        subject.trim().to_lowercase().as_str(),
         "user" | "users" | "用户" | "客户" | "tenant_user" | "end_user"
     ) {
         return false;
     }
-    if is_response_pref_key_python(relation) {
+    if is_response_pref_key(relation) {
         return true;
     }
-    is_response_pref_text(&format!("{relation} {obj}"), preferences)
+    is_response_preference_text(&format!("{relation} {obj}"), preferences)
 }
 
 pub fn job_user_messages(job: &DistillJob) -> Vec<String> {
@@ -234,26 +335,130 @@ pub fn job_user_messages(job: &DistillJob) -> Vec<String> {
         out.push(last.to_string());
     }
     for m in &job.messages {
-        if m.get("role").and_then(|v| v.as_str()) == Some("user") {
-            let text = m
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if !text.is_empty() {
-                out.push(text);
+        if m.get("role").and_then(|v| v.as_str()).unwrap_or("") == "user" {
+            if let Some(s) = m.get("content").and_then(|v| v.as_str()) {
+                let s = s.trim();
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
             }
         }
     }
     out
 }
 
+fn value_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.trim().to_string(),
+        value @ Value::Number(_) | value @ Value::Bool(_) => value.to_string(),
+        Value::Array(arr) => arr.iter().map(value_text).collect::<Vec<_>>().join(", "),
+        _ => String::new(),
+    }
+}
+
 fn str_field(map: &Map<String, Value>, key: &str) -> String {
-    match map.get(key) {
-        Some(Value::String(s)) => s.trim().to_string(),
-        Some(Value::Null) | None => String::new(),
-        Some(other) => other.to_string(),
+    map.get(key).map(value_text).unwrap_or_default()
+}
+
+fn num_field(map: &Map<String, Value>, key: &str) -> f64 {
+    map.get(key)
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })
+        .unwrap_or(0.0)
+}
+
+fn content_hash_hex(parts: &[&str]) -> String {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p.as_bytes());
+        h.update(b"\x00");
+    }
+    to_hex(&h.finalize())
+}
+
+fn global_job_concurrency() -> usize {
+    std::env::var("MEMORY_DISTILL_WRITE_CONCURRENCY")
+        .or_else(|_| std::env::var("MEMORY_DISTILL_CONCURRENCY"))
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(8)
+        .clamp(1, 128)
+}
+
+fn job_write_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(global_job_concurrency()))
+}
+
+async fn already_written(
+    backend: &Arc<dyn MemoryBackend>,
+    job: &DistillJob,
+    tier: &str,
+    dedupe_hash: &str,
+) -> bool {
+    // Search-based check catches semantic/graph append entries; STM read catches checkpoint text.
+    if tier == "stm" {
+        if let Ok(data) = backend
+            .read(ReadRequest {
+                tenant_id: job.tenant_id.clone(),
+                workspace_id: job.workspace_id.clone(),
+                tier: "stm".into(),
+                conversation_id: Some(job.conversation_id.clone()),
+                task_id: None,
+                user_id: Some(job.user_id.clone()),
+                key: None,
+                query: None,
+                limit: Some(50),
+                top_k: None,
+                scopes: None,
+                actor_user_id: None,
+                actor_role: None,
+            })
+            .await
+        {
+            if stm_contains_hash(&data, dedupe_hash) {
+                return true;
+            }
+        }
+    }
+    if let Ok(hits) = backend
+        .search(SearchRequest {
+            tenant_id: job.tenant_id.clone(),
+            workspace_id: job.workspace_id.clone(),
+            query: dedupe_hash.to_string(),
+            top_k: 20,
+            tiers: Some(vec![tier.to_string()]),
+            scopes: None,
+            memory_kinds: None,
+            path_prefixes: None,
+            actor_user_id: None,
+            actor_role: None,
+        })
+        .await
+    {
+        if value_contains_dedupe(&hits, dedupe_hash) {
+            return true;
+        }
+    }
+    false
+}
+
+fn stm_contains_hash(data: &Value, hash: &str) -> bool {
+    value_contains_dedupe(data, hash)
+}
+
+fn value_contains_dedupe(v: &Value, hash: &str) -> bool {
+    match v {
+        Value::Object(map) => {
+            if map.get("distill_dedupe").and_then(|x| x.as_str()) == Some(hash) {
+                return true;
+            }
+            map.values().any(|v| value_contains_dedupe(v, hash))
+        }
+        Value::Array(arr) => arr.iter().any(|v| value_contains_dedupe(v, hash)),
+        _ => false,
     }
 }
 
@@ -275,61 +480,33 @@ pub async fn store_distilled_memories(
     let pref_candidates: Vec<(String, String)> = result
         .preferences
         .iter()
-        .map(|p| (str_field(p, "key"), str_field(p, "value")))
+        .filter_map(|p| {
+            let k = str_field(p, "key");
+            let v = value_text(p.get("value").unwrap_or(&Value::Null));
+            if k.is_empty() && v.is_empty() {
+                None
+            } else {
+                Some((k, v))
+            }
+        })
         .collect();
 
-    let mut written = Map::new();
-    for k in ["stm", "semantic", "preferences", "graph"] {
-        written.insert(k.into(), Value::from(0));
-    }
-    let mut skipped: Map<String, Value> = Map::new();
-    let bump = |m: &mut Map<String, Value>, key: &str| {
-        let next = m.get(key).and_then(|v| v.as_i64()).unwrap_or(0) + 1;
-        m.insert(key.to_string(), Value::from(next));
+    let mut written = json!({"stm": 0, "semantic": 0, "preferences": 0, "graph": 0});
+    let mut bump_written = |tier: &str| {
+        written[tier] = Value::from(written[tier].as_i64().unwrap_or(0) + 1);
     };
-    let write = |tier: &str,
-                 scope: &str,
-                 target: &str,
-                 content: String,
-                 metadata: Map<String, Value>,
-                 key: Option<String>,
-                 value: Option<Value>,
-                 subject: Option<String>,
-                 relation: Option<String>,
-                 obj: Option<String>| {
-        let b = backend.clone();
-        let t = tier.to_string();
-        let s = scope.to_string();
-        let tgt = target.to_string();
-        let conv = job.conversation_id.clone();
-        let u = job.user_id.clone();
-        async move {
-            b.write(WriteRequest {
-                tenant_id: job.tenant_id.clone(),
-                workspace_id: job.workspace_id.clone(),
-                tier: t,
-                scope: s,
-                content,
-                metadata,
-                target: Some(tgt),
-                conversation_id: Some(conv),
-                task_id: None,
-                user_id: Some(u.clone()),
-                key,
-                value,
-                subject,
-                relation,
-                obj,
-                state: None,
-                ttl_s: None,
-                actor_user_id: Some(u),
-                actor_role: Some("user".into()),
-            })
-            .await
-        }
+    // Use a local helper map for skips to avoid closure borrow conflicts.
+    let mut skip_counts: Map<String, Value> = Map::new();
+    let mut add_skip = |key: &str, count: i64| {
+        let cur = skip_counts.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
+        skip_counts.insert(key.to_string(), Value::from(cur + count));
     };
 
-    if !result.stm_summary.is_empty() {
+    let _permits = job_write_semaphore().acquire_many(1).await.ok();
+
+    if result.stm_summary.is_empty() {
+        add_skip("stm.empty_candidate", 1);
+    } else {
         let mut content = str_field(&result.stm_summary, "final_answer");
         if content.is_empty() {
             content = str_field(&result.stm_summary, "user_request");
@@ -337,167 +514,261 @@ pub async fn store_distilled_memories(
         if content.is_empty() {
             content = "(empty summary)".into();
         }
+        let mut stm_summary = result.stm_summary.clone();
+        stm_summary.insert("conversation_id".into(), json!(job.conversation_id));
+        stm_summary.insert("round_id".into(), json!(job.round_id));
         let mut meta = Map::new();
-        meta.insert("user_id".into(), Value::String(job.user_id.clone()));
-        meta.insert(
-            "conversation_id".into(),
-            Value::String(job.conversation_id.clone()),
-        );
-        meta.insert("round_id".into(), Value::from(job.round_id));
-        meta.insert("source".into(), Value::String("distill".into()));
-        meta.insert(
-            "stm_summary".into(),
-            Value::Object(result.stm_summary.clone()),
-        );
+        meta.insert("user_id".into(), json!(job.user_id));
+        meta.insert("conversation_id".into(), json!(job.conversation_id));
+        meta.insert("round_id".into(), json!(job.round_id));
+        meta.insert("source".into(), json!("distill"));
+        meta.insert("stm_summary".into(), Value::Object(stm_summary));
         if should_persist_distilled_memory(&content, &meta, &user_refs, false) {
-            write(
-                "stm",
-                "conversation",
-                "stm",
-                content,
-                meta,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await?;
-            bump(&mut written, "stm");
+            let dedupe = content_hash_hex(&[
+                &job.tenant_id,
+                &job.workspace_id,
+                &job.user_id,
+                &job.conversation_id,
+                &content,
+            ]);
+            meta.insert("distill_dedupe".into(), json!(dedupe));
+            let mut nested = meta
+                .get("stm_summary")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            nested.insert("distill_dedupe".into(), json!(dedupe));
+            meta.insert("stm_summary".into(), Value::Object(nested));
+            if !already_written(&backend, job, "stm", &dedupe).await {
+                backend
+                    .write(WriteRequest {
+                        tenant_id: job.tenant_id.clone(),
+                        workspace_id: job.workspace_id.clone(),
+                        tier: "stm".into(),
+                        scope: "conversation".into(),
+                        content: content.clone(),
+                        metadata: meta,
+                        target: Some("stm".into()),
+                        conversation_id: Some(job.conversation_id.clone()),
+                        task_id: None,
+                        user_id: Some(job.user_id.clone()),
+                        key: None,
+                        value: None,
+                        subject: None,
+                        relation: None,
+                        obj: None,
+                        state: None,
+                        ttl_s: None,
+                        actor_user_id: Some(job.user_id.clone()),
+                        actor_role: Some("user".into()),
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            }
+            bump_written("stm");
         } else {
-            bump(&mut skipped, "stm.safety_filter");
+            add_skip("stm.safety_filter", 1);
         }
-    } else {
-        bump(&mut skipped, "stm.empty_candidate");
     }
 
     if allow_durable {
         for fact in &result.semantic_facts {
             let text = str_field(fact, "text");
             if text.is_empty() {
-                bump(&mut skipped, "semantic.empty_text");
+                add_skip("semantic.empty_text", 1);
                 continue;
             }
-            let importance = fact
-                .get("importance")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
+            let importance = num_field(fact, "importance");
             if importance < semantic_min_importance {
-                bump(&mut skipped, "semantic.low_importance");
+                add_skip("semantic.low_importance", 1);
+                continue;
+            }
+            if is_response_preference_text(&text, &pref_candidates) {
+                add_skip("semantic.response_preference", 1);
                 continue;
             }
             let mut meta = Map::new();
-            meta.insert("user_id".into(), Value::String(job.user_id.clone()));
+            meta.insert("user_id".into(), json!(job.user_id));
+            meta.insert("conversation_id".into(), json!(job.conversation_id));
+            meta.insert("round_id".into(), json!(job.round_id));
+            meta.insert("source".into(), json!("distill"));
+            meta.insert("importance".into(), json!(importance));
             meta.insert(
-                "conversation_id".into(),
-                Value::String(job.conversation_id.clone()),
+                "tags".into(),
+                fact.get("tags")
+                    .cloned()
+                    .filter(|v| v.is_array())
+                    .unwrap_or_else(|| json!([])),
             );
-            meta.insert("round_id".into(), Value::from(job.round_id));
-            meta.insert("source".into(), Value::String("distill".into()));
-            meta.insert("importance".into(), Value::from(importance));
-            if let Some(tags) = fact.get("tags").cloned() {
-                meta.insert("tags".into(), tags);
+            if !should_persist_distilled_memory(&text, &meta, &user_refs, require_user_grounding) {
+                add_skip("semantic.safety_filter", 1);
+                continue;
             }
-            let pref_like = is_response_pref_text(&text, &pref_candidates);
-            if pref_like {
-                bump(&mut skipped, "semantic.response_preference");
-            } else if !should_persist_distilled_memory(
-                &text,
-                &meta,
-                &user_refs,
-                require_user_grounding,
-            ) {
-                bump(&mut skipped, "semantic.safety_filter");
-            } else {
-                write(
-                    "semantic", "project", "daily", text, meta, None, None, None, None, None,
-                )
-                .await?;
-                bump(&mut written, "semantic");
+            let dedupe = content_hash_hex(&[&job.tenant_id, &job.workspace_id, "semantic", &text]);
+            meta.insert("distill_dedupe".into(), json!(dedupe));
+            if !already_written(&backend, job, "semantic", &dedupe).await {
+                backend
+                    .write(WriteRequest {
+                        tenant_id: job.tenant_id.clone(),
+                        workspace_id: job.workspace_id.clone(),
+                        tier: "semantic".into(),
+                        scope: "project".into(),
+                        content: text,
+                        metadata: meta,
+                        target: Some("daily".into()),
+                        conversation_id: None,
+                        task_id: None,
+                        user_id: None,
+                        key: None,
+                        value: None,
+                        subject: None,
+                        relation: None,
+                        obj: None,
+                        state: None,
+                        ttl_s: None,
+                        actor_user_id: Some(job.user_id.clone()),
+                        actor_role: Some("user".into()),
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
             }
+            bump_written("semantic");
         }
     } else if !result.semantic_facts.is_empty() {
-        bump(&mut skipped, "semantic.durable_not_allowed");
+        add_skip(
+            "semantic.durable_not_allowed",
+            result.semantic_facts.len() as i64,
+        );
     }
 
     if allow_durable && store_prefs && !pref_require_confirm {
         for pref in &result.preferences {
             let key = str_field(pref, "key");
             if key.is_empty() {
-                bump(&mut skipped, "preferences.empty_key");
+                add_skip("preferences.empty_key", 1);
                 continue;
             }
             let value = pref.get("value").cloned().unwrap_or(Value::Null);
-            let conf = pref
-                .get("confidence")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
+            let conf = num_field(pref, "confidence");
             if conf < pref_min_conf {
-                bump(&mut skipped, "preferences.low_confidence");
+                add_skip("preferences.low_confidence", 1);
                 continue;
             }
             if !is_safe_preference(&key, &value) {
-                bump(&mut skipped, "preferences.unsafe");
+                add_skip("preferences.unsafe", 1);
                 continue;
             }
-            let candidate = format!("{key}: {}", value.as_str().unwrap_or(""));
+            let val_text = value_text(&value);
             let grounded_direct = should_persist_distilled_memory(
-                &candidate,
+                &format!("{key}: {}", value_text(&value)),
                 pref,
                 &user_refs,
                 require_user_grounding,
             );
-            // Python `_preference_has_user_evidence` fallback: normalized preference keys
-            // (e.g. `answer_style`) are not necessarily present in the user's message, so if
-            // `key: value` fails grounding, retry with `value` alone.
-            let value_text = value
-                .as_str()
-                .map(str::trim)
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    if value.is_null() {
-                        String::new()
-                    } else {
-                        value.to_string()
-                    }
-                });
-            let grounded_value_only = !value_text.is_empty()
+            let grounded_val = !val_text.is_empty()
                 && should_persist_distilled_memory(
-                    &value_text,
+                    &val_text,
                     pref,
                     &user_refs,
                     require_user_grounding,
                 );
-            if !grounded_direct && !grounded_value_only {
-                bump(&mut skipped, "preferences.no_user_evidence");
+            if !grounded_direct && !grounded_val {
+                add_skip("preferences.no_user_evidence", 1);
                 continue;
             }
             let mut meta = Map::new();
-            meta.insert("user_id".into(), Value::String(job.user_id.clone()));
-            meta.insert("key".into(), Value::String(key.clone()));
+            meta.insert("user_id".into(), json!(job.user_id));
+            meta.insert("key".into(), json!(key));
             meta.insert("value".into(), value.clone());
-            meta.insert("confidence".into(), Value::from(conf));
-            meta.insert("source".into(), Value::String("distill".into()));
-            meta.insert(
-                "conversation_id".into(),
-                Value::String(job.conversation_id.clone()),
-            );
-            meta.insert("round_id".into(), Value::from(job.round_id));
-            write(
-                "preferences",
-                "user",
-                "preferences",
-                candidate,
-                meta,
-                Some(key),
-                Some(value),
-                None,
-                None,
-                None,
-            )
-            .await?;
-            bump(&mut written, "preferences");
+            meta.insert("confidence".into(), json!(conf));
+            meta.insert("source".into(), json!("distill"));
+            meta.insert("conversation_id".into(), json!(job.conversation_id));
+            meta.insert("round_id".into(), json!(job.round_id));
+            backend
+                .write(WriteRequest {
+                    tenant_id: job.tenant_id.clone(),
+                    workspace_id: job.workspace_id.clone(),
+                    tier: "preferences".into(),
+                    scope: "user".into(),
+                    content: format!("{key}: {val_text}"),
+                    metadata: meta,
+                    target: Some("preferences".into()),
+                    conversation_id: None,
+                    task_id: None,
+                    user_id: Some(job.user_id.clone()),
+                    key: Some(key.clone()),
+                    value: Some(value),
+                    subject: None,
+                    relation: None,
+                    obj: None,
+                    state: None,
+                    ttl_s: None,
+                    actor_user_id: Some(job.user_id.clone()),
+                    actor_role: Some("user".into()),
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            bump_written("preferences");
         }
+    } else if !result.preferences.is_empty() {
+        if !allow_durable {
+            add_skip(
+                "preferences.durable_not_allowed",
+                result.preferences.len() as i64,
+            );
+        } else if !store_prefs {
+            add_skip("preferences.disabled", result.preferences.len() as i64);
+        } else if pref_require_confirm {
+            add_skip(
+                "preferences.confirmation_required",
+                result.preferences.len() as i64,
+            );
+        }
+    }
+
+    // Optional WM items emitted by a custom provider (`wm` list or stm_summary.wm with task_id).
+    let wm_items: Vec<Map<String, Value>> = result.wm.clone();
+    for wm in wm_items {
+        let task_id = wm.get("task_id").map(value_text).unwrap_or_default();
+        if task_id.is_empty() {
+            add_skip("wm.missing_task_id", 1);
+            continue;
+        }
+        let state = wm
+            .get("state")
+            .cloned()
+            .unwrap_or(Value::Object(Map::new()));
+        let mut meta = Map::new();
+        meta.insert("user_id".into(), json!(job.user_id));
+        meta.insert("task_id".into(), json!(task_id));
+        meta.insert("state".into(), state.clone());
+        meta.insert("source".into(), json!("distill"));
+        let content = state.to_string();
+        backend
+            .write(WriteRequest {
+                tenant_id: job.tenant_id.clone(),
+                workspace_id: job.workspace_id.clone(),
+                tier: "wm".into(),
+                scope: "user".into(),
+                content,
+                metadata: meta,
+                target: Some("wm".into()),
+                conversation_id: None,
+                task_id: Some(task_id),
+                user_id: Some(job.user_id.clone()),
+                key: None,
+                value: None,
+                subject: None,
+                relation: None,
+                obj: None,
+                state: Some(state),
+                ttl_s: wm.get("ttl_s").and_then(|v| v.as_i64()),
+                actor_user_id: Some(job.user_id.clone()),
+                actor_role: Some("user".into()),
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        add_skip("wm.written", 1);
     }
 
     if allow_durable {
@@ -506,66 +777,103 @@ pub async fn store_distilled_memories(
             let relation = str_field(rel, "relation");
             let obj = str_field(rel, "obj");
             if subject.is_empty() || relation.is_empty() || obj.is_empty() {
-                bump(&mut skipped, "graph.incomplete_relation");
+                add_skip("graph.incomplete_relation", 1);
                 continue;
             }
-            let conf = rel
-                .get("confidence")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
+            let conf = num_field(rel, "confidence");
             if conf < graph_min_confidence {
-                bump(&mut skipped, "graph.low_confidence");
+                add_skip("graph.low_confidence", 1);
                 continue;
             }
             if is_user_response_pref_relation(&subject, &relation, &obj, &pref_candidates) {
-                bump(&mut skipped, "graph.response_preference");
+                add_skip("graph.response_preference", 1);
                 continue;
             }
             let rel_text = format!("{subject} -[{relation}]-> {obj}");
             let mut meta = Map::new();
-            meta.insert("subject".into(), Value::String(subject.clone()));
-            meta.insert("relation".into(), Value::String(relation.clone()));
-            meta.insert("obj".into(), Value::String(obj.clone()));
-            meta.insert("source".into(), Value::String("distill".into()));
-            meta.insert(
-                "conversation_id".into(),
-                Value::String(job.conversation_id.clone()),
-            );
-            meta.insert("round_id".into(), Value::from(job.round_id));
+            meta.insert("subject".into(), json!(subject));
+            meta.insert("relation".into(), json!(relation));
+            meta.insert("obj".into(), json!(obj));
+            meta.insert("source".into(), json!("distill"));
+            meta.insert("conversation_id".into(), json!(job.conversation_id));
+            meta.insert("round_id".into(), json!(job.round_id));
             if !should_persist_distilled_memory(
                 &format!("{subject} {obj}"),
                 &meta,
                 &user_refs,
                 require_user_grounding,
             ) {
-                bump(&mut skipped, "graph.safety_filter");
+                add_skip("graph.safety_filter", 1);
                 continue;
             }
-            write(
+            let dedupe = content_hash_hex(&[
+                &job.tenant_id,
+                &job.workspace_id,
                 "graph",
-                "project",
-                "graph",
-                rel_text,
-                meta,
-                None,
-                None,
-                Some(subject),
-                Some(relation),
-                Some(obj),
-            )
-            .await?;
-            bump(&mut written, "graph");
+                &subject,
+                &relation,
+                &obj,
+            ]);
+            meta.insert("distill_dedupe".into(), json!(dedupe));
+            if !already_written(&backend, job, "graph", &dedupe).await {
+                backend
+                    .write(WriteRequest {
+                        tenant_id: job.tenant_id.clone(),
+                        workspace_id: job.workspace_id.clone(),
+                        tier: "graph".into(),
+                        scope: "project".into(),
+                        content: rel_text,
+                        metadata: meta,
+                        target: Some("graph".into()),
+                        conversation_id: None,
+                        task_id: None,
+                        user_id: None,
+                        key: None,
+                        value: None,
+                        subject: Some(subject),
+                        relation: Some(relation),
+                        obj: Some(obj),
+                        state: None,
+                        ttl_s: None,
+                        actor_user_id: Some(job.user_id.clone()),
+                        actor_role: Some("user".into()),
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            }
+            bump_written("graph");
         }
+    } else if !result.kg_relations.is_empty() {
+        add_skip(
+            "graph.durable_not_allowed",
+            result.kg_relations.len() as i64,
+        );
     }
 
-    Ok(serde_json::json!({
+    Ok(json!({
         "job_id": job.job_id,
         "round_id": job.round_id,
         "tenant_id": job.tenant_id,
         "workspace_id": job.workspace_id,
         "conversation_id": job.conversation_id,
         "allow_durable_distill": allow_durable,
-        "written": Value::Object(written),
-        "skipped": Value::Object(skipped),
+        "candidate_counts": {
+            "stm": if result.stm_summary.is_empty() { 0 } else { 1 },
+            "semantic": result.semantic_facts.len(),
+            "preferences": result.preferences.len(),
+            "graph": result.kg_relations.len(),
+        },
+        "written": written,
+        "skipped": Value::Object(skip_counts),
     }))
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
 }

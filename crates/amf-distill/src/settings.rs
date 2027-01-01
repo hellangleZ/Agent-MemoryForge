@@ -164,7 +164,8 @@ impl DistillSettings {
                 }),
             azure_api_version: env_str(
                 "MEMORY_DISTILL_AZURE_OPENAI_API_VERSION",
-                &def.azure_api_version,
+                &std::env::var("AZURE_OPENAI_API_VERSION")
+                    .unwrap_or_else(|_| def.azure_api_version.clone()),
             ),
         }
     }
