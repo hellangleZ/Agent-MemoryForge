@@ -1,5 +1,5 @@
 use amf_sdk::{ChatMessage, MemoryClient, SearchParams, WriteParams};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -200,5 +200,297 @@ async fn sdk_sse_stream_context_and_actor() {
         "{content}"
     );
     assert!(content.contains("fact_a"), "{content}");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn sdk_three_tier_helpers_keep_native_values_and_send_canonical_params() {
+    let ok = "{\"status\":\"success\",\"data\":{}}".to_string();
+    let (url, captured, handle) = spawn_server(vec![
+        (200, "application/json".to_string(), ok.clone()), // store_preference number
+        (200, "application/json".to_string(), ok.clone()), // store_preference string
+        (200, "application/json".to_string(), "{\"status\":\"success\",\"data\":{\"count\":7}}".to_string()), // read_preference
+        (200, "application/json".to_string(), "{\"status\":\"success\",\"data\":[]}".to_string()), // read_stm
+        (200, "application/json".to_string(), ok.clone()), // write_semantic
+        (200, "application/json".to_string(), ok.clone()), // memory_write with supersedes/auto_supersede/data
+        (200, "application/json".to_string(), "{\"status\":\"success\",\"data\":{\"hits\":[]}}".to_string()), // memory_search extended filters
+        (200, "application/json".to_string(), "{\"status\":\"success\",\"data\":{}}".to_string()), // memory_read extended filters
+    ])
+    .await;
+
+    let client = MemoryClient::builder()
+        .with_url(&url)
+        .with_actor("alice", "user")
+        .build()
+        .unwrap();
+
+    client
+        .store_preference("alice", "max_tokens", Value::from(15))
+        .await
+        .unwrap();
+    client
+        .store_preference("alice", "pin", Value::from("123"))
+        .await
+        .unwrap();
+    let pref = client.read_preference("alice", "pin").await.unwrap();
+    assert_eq!(pref["data"]["count"], 7);
+    let stm = client
+        .read_stm("alice", "conv_1", Some(10), Some(5))
+        .await
+        .unwrap();
+    assert_eq!(stm["status"], "success");
+
+    client
+        .write_semantic(
+            "备份保留35天",
+            Some(
+                json!({"occurred_at": "2027-01-01T10:00:00Z", "category": "constraint"})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let mut meta = serde_json::Map::new();
+    meta.insert("source".into(), json!("sdk-test"));
+    client
+        .memory_write(amf_sdk::WriteParams {
+            tier: "semantic".into(),
+            scope: "project".into(),
+            content: "Cluster hosted in eu-west".into(),
+            metadata: Some(meta),
+            data: Some(json!({"text": "Cluster hosted in eu-west", "relationship": {"subject": "prod", "relation": "hosted_in", "object": "eu-west"}})),
+            supersedes: Some(vec!["e_old".into()]),
+            auto_supersede: Some(true),
+            occurred_at: Some(json!("2027-01-01T00:00:00Z")),
+            valid_from: Some(json!("2027-01-01T00:00:00Z")),
+            valid_until: Some(json!("2027-02-01T00:00:00Z")),
+            expires_at: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let mut search = SearchParams::new("hosted");
+    search.as_of = Some(json!("2027-01-01T00:00:00Z"));
+    search.valid_at = Some(json!("2027-01-15T00:00:00Z"));
+    search.entity = Some("prod".into());
+    search.relation = Some("hosted_in".into());
+    client.memory_search(search).await.unwrap();
+
+    let mut read = amf_sdk::ReadParams::new("stm");
+    read.conversation_id = Some("conv_1".into());
+    read.exclude_recent_turns = Some(3);
+    read.as_of = Some(json!("2027-01-01T00:00:00Z"));
+    client.memory_read(read).await.unwrap();
+
+    let rows = captured.lock().unwrap();
+    assert_eq!(rows.len(), 8);
+
+    // 0: number preference stays a JSON number in both top-level `value` and `data.value`.
+    assert_eq!(rows[0].path, "/v1/memory/write");
+    assert_eq!(rows[0].body["tier"], "preferences");
+    assert_eq!(rows[0].body["target"], "preferences");
+    assert_eq!(rows[0].body["value"], 15);
+    assert!(rows[0].body["value"].is_number());
+    assert_eq!(rows[0].body["data"]["value"], 15);
+    assert_eq!(rows[0].body["key"], "max_tokens");
+    assert_eq!(rows[0].body["data"]["key"], "max_tokens");
+    assert_eq!(rows[0].body["user_id"], "alice");
+    // No legacy wm/graph target anywhere.
+    assert_ne!(rows[0].body["target"], "wm");
+    assert_ne!(rows[0].body["target"], "graph");
+
+    // 1: string preference stays a JSON string.
+    assert_eq!(rows[1].body["tier"], "preferences");
+    assert_eq!(rows[1].body["value"], "123");
+    assert!(rows[1].body["value"].is_string());
+    assert_eq!(rows[1].body["data"]["value"], "123");
+
+    // 2: read_preference
+    assert_eq!(rows[2].path, "/v1/memory/read");
+    assert_eq!(rows[2].body["tier"], "preferences");
+    assert_eq!(rows[2].body["key"], "pin");
+    assert_eq!(rows[2].body["user_id"], "alice");
+
+    // 3: read_stm sends exclude_recent_turns and limit; omits unset optional filters.
+    assert_eq!(rows[3].path, "/v1/memory/read");
+    assert_eq!(rows[3].body["tier"], "stm");
+    assert_eq!(rows[3].body["conversation_id"], "conv_1");
+    assert_eq!(rows[3].body["exclude_recent_turns"], 5);
+    assert_eq!(rows[3].body["limit"], 10);
+    assert_eq!(rows[3].body["user_id"], "alice");
+    assert!(rows[3].body.get("as_of").is_none());
+    assert!(rows[3].body.get("valid_at").is_none());
+
+    // 4: write_semantic carries canonical data with text + extras, target daily.
+    assert_eq!(rows[4].path, "/v1/memory/write");
+    assert_eq!(rows[4].body["tier"], "semantic");
+    assert_eq!(rows[4].body["target"], "daily");
+    assert_eq!(rows[4].body["data"]["text"], "备份保留35天");
+    assert_eq!(rows[4].body["data"]["category"], "constraint");
+    assert_eq!(rows[4].body["data"]["occurred_at"], "2027-01-01T10:00:00Z");
+    assert_eq!(rows[4].body["content"], "备份保留35天");
+
+    // 5: extended write params
+    assert_eq!(rows[5].path, "/v1/memory/write");
+    assert_eq!(rows[5].body["data"]["text"], "Cluster hosted in eu-west");
+    assert_eq!(rows[5].body["supersedes"], json!(["e_old"]));
+    assert_eq!(rows[5].body["auto_supersede"], true);
+    assert_eq!(rows[5].body["occurred_at"], "2027-01-01T00:00:00Z");
+    assert_eq!(rows[5].body["valid_from"], "2027-01-01T00:00:00Z");
+    assert_eq!(rows[5].body["valid_until"], "2027-02-01T00:00:00Z");
+    assert!(rows[5].body.get("expires_at").is_none());
+
+    // 6: search extended filters
+    assert_eq!(rows[6].path, "/v1/memory/search");
+    assert_eq!(rows[6].body["as_of"], "2027-01-01T00:00:00Z");
+    assert_eq!(rows[6].body["valid_at"], "2027-01-15T00:00:00Z");
+    assert_eq!(rows[6].body["entity"], "prod");
+    assert_eq!(rows[6].body["relation"], "hosted_in");
+    assert_eq!(rows[6].body["actor_user_id"], "alice");
+
+    // 7: read extended filters
+    assert_eq!(rows[7].path, "/v1/memory/read");
+    assert_eq!(rows[7].body["exclude_recent_turns"], 3);
+    assert_eq!(rows[7].body["as_of"], "2027-01-01T00:00:00Z");
+    assert!(rows[7].body.get("valid_at").is_none());
+    handle.abort();
+}
+
+#[tokio::test]
+async fn sdk_build_context_never_requests_wm_or_graph_and_renders_summary_once() {
+    let prefs = "{\"status\":\"success\",\"data\":{\"zeta\":\"last\",\"alpha\":\"first\",\"count\":15}}";
+    let stm = json!({
+        "status": "success",
+        "data": [
+            {
+                "summary": "stm summary text",
+                "content": "stm summary text",
+                "covers_from_turn": 1,
+                "covers_to_turn": 5
+            },
+            {
+                "final_answer": "legacy final answer text",
+                "content": "legacy final answer text"
+            }
+        ]
+    })
+    .to_string();
+    let hits = "{\"status\":\"success\",\"data\":{\"hits\":[{\"snippet\":\"fact_a\",\"path\":\"semantic/a.md\",\"line\":3}]}}";
+    let (url, captured, handle) = spawn_server(vec![
+        (200, "application/json".to_string(), prefs.to_string()),
+        (200, "application/json".to_string(), stm),
+        (200, "application/json".to_string(), hits.to_string()),
+    ])
+    .await;
+
+    let client = MemoryClient::builder()
+        .with_url(&url)
+        .with_actor("alice", "user")
+        .build()
+        .unwrap();
+
+    let opts = amf_sdk::BuildContextOptions {
+        query: "fact_a".into(),
+        user_id: Some("alice".into()),
+        conversation_id: Some("c1".into()),
+        // Legacy options must be accepted and ignored.
+        include_graph: true,
+        include_wm: true,
+        graph_top_k: Some(9),
+        ..amf_sdk::BuildContextOptions::new("fact_a")
+    };
+    let ctx = client.build_context(opts).await.unwrap();
+    let content = ctx[0]["content"].as_str().unwrap();
+
+    // Preferences sorted deterministically by key.
+    let alpha_idx = content.find("- alpha: first").expect("alpha pref missing");
+    let zeta_idx = content.find("- zeta: last").expect("zeta pref missing");
+    assert!(alpha_idx < zeta_idx, "preferences not sorted: {content}");
+    assert!(content.contains("- count: 15"), "{content}");
+
+    // STM summary rendered exactly once, even though summary and content match.
+    assert_eq!(content.matches("stm summary text").count(), 1, "{content}");
+    assert_eq!(
+        content.matches("legacy final answer text").count(),
+        1,
+        "{content}"
+    );
+
+    // Semantic facts present; no graph/wm sections.
+    assert!(content.contains("## Relevant Semantic Facts"), "{content}");
+    assert!(content.contains("fact_a"), "{content}");
+    assert!(!content.contains("Knowledge Graph"), "{content}");
+    assert!(!content.contains("Working Memory"), "{content}");
+
+    let rows = captured.lock().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows.iter() {
+        let body = format!("{}", row.body);
+        let tiers = row.body.get("tiers").cloned().unwrap_or(Value::Null);
+        if let Some(arr) = tiers.as_array() {
+            for t in arr {
+                let tv = t.as_str().unwrap_or("");
+                assert_ne!(tv, "wm", "wm tier requested: {body}");
+                assert_ne!(tv, "graph", "graph tier requested: {body}");
+            }
+        }
+        assert_ne!(row.body["tier"], "wm", "wm tier requested: {body}");
+        assert_ne!(row.body["tier"], "graph", "graph tier requested: {body}");
+        assert!(!row.path.contains("graph") && !row.path.contains("wm"), "{body}");
+    }
+    let search_tiers: Vec<&str> = rows[2]
+        .body
+        .get("tiers")
+        .and_then(|t| t.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(search_tiers, vec!["semantic"]);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn sdk_legacy_wm_tier_is_passed_through_and_surfaces_server_422() {
+    let (url, captured, handle) = spawn_server(vec![
+        (
+            422,
+            "application/json".to_string(),
+            "{\"detail\":\"Unsupported tier: wm\"}".to_string(),
+        ),
+        (
+            422,
+            "application/json".to_string(),
+            "{\"detail\":\"Unsupported tier: graph\"}".to_string(),
+        ),
+    ])
+    .await;
+    let client = MemoryClient::builder()
+        .with_url(&url)
+        .with_actor("alice", "user")
+        .with_retries(1)
+        .build()
+        .unwrap();
+
+    let err = client
+        .memory_write(WriteParams::new("wm", "user", "state"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), Some(422));
+    let err = client
+        .memory_search(SearchParams {
+            tiers: Some(vec!["graph".into()]),
+            ..SearchParams::new("x")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), Some(422));
+
+    let rows = captured.lock().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].body["tier"], "wm");
+    assert_eq!(rows[1].body["tiers"], json!(["graph"]));
     handle.abort();
 }

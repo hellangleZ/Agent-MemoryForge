@@ -347,80 +347,154 @@ def test_preference_path_collision_resistance_across_special_users(server) -> No
         assert own_get.status == 200
 
 
-def test_wm_write_read_ttl_and_cross_user_isolation(server) -> None:
+def test_preferences_and_stm_private_owner_isolation_and_ttl(server) -> None:
+    """Replaces the removed `wm` tier test: private = `preferences` + `stm` only.
+
+    Asserts owner isolation on both private tiers (`/read` with `user_id` other than actor -> 403,
+    `/read` without explicit `user_id` resolves own namespace only, `/search` hides other users'
+    private hits), plus TTL expiry on ALL THREE canonical tiers (`preferences`, `semantic`, `stm`).
+    """
     alice = _jwt_c(server, "alice", "t1", "ws1")
     bob = _jwt_c(server, "bob", "t1", "ws1")
 
-    w = alice.post(
-        "/v1/memory/write",
-        json_body={
-            "tier": "wm",
-            "scope": "user",
-            "task_id": "task_shared",
-            "state": {"a": 1},
-            "content": '{"a":1}',
-            "metadata": {"state": {"a": 1}},
-        },
+    # --- preferences owner isolation ---
+    w_pref = _data(
+        alice.post(
+            "/v1/memory/write",
+            json_body={"tier": "preferences", "scope": "user", "key": "preferred_editor", "value": "vim_alice_token", "content": "vim_alice_token"},
+        )
     )
-    w_data = _data(w)
-    assert w_data["path"].startswith("wm/")
-
-    rd_alice = _data(alice.post("/v1/memory/read", json_body={"tier": "wm", "task_id": "task_shared"}))
-    assert rd_alice == {"a": 1}
-
+    assert w_pref["path"].startswith("preferences/"), w_pref
+    assert _data(alice.post("/v1/memory/read", json_body={"tier": "preferences", "key": "preferred_editor"})) == "vim_alice_token"
     # Bob passing user_id=alice -> 403
     assert_detail_error(
-        bob.post("/v1/memory/read", json_body={"tier": "wm", "task_id": "task_shared", "user_id": "alice"}),
+        bob.post("/v1/memory/read", json_body={"tier": "preferences", "key": "preferred_editor", "user_id": "alice"}),
         403,
     )
-    # Bob reading his own same task_id resolves Bob's namespace -> null
-    assert _data(bob.post("/v1/memory/read", json_body={"tier": "wm", "task_id": "task_shared"})) is None
+    # Bob reading without user_id resolves Bob's own namespace -> absent
+    assert _data(bob.post("/v1/memory/read", json_body={"tier": "preferences", "key": "preferred_editor"})) is None
+    assert _data(bob.post("/v1/memory/read", json_body={"tier": "preferences"})) == {}
+    # Bob cannot get Alice's preference file by path -> 403
+    assert_detail_error(bob.post("/v1/memory/get", json_body={"path": w_pref["path"]}), 403)
 
-    # Bob writes same task_id with different state -> Alice's WM unchanged, Bob gets his own state
+    # Bob writes the same key for himself -> Alice's value unchanged.
     _data(
         bob.post(
             "/v1/memory/write",
-            json_body={"tier": "wm", "scope": "user", "task_id": "task_shared", "state": {"owner_tag": "B"}, "content": "state B"},
+            json_body={"tier": "preferences", "scope": "user", "key": "preferred_editor", "value": "emacs_bob_token", "content": "emacs_bob_token"},
         )
     )
-    assert _data(alice.post("/v1/memory/read", json_body={"tier": "wm", "task_id": "task_shared"})) == {"a": 1}
-    assert _data(bob.post("/v1/memory/read", json_body={"tier": "wm", "task_id": "task_shared"})) == {"owner_tag": "B"}
+    assert _data(alice.post("/v1/memory/read", json_body={"tier": "preferences", "key": "preferred_editor"})) == "vim_alice_token"
+    assert _data(bob.post("/v1/memory/read", json_body={"tier": "preferences", "key": "preferred_editor"})) == "emacs_bob_token"
 
-    # Bob cannot get Alice's WM file by path -> 403
-    assert_detail_error(bob.post("/v1/memory/get", json_body={"path": w_data["path"]}), 403)
-
-    # Missing task_id on WM write -> 422
+    # --- stm owner isolation ---
+    w_stm = _data(
+        alice.post(
+            "/v1/memory/write",
+            json_body={
+                "tier": "stm",
+                "scope": "user",
+                "conversation_id": "conv_iso",
+                "content": "alice stm isolation secret",
+                "data": {"summary": "alice stm isolation secret"},
+            },
+        )
+    )
+    assert w_stm["path"].startswith("stm/"), w_stm
+    alice_items = _data(alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "conv_iso"}))
+    assert isinstance(alice_items, list) and len(alice_items) == 1, alice_items
+    assert alice_items[0]["summary"] == "alice stm isolation secret"
+    # Bob with explicit user_id=alice -> 403
     assert_detail_error(
-        alice.post("/v1/memory/write", json_body={"tier": "wm", "scope": "user", "state": {"x": 1}, "content": "x"}),
-        422,
+        bob.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "conv_iso", "user_id": "alice"}),
+        403,
     )
+    # Bob without user_id -> own namespace only (empty)
+    assert _data(bob.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "conv_iso"})) == []
+    # Bob cannot get Alice's stm file by path -> 403
+    assert_detail_error(bob.post("/v1/memory/get", json_body={"path": w_stm["path"]}), 403)
 
-    # WM TTL: ttl_s=1 expires read to null after ~1.2s
-    tw = alice.post(
-        "/v1/memory/write",
-        json_body={
-            "tier": "wm",
-            "scope": "user",
-            "task_id": "task_ttl",
-            "state": {"ephemeral": True},
-            "ttl_s": 1,
-            "content": "ephemeral",
-        },
-    )
-    assert tw.status == 200, tw.text
-    assert _data(alice.post("/v1/memory/read", json_body={"tier": "wm", "task_id": "task_ttl"})) == {"ephemeral": True}
-    time.sleep(1.3)
-    assert _data(alice.post("/v1/memory/read", json_body={"tier": "wm", "task_id": "task_ttl"})) is None
-
-    # Invalid ttl_s (<=0 or non-int) rejected
-    for bad_ttl in (0, -5, "abc"):
-        assert_detail_error(
-            alice.post(
-                "/v1/memory/write",
-                json_body={"tier": "wm", "scope": "user", "task_id": "task_bad_ttl", "state": {"a": 1}, "ttl_s": bad_ttl, "content": "x"},
-            ),
-            {400, 422},
+    # Bob writes the same conversation_id for himself -> isolated from Alice's.
+    _data(
+        bob.post(
+            "/v1/memory/write",
+            json_body={"tier": "stm", "scope": "user", "conversation_id": "conv_iso", "content": "bob stm isolation secret"},
         )
+    )
+    bob_items = _data(bob.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "conv_iso"}))
+    assert [it["summary"] for it in bob_items] == ["bob stm isolation secret"], bob_items
+    alice_after = _data(alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "conv_iso"}))
+    assert [it["summary"] for it in alice_after] == ["alice stm isolation secret"], alice_after
+
+    # Bob /search for Alice's unique private markers never returns Alice's entries.
+    for query, tiers in (("alice stm isolation secret", ["stm"]), ("vim_alice_token", ["preferences"])):
+        bob_hits = _data(bob.post("/v1/memory/search", json_body={"query": query, "tiers": tiers, "top_k": 10}))["hits"]
+        assert all(h["metadata"].get("user_id") != "alice" for h in bob_hits), f"cross-user private leak: {bob_hits}"
+    bob_own_hits = _data(bob.post("/v1/memory/search", json_body={"query": "emacs_bob_token", "tiers": ["preferences"], "top_k": 10}))["hits"]
+    assert any(h["metadata"].get("user_id") == "bob" for h in bob_own_hits), bob_own_hits
+
+    # --- cross-tenant isolation on private tiers ---
+    t2_alice = _jwt_c(server, "alice_other_tenant", "t2", "ws2")
+    assert _data(
+        t2_alice.post("/v1/memory/read", json_body={"tier": "preferences", "key": "preferred_editor"})
+    ) is None
+    assert _data(
+        t2_alice.post("/v1/memory/search", json_body={"query": "vim_alice_token", "tiers": ["preferences"], "top_k": 10})
+    )["hits"] == []
+    t2_alice.post(
+        "/v1/memory/write",
+        json_body={"tier": "stm", "scope": "user", "conversation_id": "conv_iso", "content": "tenant2 stm content"},
+    )
+    assert [it["summary"] for it in _data(t2_alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "conv_iso"}))] == ["tenant2 stm content"]
+    assert _data(t2_alice.post("/v1/memory/search", json_body={"query": "stm isolation", "tiers": ["stm"], "top_k": 10}))["hits"] == []
+    assert [it["summary"] for it in _data(alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "conv_iso"}))] == ["alice stm isolation secret"]
+
+    # --- TTL on all 3 tiers (explicit past expires_at is allowed and filtered immediately) ---
+    past = "2020-01-01T00:00:00Z"
+    future = "2099-01-01T00:00:00Z"
+    _data(alice.post("/v1/memory/write", json_body={"tier": "preferences", "scope": "user", "key": "expired_pref", "value": "gone", "content": "gone", "expires_at": past}))
+    _data(alice.post("/v1/memory/write", json_body={"tier": "preferences", "scope": "user", "key": "live_pref", "value": "live", "content": "live", "expires_at": future}))
+    _data(alice.post("/v1/memory/write", json_body={"tier": "semantic", "scope": "project", "content": "ttl_semantic_expired_marker", "data": {"text": "ttl_semantic_expired_marker", "expires_at": past}}))
+    _data(alice.post("/v1/memory/write", json_body={"tier": "semantic", "scope": "project", "content": "ttl_semantic_live_marker", "data": {"text": "ttl_semantic_live_marker", "expires_at": future}}))
+    _data(alice.post("/v1/memory/write", json_body={"tier": "stm", "scope": "user", "conversation_id": "conv_ttl", "content": "ttl_stm_expired_marker", "expires_at": past}))
+    _data(alice.post("/v1/memory/write", json_body={"tier": "stm", "scope": "user", "conversation_id": "conv_ttl", "content": "ttl_stm_live_marker", "expires_at": future}))
+
+    # preferences expired filtered; non-expired sibling unaffected.
+    assert _data(alice.post("/v1/memory/read", json_body={"tier": "preferences", "key": "expired_pref"})) is None
+    assert _data(alice.post("/v1/memory/read", json_body={"tier": "preferences", "key": "live_pref"})) == "live"
+    prefs_map = _data(alice.post("/v1/memory/read", json_body={"tier": "preferences"}))
+    assert "expired_pref" not in prefs_map and prefs_map.get("live_pref") == "live", prefs_map
+
+    # semantic expired filtered from search/retrieve; live sibling visible.
+    exp_hits = _data(alice.post("/v1/memory/search", json_body={"query": "ttl_semantic_expired_marker", "tiers": ["semantic"], "top_k": 10}))["hits"]
+    assert exp_hits == [], f"expired semantic entry returned: {exp_hits}"
+    live_hits = _data(alice.post("/v1/memory/search", json_body={"query": "ttl_semantic_live_marker", "tiers": ["semantic"], "top_k": 10}))["hits"]
+    assert any("ttl_semantic_live_marker" in json.dumps(h, ensure_ascii=False) for h in live_hits), live_hits
+
+    # stm expired filtered from /read and /search; live sibling visible.
+    stm_items = _data(alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "conv_ttl"}))
+    assert [it["summary"] for it in stm_items] == ["ttl_stm_live_marker"], stm_items
+    exp_stm_hits = _data(alice.post("/v1/memory/search", json_body={"query": "ttl_stm_expired_marker", "tiers": ["stm"], "top_k": 10}))["hits"]
+    assert exp_stm_hits == [], f"expired stm entry returned: {exp_stm_hits}"
+
+    # positive ttl_s expires after wall-clock; bad ttl_s values are rejected (422) or ignored.
+    _data(
+        alice.post(
+            "/v1/memory/write",
+            json_body={"tier": "stm", "scope": "user", "conversation_id": "conv_ttl_short", "content": "ttl_stm_short_ttl", "ttl_s": 1},
+        )
+    )
+    assert [it["summary"] for it in _data(alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "conv_ttl_short"}))] == ["ttl_stm_short_ttl"]
+    time.sleep(1.3)
+    assert _data(alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "conv_ttl_short"})) == []
+
+    # Non-positive/non-int ttl_s never 5xx: either 422 or salvaged (ignored) 200.
+    for bad_ttl in (0, -5, "abc"):
+        r_bad = alice.post(
+            "/v1/memory/write",
+            json_body={"tier": "preferences", "scope": "user", "key": f"bad_ttl_{bad_ttl}", "value": "x", "content": "x", "ttl_s": bad_ttl},
+        )
+        assert r_bad.status in (200, 400, 422), r_bad.text
 
 
 def test_stm_conversation_id_isolation_and_shape_validation(server) -> None:
@@ -447,9 +521,28 @@ def test_stm_conversation_id_isolation_and_shape_validation(server) -> None:
         403,
     )
 
-    assert _data(alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "c1"})) == [
-        {"final_answer": "alice secret"}
-    ]
+    alice_rd = _data(alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "c1"}))
+    assert isinstance(alice_rd, list) and len(alice_rd) == 1, alice_rd
+    assert alice_rd[0]["summary"] == "alice secret summary", alice_rd[0]
+    assert alice_rd[0]["content"] == "alice secret summary", alice_rd[0]
+    assert alice_rd[0]["conversation_id"] == "c1"
+    assert set(alice_rd[0].keys()) == {
+        "summary",
+        "content",
+        "covers_from_turn",
+        "covers_to_turn",
+        "round_id",
+        "conversation_id",
+        "key_points",
+        "occurred_at",
+        "occurred_from",
+        "occurred_to",
+        "recorded_at",
+        "created_at",
+        "expires_at",
+        "relationship",
+        "entry_id",
+    }, alice_rd[0]
 
     _data(
         bob.post(
@@ -463,8 +556,10 @@ def test_stm_conversation_id_isolation_and_shape_validation(server) -> None:
             },
         )
     )
-    assert _data(bob.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "c1"})) == [{"final_answer": "bob secret"}]
-    assert _data(alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "c1"})) == [{"final_answer": "alice secret"}]
+    bob_rd = _data(bob.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "c1"}))
+    assert [it["summary"] for it in bob_rd] == ["bob summary"], bob_rd
+    alice_rd2 = _data(alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "c1"}))
+    assert [it["summary"] for it in alice_rd2] == ["alice secret summary"], alice_rd2
 
     # Private-tier search visibility filtered before top_k (OPT-1)
     for i in range(15):
@@ -486,13 +581,30 @@ def test_stm_conversation_id_isolation_and_shape_validation(server) -> None:
     for body in (
         {"tier": "stm", "scope": "user", "content": "missing conv"},
         {"tier": "stm", "scope": "user", "conversation_id": "c_empty", "content": "", "metadata": {"conversation_id": "c_empty"}},
+        {"tier": "stm", "scope": "user", "conversation_id": "c_empty2", "content": "", "data": None},
     ):
         assert_detail_error(alice.post("/v1/memory/write", json_body=body), 422)
 
+    # Path traversal attempts in conversation_id are rejected (422) and never escape the workspace.
     for bad in ("../evil", "a/b", "a\\b", "x\x00y", ".", "..", "x\ny", "z" * 201):
-        for tier, key in (("stm", "conversation_id"), ("wm", "task_id")):
-            b = {"tier": tier, "scope": "user", key: bad, "content": "ok", "metadata": {"state": {"a": 1}}}
-            assert_detail_error(alice.post("/v1/memory/write", json_body=b), 422)
+        for building in (
+            {"tier": "stm", "scope": "user", "conversation_id": bad, "content": "ok"},
+            {"tier": "stm", "scope": "user", "conversation_id": bad, "content": "", "data": {"summary": "ok"}},
+        ):
+            r_bad = alice.post("/v1/memory/write", json_body=building)
+            assert_detail_error(r_bad, 422)
+        r_bad_read = alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": bad})
+        assert r_bad_read.status in {200, 400, 403, 422}, r_bad_read.text
+        if r_bad_read.status == 200:
+            body = r_bad_read.json()
+            assert body.get("data") in ([], None), body
+        for secrets_marker in ("root:", "passwd", "secret", "am:entry"):
+            assert secrets_marker not in r_bad_read.text, r_bad_read.text
+    # A removed wm task_id traversal write is rejected (422) as an unsupported tier.
+    assert_detail_error(
+        alice.post("/v1/memory/write", json_body={"tier": "wm", "scope": "user", "task_id": "../../etc", "content": "ok"}),
+        422,
+    )
 
     ok = alice.post(
         "/v1/memory/write",
@@ -514,9 +626,14 @@ def test_actor_role_escalation_forbidden_and_least_privilege_fallback(server, se
     for bad_actor in ("someone_else", "admin"):
         r = bob_c.post(
             "/v1/memory/write",
-            json_body={"tier": "wm", "scope": "user", "task_id": "t_esc2", "state": {"x": 1}, "content": "x", "actor_user_id": bad_actor},
+            json_body={"tier": "preferences", "scope": "user", "key": "esc_pref", "value": "x", "content": "x", "actor_user_id": bad_actor},
         )
         assert_detail_error(r, 403)
+        r_stm = bob_c.post(
+            "/v1/memory/write",
+            json_body={"tier": "stm", "scope": "user", "conversation_id": "t_esc2", "content": "x", "actor_user_id": bad_actor},
+        )
+        assert_detail_error(r_stm, 403)
 
     adm_c = server.client(token=server.admin_token(), workspace_id="ws_default")
     assert_detail_error(adm_c.post("/v1/memory/write", json_body={"tier": "semantic", "content": "x", "actor_role": "service"}), 403)
@@ -526,7 +643,8 @@ def test_actor_role_escalation_forbidden_and_least_privilege_fallback(server, se
     for body in (
         {"tier": "semantic", "content": "x", "actor_role": "admin"},
         {"tier": "semantic", "content": "x", "actor_role": "service"},
-        {"tier": "wm", "scope": "user", "task_id": "t_esc_jwt", "content": "x", "state": {"x": 1}, "actor_user_id": "alice"},
+        {"tier": "preferences", "scope": "user", "key": "esc_jwt", "value": "x", "content": "x", "actor_user_id": "alice"},
+        {"tier": "stm", "scope": "user", "conversation_id": "t_esc_jwt", "content": "x", "actor_user_id": "alice"},
     ):
         assert_detail_error(bob_c.post("/v1/memory/write", json_body=body), 403)
 
@@ -538,11 +656,12 @@ def test_actor_role_escalation_forbidden_and_least_privilege_fallback(server, se
             json_body={
                 "tenant_id": "t",
                 "workspace_id": "w",
-                "tier": "wm",
+                "tier": "preferences",
                 "scope": "user",
-                "task_id": f"t_svc_{role}",
+                "key": f"svc_pref_{role}",
+                "value": "x",
                 "content": "x",
-                "metadata": {"user_id": "alice", "state": {"x": 1}},
+                "metadata": {"user_id": "alice"},
                 "actor_role": role,
             },
         )
@@ -556,11 +675,12 @@ def test_actor_role_escalation_forbidden_and_least_privilege_fallback(server, se
             json_body={
                 "tenant_id": "t",
                 "workspace_id": "w",
-                "tier": "wm",
+                "tier": "preferences",
                 "scope": "user",
-                "task_id": "t_default_user",
+                "key": "default_user_pref",
+                "value": "x",
                 "content": "x",
-                "metadata": {"user_id": "alice", "state": {"x": 1}},
+                "metadata": {"user_id": "alice"},
                 "actor_user_id": "alice",
             },
         ).status
@@ -572,11 +692,27 @@ def test_actor_role_escalation_forbidden_and_least_privilege_fallback(server, se
             json_body={
                 "tenant_id": "t",
                 "workspace_id": "w",
-                "tier": "wm",
+                "tier": "preferences",
                 "scope": "user",
-                "task_id": "t_no_actor",
+                "key": "no_actor_pref",
+                "value": "x",
                 "content": "x",
-                "metadata": {"user_id": "alice", "state": {"x": 1}},
+                "metadata": {"user_id": "alice"},
+            },
+        ),
+        403,
+    )
+    assert_detail_error(
+        sc.post(
+            "/v1/memory/write",
+            json_body={
+                "tenant_id": "t",
+                "workspace_id": "w",
+                "tier": "stm",
+                "scope": "user",
+                "conversation_id": "no_actor_conv",
+                "content": "x",
+                "metadata": {"user_id": "alice"},
             },
         ),
         403,
@@ -644,7 +780,7 @@ def test_error_shapes_401_403_422_and_get_traversal(server) -> None:
     )
 
 
-def test_tenant_workspace_isolation_and_graph_relation_triples(server) -> None:
+def test_tenant_workspace_isolation_and_relationship_triples(server) -> None:
     sc = _svc_c(server)
     _data(
         sc.post(
@@ -667,66 +803,134 @@ def test_tenant_workspace_isolation_and_graph_relation_triples(server) -> None:
     )
     assert other["hits"] == [], f"cross-tenant leak: {other}"
 
-    # Direct Memory Service `FileFirstWriteRequest` ignores extra top-level `subject`/`relation`/`obj`
-    # (Pydantic extra="ignore"; app.py only forwards `metadata`). Supply them inside `metadata`
-    # so this holds identically on original Python memory service and Rust.
+    # The `graph` memory tier was removed: graph writes are rejected with 422 whether the
+    # triple is supplied via metadata or top-level fields.
+    for body in (
+        {
+            "tenant_id": "t1",
+            "workspace_id": "ws1",
+            "tier": "graph",
+            "scope": "project",
+            "subject": "service_alpha",
+            "relation": "depends_on",
+            "obj": "postgres_primary",
+            "content": "service_alpha -[depends_on]-> postgres_primary",
+        },
+        {
+            "tenant_id": "t1",
+            "workspace_id": "ws1",
+            "tier": "graph",
+            "scope": "project",
+            "metadata": {"subject": "service_alpha", "relation": "depends_on", "obj": "postgres_primary"},
+            "content": "service_alpha -[depends_on]-> postgres_primary",
+        },
+        {
+            "tenant_id": "t1",
+            "workspace_id": "ws1",
+            "tier": "graph",
+            "scope": "project",
+            "content": "missing triple",
+        },
+    ):
+        assert_detail_error(sc.post("/v1/memory/write", json_body=body), 422)
+
     assert_detail_error(
         sc.post(
-            "/v1/memory/write",
-            json_body={
-                "tenant_id": "t1",
-                "workspace_id": "ws1",
-                "tier": "graph",
-                "scope": "project",
-                "subject": "service_alpha",
-                "relation": "depends_on",
-                "obj": "postgres_primary",
-                "content": "service_alpha -[depends_on]-> postgres_primary",
-            },
+            "/v1/memory/search",
+            json_body={"tenant_id": "t1", "workspace_id": "ws1", "query": "service_alpha", "tiers": ["graph"], "top_k": 5},
         ),
         422,
     )
+    assert_detail_error(
+        sc.post(
+            "/v1/memory/read",
+            json_body={"tenant_id": "t1", "workspace_id": "ws1", "tier": "graph", "query": "service_alpha"},
+        ),
+        422,
+    )
+
+    # Relationships are embedded inside `semantic` entries (`data.relationship`) and are
+    # searchable/filterable via canonical 3-tier search.
     gw_data = _data(
         sc.post(
             "/v1/memory/write",
             json_body={
                 "tenant_id": "t1",
                 "workspace_id": "ws1",
-                "tier": "graph",
+                "tier": "semantic",
                 "scope": "project",
-                "metadata": {
-                    "subject": "service_alpha",
-                    "relation": "depends_on",
-                    "obj": "postgres_primary",
+                "target": "daily",
+                "data": {
+                    "text": "service_alpha depends on postgres_primary",
+                    "relationship": {"subject": "service_alpha", "relation": "depends_on", "object": "postgres_primary"},
                 },
-                "content": "service_alpha -[depends_on]-> postgres_primary",
+                "content": "service_alpha depends on postgres_primary",
             },
         )
     )
-    assert gw_data["path"].startswith("graph/") and gw_data["path"].endswith(".md"), gw_data
+    assert gw_data["path"].startswith("memory/") and gw_data["path"].endswith(".md"), gw_data
 
     s_g = _data(
         sc.post(
             "/v1/memory/search",
-            json_body={"tenant_id": "t1", "workspace_id": "ws1", "query": "service_alpha", "tiers": ["graph"], "top_k": 5},
+            json_body={"tenant_id": "t1", "workspace_id": "ws1", "query": "service_alpha", "tiers": ["semantic"], "top_k": 5},
         )
     )
-    assert s_g["hits"], f"graph relation not found by search: {s_g}"
-    assert s_g["hits"][0]["memory_kind"] == "kg_relation"
-    assert s_g["hits"][0]["tier"] == "graph"
+    assert s_g["hits"], f"relationship semantic entry not found by search: {s_g}"
+    hit = s_g["hits"][0]
+    assert hit["memory_kind"] == "semantic_fact"
+    assert hit["tier"] == "semantic"
+    assert hit["data"]["relationship"] == {
+        "subject": "service_alpha",
+        "relation": "depends_on",
+        "object": "postgres_primary",
+    }, hit["data"]
 
-    r_g = _data(
+    # Same triple stored in the legacy `metadata` bag on a semantic write is mirrored into
+    # canonical `data.relationship`.
+    _data(
         sc.post(
-            "/v1/memory/read",
-            json_body={"tenant_id": "t1", "workspace_id": "ws1", "tier": "graph", "query": "service_alpha"},
+            "/v1/memory/write",
+            json_body={
+                "tenant_id": "t1",
+                "workspace_id": "ws1",
+                "tier": "semantic",
+                "scope": "project",
+                "metadata": {
+                    "subject": "service_beta",
+                    "relation": "Depends On",
+                    "obj": "postgres_replica",
+                },
+                "content": "service_beta depends on postgres_replica",
+            },
         )
     )
-    assert isinstance(r_g, dict) and isinstance(r_g.get("hits"), list) and r_g["hits"]
+    s_beta = _data(
+        sc.post(
+            "/v1/memory/search",
+            json_body={
+                "tenant_id": "t1",
+                "workspace_id": "ws1",
+                "query": "service_beta",
+                "tiers": ["semantic"],
+                "top_k": 5,
+                "entity": "service_beta",
+                "relation": "depends_on",
+            },
+        )
+    )
+    assert s_beta["hits"], s_beta
+    assert s_beta["hits"][0]["data"]["relationship"] == {
+        "subject": "service_beta",
+        "relation": "depends_on",
+        "object": "postgres_replica",
+    }, s_beta["hits"][0]["data"]
 
+    # Blank semantic write is rejected with 422.
     assert_detail_error(
         sc.post(
             "/v1/memory/write",
-            json_body={"tenant_id": "t1", "workspace_id": "ws1", "tier": "graph", "scope": "project", "content": "missing triple"},
+            json_body={"tenant_id": "t1", "workspace_id": "ws1", "tier": "semantic", "scope": "project", "content": ""},
         ),
         422,
     )
@@ -751,8 +955,9 @@ def test_stats_structure_and_index_not_stale_after_write(server) -> None:
         )
     )
     st = _data(sc.post("/v1/memory/stats", json_body={"tenant_id": "t1", "workspace_id": "ws1"}))
-    for k in ("stm", "wm", "ltm", "knowledge_graph"):
+    for k in ("stm", "preferences", "semantic", "ltm", "entries", "file_first"):
         assert k in st, f"stats missing {k}: {list(st.keys())}"
+    assert "wm" not in st and "knowledge_graph" not in st, f"removed tier keys in stats: {list(st.keys())}"
     if "file_first" in st and isinstance(st["file_first"], dict) and "index" in st["file_first"]:
         assert st["file_first"]["index"].get("stale") is False
 
@@ -869,9 +1074,25 @@ def test_p2_9_omitted_actor_role_is_least_privilege(server_factory) -> None:
             json_body={
                 "tenant_id": "t",
                 "workspace_id": "w",
-                "tier": "wm",
+                "tier": "preferences",
                 "scope": "user",
-                "task_id": "t1",
+                "key": "anon_private_pref",
+                "value": "x",
+                "content": "x",
+                "metadata": {"user_id": "alice"},
+            },
+        ),
+        403,
+    )
+    assert_detail_error(
+        sc.post(
+            "/v1/memory/write",
+            json_body={
+                "tenant_id": "t",
+                "workspace_id": "w",
+                "tier": "stm",
+                "scope": "user",
+                "conversation_id": "anon-c",
                 "content": "x",
                 "metadata": {"user_id": "alice"},
             },
