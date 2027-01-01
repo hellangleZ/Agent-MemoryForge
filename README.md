@@ -1193,3 +1193,27 @@ Agent-MemoryForge is designed as a memory layer that can be embedded into real
 agent platforms, not as a toy chat demo. The reference runtime and portal exist
 to validate and operate the memory product. The stable integration contract is
 the Gateway memory API plus the official Python SDK.
+
+## Multi-Tenant Isolation & BY_RAG Field Interoperability
+
+- **Isolation model**: AMF scopes memory by `(tenant_id, workspace_id)` and isolates private tiers (`preferences`, `stm`, `wm`) per `actor_user_id` (with `metadata.user_id` as the stored owner). JWT callers always derive `tenant_id`, `workspace_id` (`x-workspace-id` header or claim), `actor_user_id` (`sub`), and `actor_role` (DB role: `admin` or `user`) server-side — client body fields cannot spoof them. Tenant/workspace/group boundaries are `tenant_id` (workspaces are sub-spaces); `group_id` is not a separate storage key.
+- **Service-key callers** (internal trusted services, e.g. `amf-distill-worker`): `actor_user_id` and `actor_role` are passed explicitly in the body; omitting `actor_user_id` stays fail-closed (`actor_role` defaults to `"user"`), and `byrag` profile forwards explicit tenant allow-list `403` responses without fail-open fallback.
+- **BY_RAG `byrag-mem` backend (`profile=byrag`)**:
+  - Sends `x-agent-memory-service-key` header only (never end-user JWTs) and `actor_user_id`/`actor_role` in JSON bodies to `/v1/memory/{write,search,read,get,delete,stats,retrieve,index/rebuild}` plus `/v1/memory/status`. Document RAG (`byrag-rag` `/api/query` or `/api/retrieve`) is **not** called by the memory backend.
+  - Caller-supplied `metadata.id` is never forwarded as upstream `entry_id` (preventing cross-user row overwrite and cross-tenant Qdrant vector point ID collisions); a fresh UUID is assigned upstream and the original value is preserved in `metadata.client_id`.
+  - Responses are normalized for cross-profile compatibility: `stats` includes `stm`/`wm`/`ltm`/`knowledge_graph`, `delete` returns boolean `deleted` (plus `deleted_count`), `retrieve` reports `backend_calls: 1` for the single batch HTTP call, and upstream `message` error envelopes surface as readable `detail` strings. Private `read` by `key` with no match returns `null` (unkeyed returns `{}`).
+  - Current `byrag-mem` (`validate_path_part`) rejects `.` in `actor_user_id` / `tenant_id` / `workspace_id` (e.g. email IDs) with `422 Invalid actor_user_id`; AMF surfaces this cleanly (`422`) rather than silently dropping data.
+
+### Opt-in BY_RAG document-RAG fanout (off by default)
+
+AMF can optionally fuse document evidence from `byrag-rag` `/api/retrieve` (retrieval only — **never** `/api/query`, zero LLM calls) into `/v1/memory/context` and `/v1/memory/retrieve` responses under a separate `data.documents` field, leaving all existing memory fields unchanged:
+
+| Env var | Default | Description |
+|---|---|---|
+| `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED` | `false` | Must be explicitly truthy (`1`/`true`) to enable. |
+| `AGENT_MEMORY_BYRAG_DOCS_URL` | unset | Base URL of `byrag-rag` (e.g. `http://byrag-api:8000`), **not** `byrag-mem`. |
+| `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` | unset | Sent as `X-Byrag-Tenant-Key` header (never logged or exposed in `Debug`). |
+| `AGENT_MEMORY_BYRAG_DOCS_TIMEOUT_MS` | `2000` | Per-request timeout budget (clamped 100–15000 ms). |
+| `AGENT_MEMORY_BYRAG_DOCS_TOP_K` | `5` | `top_k` sent to `/api/retrieve` (1–20). |
+
+AMF sends `X-Tenant-Id`, `X-Workspace-Id` and `X-Actor-User-Id` from the **authenticated principal** for JWT callers (body overrides are ignored). If `byrag-rag` is unreachable, times out, returns non-2xx (e.g. empty tenant corpus `400` or `401`/`403`), AMF still returns its normal memory response with `documents: {"ok": false, "degraded": true, "reason": ...}` and never falls back to another tenant.

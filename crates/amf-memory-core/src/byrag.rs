@@ -247,20 +247,7 @@ impl ByragHttpBackend {
                         return Ok(extract_data(&val));
                     }
                     let text = resp.text().await.unwrap_or_default();
-                    let detail = serde_json::from_str::<Value>(&text)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("detail")
-                                .and_then(|d| d.as_str())
-                                .map(|s| s.to_string())
-                        })
-                        .unwrap_or_else(|| {
-                            if text.is_empty() {
-                                format!("BY_RAG HTTP {status}")
-                            } else {
-                                text.chars().take(300).collect()
-                            }
-                        });
+                    let detail = extract_error_detail(&text, status.as_u16());
                     let err = BackendError::new(status.as_u16(), detail);
                     let retryable = status == StatusCode::TOO_MANY_REQUESTS
                         || status == StatusCode::BAD_GATEWAY
@@ -293,6 +280,120 @@ impl ByragHttpBackend {
         }
         Err(last_err.unwrap_or_else(|| BackendError::unavailable("BY_RAG request failed")))
     }
+}
+
+/// Extract a human-readable `detail` string from upstream BY_RAG error bodies.
+/// Supports FastAPI `{"detail": "..."}` (string or structured) and BY_RAG memory's
+/// `{"status":"error","message":"...","code":...}` envelope.
+fn extract_error_detail(text: &str, http_status: u16) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(text) {
+        if let Some(d) = val.get("detail") {
+            if !d.is_null() {
+                return d
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| d.to_string());
+            }
+        }
+        if let Some(m) = val.get("message").and_then(Value::as_str) {
+            if !m.trim().is_empty() {
+                return m.to_string();
+            }
+        }
+    }
+    if text.is_empty() {
+        format!("BY_RAG HTTP {http_status}")
+    } else {
+        text.chars().take(300).collect()
+    }
+}
+
+/// Keep caller identities verbatim on outbound requests. Trimming only (we never rewrite
+/// `user_id`/`actor_user_id` to a different namespace, so AMF, byrag-mem and BY_RAG doc
+/// projection (`X-Tenant-Id`/`X-Workspace-Id`/`X-Actor-User-Id`) all share the exact same
+/// identity strings). Also ensure non-empty scope fields are present.
+fn encode_request_identities(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    for key in ["tenant_id", "workspace_id"] {
+        if let Some(Value::String(s)) = obj.get(key) {
+            let t = s.trim().to_string();
+            if &t != s {
+                obj.insert(key.to_string(), Value::String(t));
+            }
+        }
+    }
+}
+
+/// Response normalization hook: upstream preserves original identity strings verbatim.
+fn decode_response_identities(_val: &mut Value) {}
+/// Prevent cross-user / cross-tenant `entry_id` hijack and Qdrant point collisions on
+/// upstream BY_RAG memory: BY_RAG uses `metadata.id` verbatim as its global `entry_id`
+/// (`entries.entry_id UNIQUE` + Qdrant `point_id = UUIDv5(entry_id)`), so a caller-supplied
+/// `metadata.id` lets one tenant/user overwrite another's row or vector point.
+/// Upstream always receives a fresh UUID; the caller's original `metadata.id` (if any)
+/// is preserved in `metadata.client_id` and returned as `client_id` by callers that care.
+fn isolate_upstream_entry_id(meta: &mut serde_json::Map<String, Value>) {
+    let custom = meta
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let uuid_hex = uuid::Uuid::new_v4().simple().to_string();
+    meta.insert("id".into(), Value::String(uuid_hex));
+    if let Some(orig) = custom {
+        if orig.len() <= 256 {
+            meta.entry("client_id".to_string())
+                .or_insert_with(|| Value::String(orig));
+        }
+    }
+}
+
+/// Normalize upstream stats payload to include AMF's canonical stats keys while
+/// preserving upstream native fields (`entries`, `by_tier`, ...).
+fn normalize_upstream_stats(data: Value, file_root: &str) -> Value {
+    let Some(mut obj) = data.as_object().cloned() else {
+        return data;
+    };
+    let by_tier = obj.get("by_tier").and_then(Value::as_object).cloned();
+    let count_of = |key: &str| -> i64 {
+        by_tier
+            .as_ref()
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    };
+    let files = obj.get("files").and_then(Value::as_i64).unwrap_or(0);
+    if !obj.get("stm").is_some_and(|v| v.is_object()) {
+        obj.insert(
+            "stm".into(),
+            json!({"count": count_of("stm"), "size_bytes": 0}),
+        );
+    }
+    if !obj.get("wm").is_some_and(|v| v.is_object()) {
+        obj.insert(
+            "wm".into(),
+            json!({"count": count_of("wm"), "size_bytes": 0}),
+        );
+    }
+    if !obj.get("ltm").is_some_and(|v| v.is_object()) {
+        let ltm_count = count_of("preferences") + count_of("semantic");
+        obj.insert("ltm".into(), json!({"count": ltm_count, "size_bytes": 0}));
+    }
+    if !obj.get("knowledge_graph").is_some_and(|v| v.is_object()) {
+        let edges = count_of("graph");
+        obj.insert(
+            "knowledge_graph".into(),
+            json!({"nodes": 0, "edges": edges, "size_bytes": 0}),
+        );
+    }
+    obj.entry("graph_enabled".to_string())
+        .or_insert_with(|| json!(""));
+    obj.entry("file_first".to_string())
+        .or_insert_with(|| json!({"files": files, "size_bytes": 0, "root": file_root}));
+    Value::Object(obj)
 }
 
 fn extract_data(val: &Value) -> Value {
@@ -396,21 +497,37 @@ impl MemoryBackend for ByragHttpBackend {
 
     async fn write(&self, req: WriteRequest) -> Result<Value, BackendError> {
         require_scope(&req.tenant_id, &req.workspace_id)?;
-        let body = serde_json::to_value(req)?;
+        let mut body = serde_json::to_value(req)?;
+        if let Some(obj) = body.as_object_mut() {
+            let mut meta = obj
+                .get("metadata")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            isolate_upstream_entry_id(&mut meta);
+            obj.insert("metadata".into(), Value::Object(meta));
+        }
+        encode_request_identities(&mut body);
         self.request_json(Method::POST, "/v1/memory/write", Some(&body), false)
             .await
+            .map(|mut v| {
+                decode_response_identities(&mut v);
+                v
+            })
     }
 
     async fn search(&self, req: SearchRequest) -> Result<Value, BackendError> {
         require_scope(&req.tenant_id, &req.workspace_id)?;
-        let body = serde_json::to_value(req)?;
+        let mut body = serde_json::to_value(req)?;
+        encode_request_identities(&mut body);
         match self
             .request_json(Method::POST, "/v1/memory/search", Some(&body), true)
             .await
         {
             Ok(v) => {
                 // Normalize raw list into {"hits": [...]} when upstream returns an array
-                let filtered = filter_expired_value(v);
+                let mut filtered = filter_expired_value(v);
+                decode_response_identities(&mut filtered);
                 if filtered.is_array() {
                     Ok(json!({"hits": filtered}))
                 } else {
@@ -434,14 +551,21 @@ impl MemoryBackend for ByragHttpBackend {
     async fn read(&self, req: ReadRequest) -> Result<Value, BackendError> {
         require_scope(&req.tenant_id, &req.workspace_id)?;
         let tier = req.tier.trim().to_lowercase();
-        let body = serde_json::to_value(req)?;
+        let has_key = req
+            .key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|k| !k.is_empty());
+        let mut body = serde_json::to_value(req)?;
+        encode_request_identities(&mut body);
         match self
             .request_json(Method::POST, "/v1/memory/read", Some(&body), true)
             .await
         {
             Ok(v) => {
-                let filtered = filter_expired_value(v);
-                if filtered.is_null() && tier == "preferences" {
+                let mut filtered = filter_expired_value(v);
+                decode_response_identities(&mut filtered);
+                if filtered.is_null() && tier == "preferences" && !has_key {
                     Ok(json!({}))
                 } else {
                     Ok(filtered)
@@ -466,28 +590,43 @@ impl MemoryBackend for ByragHttpBackend {
 
     async fn get(&self, req: GetRequest) -> Result<Value, BackendError> {
         require_scope(&req.tenant_id, &req.workspace_id)?;
-        let body = serde_json::to_value(req)?;
+        let mut body = serde_json::to_value(req)?;
+        encode_request_identities(&mut body);
         self.request_json(Method::POST, "/v1/memory/get", Some(&body), true)
             .await
-            .map(filter_expired_value)
+            .map(|mut v| {
+                let mut filtered = filter_expired_value(std::mem::take(&mut v));
+                decode_response_identities(&mut filtered);
+                filtered
+            })
     }
 
     async fn delete(&self, req: DeleteRequest) -> Result<Value, BackendError> {
         require_scope(&req.tenant_id, &req.workspace_id)?;
-        let body = serde_json::to_value(req)?;
+        let mut body = serde_json::to_value(req)?;
+        encode_request_identities(&mut body);
         self.request_json(Method::POST, "/v1/memory/delete", Some(&body), false)
             .await
+            .map(|mut v| {
+                decode_response_identities(&mut v);
+                if let Some(obj) = v.as_object_mut() {
+                    if let Some(d) = obj.get("deleted").and_then(Value::as_i64) {
+                        obj.insert("deleted".into(), Value::Bool(d > 0));
+                        obj.entry("deleted_count".to_string())
+                            .or_insert_with(|| json!(d));
+                    }
+                }
+                v
+            })
     }
 
     async fn stats(&self, tenant_id: &str, workspace_id: &str) -> Result<Value, BackendError> {
         require_scope(tenant_id, workspace_id)?;
-        self.request_json(
-            Method::POST,
-            "/v1/memory/stats",
-            Some(&json!({"tenant_id": tenant_id, "workspace_id": workspace_id})),
-            true,
-        )
-        .await
+        let mut body = json!({"tenant_id": tenant_id, "workspace_id": workspace_id});
+        encode_request_identities(&mut body);
+        self.request_json(Method::POST, "/v1/memory/stats", Some(&body), true)
+            .await
+            .map(|data| normalize_upstream_stats(data, ""))
     }
 
     async fn rebuild_index(
@@ -496,13 +635,10 @@ impl MemoryBackend for ByragHttpBackend {
         workspace_id: &str,
     ) -> Result<Value, BackendError> {
         require_scope(tenant_id, workspace_id)?;
-        self.request_json(
-            Method::POST,
-            "/v1/memory/index/rebuild",
-            Some(&json!({"tenant_id": tenant_id, "workspace_id": workspace_id})),
-            false,
-        )
-        .await
+        let mut body = json!({"tenant_id": tenant_id, "workspace_id": workspace_id});
+        encode_request_identities(&mut body);
+        self.request_json(Method::POST, "/v1/memory/index/rebuild", Some(&body), false)
+            .await
     }
 
     async fn retrieve(&self, req: RetrieveRequest) -> Result<RetrieveData, BackendError> {
@@ -519,12 +655,17 @@ impl MemoryBackend for ByragHttpBackend {
                 backend_calls: 0,
             });
         }
-        let body = serde_json::to_value(req)?;
+        let mut body = serde_json::to_value(req)?;
+        encode_request_identities(&mut body);
         let val = match self
             .request_json(Method::POST, "/v1/memory/retrieve", Some(&body), true)
             .await
         {
-            Ok(v) => filter_expired_value(v),
+            Ok(v) => {
+                let mut filtered = filter_expired_value(v);
+                decode_response_identities(&mut filtered);
+                filtered
+            }
             Err(e) if e.status == 404 || e.status == 501 => {
                 self.retrieve_supported.store(false, Ordering::Relaxed);
                 amf_metrics::METRICS.inc_counter("byrag_retrieve_fallback");
@@ -539,6 +680,11 @@ impl MemoryBackend for ByragHttpBackend {
             });
         }
         serde_json::from_value::<RetrieveData>(val)
+            .map(|mut data| {
+                // AMF issued ONE HTTP call to upstream /v1/memory/retrieve.
+                data.backend_calls = 1;
+                data
+            })
             .map_err(|e| BackendError::internal(format!("BY_RAG invalid retrieve payload: {e}")))
     }
 
@@ -571,5 +717,86 @@ impl MemoryBackend for ByragHttpBackend {
             }
         };
         base
+    }
+}
+
+#[cfg(test)]
+mod interop_tests {
+    use super::*;
+
+    #[test]
+    fn identities_pass_through_verbatim_without_namespace_rewriting() {
+        let mut body = json!({
+            "tenant_id": "acme.com",
+            "workspace_id": "ws.default",
+            "actor_user_id": "alice.chen@example.com",
+            "user_id": "alice.chen@example.com"
+        });
+        encode_request_identities(&mut body);
+        assert_eq!(body["tenant_id"], "acme.com");
+        assert_eq!(body["workspace_id"], "ws.default");
+        assert_eq!(body["actor_user_id"], "alice.chen@example.com");
+        assert_eq!(body["user_id"], "alice.chen@example.com");
+    }
+
+    #[test]
+    fn isolate_upstream_entry_id_replaces_metadata_id_with_fresh_uuid() {
+        let mut m1 = serde_json::from_value::<serde_json::Map<String, Value>>(
+            json!({"id": "shared-id", "key": "k"}),
+        )
+        .unwrap();
+        let mut m2 = m1.clone();
+        isolate_upstream_entry_id(&mut m1);
+        isolate_upstream_entry_id(&mut m2);
+        assert_ne!(
+            m1.get("id"),
+            m2.get("id"),
+            "two writes must never share entry_id"
+        );
+        assert_eq!(
+            m1.get("client_id").and_then(Value::as_str),
+            Some("shared-id")
+        );
+        assert_eq!(m1.get("key").and_then(Value::as_str), Some("k"));
+
+        let mut clean = serde_json::Map::new();
+        isolate_upstream_entry_id(&mut clean);
+        assert!(clean.get("id").and_then(Value::as_str).is_some());
+        assert!(clean.get("client_id").is_none());
+    }
+
+    #[test]
+    fn extract_error_detail_handles_byrag_envelope_and_fastapi_detail() {
+        assert_eq!(
+            extract_error_detail(
+                r#"{"status":"error","message":"Invalid tenant_id","code":422}"#,
+                422
+            ),
+            "Invalid tenant_id"
+        );
+        assert_eq!(
+            extract_error_detail(r#"{"detail":"memory user scope denied"}"#, 403),
+            "memory user scope denied"
+        );
+        let structured = extract_error_detail(r#"{"detail":[{"loc":["body","key"]}]}"#, 422);
+        assert!(structured.contains("body"), "{structured}");
+        assert_eq!(extract_error_detail("upstream down", 503), "upstream down");
+        assert_eq!(extract_error_detail("", 502), "BY_RAG HTTP 502");
+    }
+
+    #[test]
+    fn normalize_upstream_stats_maps_by_tier_to_canonical_shape() {
+        let raw = json!({
+            "entries": 7,
+            "by_tier": {"preferences": 2, "stm": 3, "wm": 1, "semantic": 4, "graph": 5},
+            "files": 6,
+            "index": {"vector_enabled": true}
+        });
+        let out = normalize_upstream_stats(raw, "");
+        assert_eq!(out["stm"]["count"], 3);
+        assert_eq!(out["wm"]["count"], 1);
+        assert_eq!(out["ltm"]["count"], 6);
+        assert_eq!(out["knowledge_graph"]["edges"], 5);
+        assert_eq!(out["entries"], 7);
     }
 }
