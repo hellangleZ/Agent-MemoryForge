@@ -248,19 +248,16 @@ pub fn canonicalize_relation(raw: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// Salvage-oriented `relationship` normalization for storage projection:
-/// returns `(canonical_nullable_relationship, optional_salvage_note)`.
-/// - non-null object with valid `subject` + `object`: `relation` defaults to `"related_to"` when blank.
-/// - string value: saved to `relationship_text` by caller, `relationship` -> `null`.
-/// - other non-null invalid values -> `null` with note.
 /// Tolerant `relationship` normalization returning `(canonical_nullable_relationship, optional_raw_text)`.
+///
 /// Matches BY_RAG `byrag_types::salvage_relationship`:
-/// - `null` -> `(null, None)`;
-/// - object with non-blank `subject` and `object` (`obj` alias) -> `{subject, relation, object}` (`relation` defaults
-///   to `"related_to"`, `subject`/`object` truncated to 256 chars);
-/// - string with exactly 3 whitespace-separated tokens `"A rel B"` -> parsed triple; other non-empty strings -> `null`
-///   with `Some(trimmed_string)` for `metadata.relationship_text`;
-/// - other non-null non-object -> `(null, Some(value.to_string()))`.
+///
+/// - `null` maps to `(null, None)`;
+/// - object with non-blank `subject` and `object` (`obj` alias) maps to `{subject, relation, object}`
+///   (`relation` defaults to `"related_to"`, `subject`/`object` truncated to 256 chars);
+/// - string with exactly 3 whitespace-separated tokens `"A rel B"` maps to a parsed triple;
+///   other non-empty strings map to `null` with `Some(trimmed_string)` for `metadata.relationship_text`;
+/// - other non-null non-object values map to `(null, Some(value.to_string()))`.
 pub fn salvage_relationship(v: &Value) -> (Value, Option<String>) {
     let trunc = |s: &str, max: usize| -> String { s.chars().take(max).collect() };
     match v {
@@ -306,7 +303,7 @@ pub fn salvage_relationship(v: &Value) -> (Value, Option<String>) {
 
 /// Strict `relationship` shape (used by `validate_data_for_tier` diagnostics).
 pub fn relationship_issues(v: Option<&Value>) -> Option<String> {
-    let Some(val) = v else { return None };
+    let val = v?;
     if val.is_null() {
         return None;
     }
@@ -629,13 +626,6 @@ pub fn salvage_entity_relation(
     relation: &Option<String>,
 ) -> (Option<String>, Option<String>) {
     validate_entity_relation_filters(entity, relation).unwrap_or((None, None))
-}
-
-fn str_or_null(v: Option<&Value>) -> Value {
-    match v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => Value::String(s.to_string()),
-        None => Value::Null,
-    }
 }
 
 fn round_id_str(v: Option<&Value>) -> Value {

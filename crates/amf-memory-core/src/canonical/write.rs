@@ -56,10 +56,6 @@ fn is_valid_time(v: &Value) -> bool {
     parse_timestamp_value(v).is_some()
 }
 
-fn salvage_timestamp_str(v: Option<&Value>) -> Option<String> {
-    v.and_then(parse_timestamp_value).map(|(s, _)| s)
-}
-
 fn iso_z_opt_to_val(v: &Option<String>) -> Value {
     v.as_ref()
         .map(|s| Value::String(s.clone()))
@@ -272,26 +268,6 @@ pub fn validate_opaque_id(value: &str, field: &str) -> Result<String, BackendErr
         return Err(invalid());
     }
     Ok(trimmed.to_string())
-}
-
-fn is_strict_rel_ok(rel: &Value) -> bool {
-    relationship_issues(Some(rel)).is_none()
-}
-
-fn strict_rel_issues(rel: &Value) -> Vec<String> {
-    match relationship_issues(Some(rel)) {
-        None => Vec::new(),
-        Some(msg) => {
-            // Expand multi-part relationship issues into separate issue strings like BY_RAG.
-            let mut out = Vec::new();
-            if msg.starts_with("relationship") {
-                out.push(msg);
-            } else {
-                out.push(msg);
-            }
-            out
-        }
-    }
 }
 
 fn validate_strict_relationship_all(rel: &Value) -> Vec<String> {

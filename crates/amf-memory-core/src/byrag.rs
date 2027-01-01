@@ -593,15 +593,6 @@ fn normalize_search_hits(
     out
 }
 
-/// Raw timestamp value from `norm.data` when it is a non-empty, non-null string/number.
-fn ts_from_data<'a>(data: &'a Map<String, Value>, field: &str) -> Option<&'a Value> {
-    match data.get(field) {
-        Some(Value::String(s)) if !s.trim().is_empty() => Some(data.get(field).unwrap()),
-        Some(Value::Number(_)) => data.get(field),
-        _ => None,
-    }
-}
-
 /// Build the outbound `/v1/memory/write` body from the normalized write + original request.
 fn build_write_body(req: &WriteRequest, norm: &NormalizedWrite) -> Value {
     let mut body = Map::new();
