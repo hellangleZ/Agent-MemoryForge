@@ -936,6 +936,413 @@ async fn partial_delete_uses_entry_start_line_and_and_logic() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn workspace_cache_invalidation_evicts_stats_and_negative_cache() {
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clean();
+    let dir = tempfile::tempdir().unwrap();
+    let b = new_backend(dir.path());
+
+    // Warm stats cache (count 0) and negative search cache (0 hits).
+    let st0 = b.stats("t", "w").await.unwrap();
+    assert_eq!(st0["file_first"]["files"], json!(0));
+    assert!(b
+        .search(search_req("cache_invalidation_marker"))
+        .await
+        .unwrap()["hits"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let st0_again = b.stats("t", "w").await.unwrap();
+    assert_eq!(st0_again["file_first"]["files"], json!(0));
+
+    // Write immediately: without real invalidation, both negative_cache (500ms TTL)
+    // and stats_cache would serve stale values.
+    b.write(write_req(
+        "semantic",
+        "cache_invalidation_marker fact",
+        json!({}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        b.search(search_req("cache_invalidation_marker"))
+            .await
+            .unwrap()["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "negative cache must be evicted immediately after write"
+    );
+    let st1 = b.stats("t", "w").await.unwrap();
+    assert_eq!(
+        st1["file_first"]["files"],
+        json!(1),
+        "stats cache must be evicted immediately after write"
+    );
+
+    // Warm negative cache for a second token, then rebuild index with flag on.
+    assert!(b
+        .search(search_req("rebuilt_external_token"))
+        .await
+        .unwrap()["hits"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    std::env::set_var("AGENT_MEMORY_INDEX_REBUILD_ENABLED", "1");
+    let ws = find_ws_dir(dir.path());
+    std::fs::write(
+        ws.join("memory/external_rebuild.md"),
+        format_md_entry(
+            &json!({"id":"ext_rb_1","tier":"semantic","scope":"project"}),
+            "rebuilt_external_token from disk",
+        ),
+    )
+    .unwrap();
+    b.rebuild_index("t", "w").await.unwrap();
+    assert_eq!(
+        b.search(search_req("rebuilt_external_token"))
+            .await
+            .unwrap()["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "negative cache must be evicted on rebuild_index"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retrieve_runs_concurrently_preserving_order_and_error_isolation() {
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clean();
+    let dir = tempfile::tempdir().unwrap();
+    let b = new_backend(dir.path());
+    for (key, val) in [("q0", "v0"), ("q1", "v1"), ("q2", "v2"), ("q3", "v3")] {
+        b.write(write_req(
+            "preferences",
+            "",
+            json!({"key": key, "value": val}),
+        ))
+        .await
+        .unwrap();
+    }
+
+    let mut q_bad = amf_contract::RetrieveQuery::new("bad_kind", "unsupported_kind");
+    q_bad.query = Some("x".into());
+    let mut q0 = amf_contract::RetrieveQuery::new("first", "read");
+    q0.tier = Some("preferences".into());
+    q0.key = Some("q0".into());
+    let mut q3 = amf_contract::RetrieveQuery::new("fourth", "read");
+    q3.tier = Some("preferences".into());
+    q3.key = Some("q3".into());
+    let mut q_search = amf_contract::RetrieveQuery::new("search_pref", "read");
+    q_search.tier = Some("preferences".into());
+    q_search.key = Some("q1".into());
+
+    let out = b
+        .retrieve(amf_contract::RetrieveRequest {
+            tenant_id: "t".into(),
+            workspace_id: "w".into(),
+            actor_user_id: Some("alice".into()),
+            actor_role: Some("user".into()),
+            queries: vec![q0, q_bad, q3, q_search],
+            timeout_ms: Some(5000),
+        })
+        .await
+        .unwrap();
+    assert_eq!(out.results.len(), 4);
+    assert_eq!(out.results[0].name, "first");
+    assert!(out.results[0].ok);
+    assert_eq!(out.results[0].data, Some(json!("v0")));
+    assert_eq!(out.results[1].name, "bad_kind");
+    assert!(!out.results[1].ok);
+    assert_eq!(out.results[1].error.as_ref().unwrap()["status"], json!(400));
+    assert_eq!(out.results[2].name, "fourth");
+    assert!(out.results[2].ok);
+    assert_eq!(out.results[2].data, Some(json!("v3")));
+    assert_eq!(out.results[3].name, "search_pref");
+    assert!(out.results[3].ok);
+    assert_eq!(out.results[3].data, Some(json!("v1")));
+    assert_eq!(out.backend_calls, 3);
+
+    // 16 embedding-backed searches with a 60ms artificial embedding delay prove
+    // bounded concurrency (8 in flight -> 2 batches ~ 120ms, NOT 16 x 60ms = 960ms).
+    let app = Router::new().route(
+        "/v1/embeddings",
+        post(|Json(_body): Json<Value>| async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            Json(json!({"data": [{"index": 0, "embedding": [1.0, 0.0]}]}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    std::env::set_var("AGENT_MEMORY_VECTOR_ENABLED", "1");
+    let b_vec = new_backend(dir.path()).with_embedder_for_test(Arc::new(
+        amf_clients::JinaClient::from_urls(
+            reqwest::Client::new(),
+            &format!("http://{addr}"),
+            None,
+            "m",
+            "r",
+        ),
+    ));
+    let queries: Vec<amf_contract::RetrieveQuery> = (0..16)
+        .map(|i| {
+            let mut q = amf_contract::RetrieveQuery::new(format!("s{i}"), "search");
+            q.query = Some(format!("vector_concurrent_query_unique_{i}"));
+            q.top_k = Some(3);
+            q
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    let res = b_vec
+        .retrieve(amf_contract::RetrieveRequest {
+            tenant_id: "t".into(),
+            workspace_id: "w".into(),
+            actor_user_id: Some("svc".into()),
+            actor_role: Some("service".into()),
+            queries,
+            timeout_ms: Some(5000),
+        })
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(res.results.len(), 16);
+    for (i, item) in res.results.iter().enumerate() {
+        assert_eq!(
+            item.name,
+            format!("s{i}"),
+            "result order must match input order"
+        );
+        assert!(item.ok);
+    }
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "16 queries x 60ms embedding should overlap (8 concurrent), took {elapsed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_delete_preserves_multiline_entries_lines_and_vectors() {
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clean();
+    let dir = tempfile::tempdir().unwrap();
+    let app = Router::new().route(
+        "/v1/embeddings",
+        post(|Json(body): Json<Value>| async move {
+            let texts = body["input"].as_array().cloned().unwrap_or_default();
+            let data: Vec<Value> = texts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let s = t.as_str().unwrap_or("");
+                    let v = if s.contains("first_anchor") || s == "q_first_vec" {
+                        json!([1.0, 0.0, 0.0])
+                    } else if s.contains("third_anchor") || s == "q_third_vec" {
+                        json!([0.0, 1.0, 0.0])
+                    } else {
+                        json!([0.0, 0.0, 1.0])
+                    };
+                    json!({"index": i, "embedding": v})
+                })
+                .collect();
+            Json(json!({"data": data}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let b = new_backend(dir.path()).with_embedder_for_test(Arc::new(
+        amf_clients::JinaClient::from_urls(
+            reqwest::Client::new(),
+            &format!("http://{addr}"),
+            None,
+            "m",
+            "r",
+        ),
+    ));
+
+    // Deliberately supply colliding metadata.id to verify path+line / doc_key handling.
+    let w1 = b
+        .write(write_req(
+            "semantic",
+            "first_anchor line one\nline two\n```json\n{\"k\": 1}\n```",
+            json!({"id": "dup_id", "key": "first_item"}),
+        ))
+        .await
+        .unwrap();
+    let w2 = b
+        .write(write_req(
+            "semantic",
+            "middle_to_delete multiline\nsecond line here",
+            json!({"id": "dup_id", "key": "middle_item"}),
+        ))
+        .await
+        .unwrap();
+    let w3 = b
+        .write(write_req(
+            "semantic",
+            "third_anchor content alpha\nbeta gamma delta",
+            json!({"id": "third_unique", "key": "third_item"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(w1["path"], w2["path"]);
+    assert_eq!(w2["path"], w3["path"]);
+
+    // Delete the middle entry by key.
+    b.delete(DeleteRequest {
+        tenant_id: "t".into(),
+        workspace_id: "w".into(),
+        path: w2["path"].as_str().unwrap().into(),
+        key: Some("middle_item".into()),
+        entry_id: None,
+        actor_user_id: Some("svc".into()),
+        actor_role: Some("service".into()),
+    })
+    .await
+    .unwrap();
+
+    // Rewritten file line positions.
+    let full = b
+        .get(amf_contract::GetRequest {
+            tenant_id: "t".into(),
+            workspace_id: "w".into(),
+            path: w1["path"].as_str().unwrap().into(),
+            start_line: None,
+            max_lines: None,
+            actor_user_id: Some("svc".into()),
+            actor_role: Some("service".into()),
+        })
+        .await
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(full.contains("\"k\": 1"));
+    assert!(!full.contains("middle_to_delete"));
+    assert!(full.contains("beta gamma delta"));
+    let lines: Vec<&str> = full.lines().collect();
+    let line1_expected = lines
+        .iter()
+        .position(|l| l.starts_with("<!-- am:entry"))
+        .unwrap() as i64
+        + 1;
+    let line3_expected = lines
+        .iter()
+        .rposition(|l| l.starts_with("<!-- am:entry"))
+        .unwrap() as i64
+        + 1;
+
+    let h1 = b.search(search_req("first_anchor")).await.unwrap();
+    assert_eq!(h1["hits"].as_array().unwrap().len(), 1, "{h1}");
+    assert_eq!(h1["hits"][0]["line"], json!(line1_expected), "{h1}");
+    assert!(h1["hits"][0]["snippet"]
+        .as_str()
+        .unwrap()
+        .contains("first_anchor"));
+
+    let h3 = b.search(search_req("third_anchor")).await.unwrap();
+    assert_eq!(h3["hits"].as_array().unwrap().len(), 1, "{h3}");
+    assert_eq!(h3["hits"][0]["line"], json!(line3_expected), "{h3}");
+    assert_eq!(h3["hits"][0]["entry_id"], json!("third_unique"));
+
+    assert!(
+        b.search(search_req("middle_to_delete")).await.unwrap()["hits"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Vectors for remaining entries survive partial delete.
+    let mut qv = search_req("q_third_vec");
+    qv.top_k = 1;
+    let vh = b.search(qv).await.unwrap();
+    assert_eq!(vh["hits"][0]["entry_id"], json!("third_unique"), "{vh}");
+
+    // Also test partial delete by entry_id on remaining entry.
+    b.delete(DeleteRequest {
+        tenant_id: "t".into(),
+        workspace_id: "w".into(),
+        path: w1["path"].as_str().unwrap().into(),
+        key: None,
+        entry_id: Some("third_unique".into()),
+        actor_user_id: Some("svc".into()),
+        actor_role: Some("service".into()),
+    })
+    .await
+    .unwrap();
+    assert!(b.search(search_req("third_anchor")).await.unwrap()["hits"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        b.search(search_req("first_anchor")).await.unwrap()["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_wm_search_and_read_never_unlink_expired_wm_files() {
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clean();
+    let dir = tempfile::tempdir().unwrap();
+    let b = new_backend(dir.path());
+
+    // Write an already-expired WM state directly on disk (expires_at_s in past).
+    let past = chrono::Utc::now().timestamp() as f64 - 100.0;
+    let mut w = write_req(
+        "wm",
+        "wm_already_expired_marker",
+        json!({"task_id": "task_exp_disk", "expires_at_s": past}),
+    );
+    w.task_id = Some("task_exp_disk".into());
+    let out = b.write(w).await.unwrap();
+    let rel_path = out["path"].as_str().unwrap().to_string();
+    let ws = find_ws_dir(dir.path());
+    let wm_abs = ws.join(&rel_path);
+    assert!(wm_abs.exists());
+
+    // Non-WM search and non-WM reads must NOT trigger any filesystem TTL scan/unlink.
+    b.search(search_req("wm_already_expired_marker"))
+        .await
+        .unwrap();
+    b.write(write_req(
+        "preferences",
+        "",
+        json!({"key": "other", "value": "1"}),
+    ))
+    .await
+    .unwrap();
+    let mut pr = read_req("preferences");
+    pr.actor_user_id = Some("alice".into());
+    b.read(pr).await.unwrap();
+    assert!(
+        wm_abs.exists(),
+        "non-WM search/read must never physically delete WM Markdown files"
+    );
+
+    // WM read checks expires_at_s and unlinks the expired WM file.
+    let mut wr = read_req("wm");
+    wr.actor_user_id = Some("alice".into());
+    wr.task_id = Some("task_exp_disk".into());
+    assert_eq!(b.read(wr).await.unwrap(), Value::Null);
+    assert!(
+        !wm_abs.exists(),
+        "WM read must unlink expired WM file per Python file_first.py:1707"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn azure_embedding_provider_sends_expected_payload_without_task_field() {
     let _lock = ENV_LOCK.lock().await;
     let _env = EnvGuard::clean();

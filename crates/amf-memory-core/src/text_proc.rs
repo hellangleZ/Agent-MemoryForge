@@ -3,7 +3,7 @@
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 pub const DEFAULT_STOPWORDS: [&str; 48] = [
     "的", "了", "在", "是", "我", "有", "和", "就", "不", "人", "都", "一", "一个", "上", "也",
@@ -17,18 +17,15 @@ fn stopword_set() -> &'static HashSet<String> {
     SET.get_or_init(|| DEFAULT_STOPWORDS.iter().map(|s| s.to_string()).collect())
 }
 
-fn re(pattern: &str) -> Regex {
-    Regex::new(pattern).unwrap()
-}
-
 fn part_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| re(r"[\u{4e00}-\u{9fff}]+|[A-Za-z]+|\d+"))
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[\u{4e00}-\u{9fff}]+|[A-Za-z]+|\d+").unwrap());
+    &RE
 }
 
 fn cjk_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| re(r"^[\u{4e00}-\u{9fff}]+$"))
+    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\u{4e00}-\u{9fff}]+$").unwrap());
+    &RE
 }
 
 pub fn simple_segment(text: &str) -> Vec<String> {
@@ -83,9 +80,8 @@ impl TextProcessor {
             .chars()
             .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
             .count();
-        static EN_RE: OnceLock<Regex> = OnceLock::new();
-        let en_re = EN_RE.get_or_init(|| re(r"\b[A-Za-z]+\b"));
-        let english_words = en_re.find_iter(text).count();
+        static EN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[A-Za-z]+\b").unwrap());
+        let english_words = EN_RE.find_iter(text).count();
         chinese_chars + (english_words as f64 * 1.3) as usize
     }
 
@@ -173,17 +169,18 @@ impl TextProcessor {
     }
 
     pub fn extract_entities(&self, text: &str) -> Map<String, Value> {
-        static NUM_RE: OnceLock<Regex> = OnceLock::new();
-        static EMAIL_RE: OnceLock<Regex> = OnceLock::new();
-        static URL_RE: OnceLock<Regex> = OnceLock::new();
-        static DATE_RE: OnceLock<Regex> = OnceLock::new();
-        let num_re = NUM_RE.get_or_init(|| re(r"\d+\.?\d*"));
-        let email_re =
-            EMAIL_RE.get_or_init(|| re(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"));
-        let url_re = URL_RE.get_or_init(|| {
-            re(r"http[s]?://(?:[a-zA-Z]|[0-9]|[$\-_@.&+]|[!*\\(\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+")
+        static NUM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+\.?\d*").unwrap());
+        static EMAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap()
         });
-        let date_re = DATE_RE.get_or_init(|| re(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}[日]?"));
+        static URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"http[s]?://(?:[a-zA-Z]|[0-9]|[$\-_@.&+]|[!*\\(\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+",
+            )
+            .unwrap()
+        });
+        static DATE_RE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}[日]?").unwrap());
         let collect = |r: &Regex| -> Value {
             Value::Array(
                 r.find_iter(text)
@@ -192,10 +189,10 @@ impl TextProcessor {
             )
         };
         let mut map = Map::new();
-        map.insert("numbers".into(), collect(num_re));
-        map.insert("emails".into(), collect(email_re));
-        map.insert("urls".into(), collect(url_re));
-        map.insert("dates".into(), collect(date_re));
+        map.insert("numbers".into(), collect(&NUM_RE));
+        map.insert("emails".into(), collect(&EMAIL_RE));
+        map.insert("urls".into(), collect(&URL_RE));
+        map.insert("dates".into(), collect(&DATE_RE));
         map
     }
 
@@ -203,9 +200,8 @@ impl TextProcessor {
         if text.is_empty() {
             return String::new();
         }
-        static SPLIT_RE: OnceLock<Regex> = OnceLock::new();
-        let re = SPLIT_RE.get_or_init(|| re(r"[。！？.!?]+"));
-        let selected: Vec<&str> = re
+        static SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[。！？.!?]+").unwrap());
+        let selected: Vec<&str> = SPLIT_RE
             .split(text)
             .map(str::trim)
             .filter(|s| !s.is_empty())

@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, LazyLock, OnceLock, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
@@ -69,6 +69,7 @@ pub struct LocalFileBackend {
     pub config: LocalConfig,
     ws_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     indexes: DashMap<String, Arc<WorkspaceIndex>>,
+    ws_scopes: DashMap<String, (String, String)>,
     line_counts: DashMap<String, LineCacheEntry>,
     generation: DashMap<String, u64>,
     stats_cache: DashMap<String, (u64, Value)>,
@@ -180,6 +181,7 @@ impl LocalFileBackend {
             config,
             ws_locks: Mutex::new(HashMap::new()),
             indexes: DashMap::new(),
+            ws_scopes: DashMap::new(),
             line_counts: DashMap::new(),
             generation: DashMap::new(),
             stats_cache: DashMap::new(),
@@ -322,6 +324,10 @@ impl LocalFileBackend {
         let root = self.config.file_root.join(format!("t_{t}__ws_{w}"));
         std::fs::create_dir_all(&root)
             .map_err(|e| BackendError::internal(format!("workspace dir: {e}")))?;
+        self.ws_scopes.insert(
+            root.to_string_lossy().to_string(),
+            (tenant.to_string(), ws.to_string()),
+        );
         Ok(root)
     }
 
@@ -481,9 +487,19 @@ impl LocalFileBackend {
 
     fn invalidate_path(&self, ws_root: &Path) {
         let key = ws_root.to_string_lossy().to_string();
-        self.stats_cache.retain(|k, _| !k.starts_with(&key));
-        self.negative_cache.retain(|k, _| !k.starts_with(&key));
-        self.line_counts.retain(|k, _| !k.starts_with(&key));
+        if let Some(scope) = self.ws_scopes.get(&key) {
+            let (tenant, ws) = scope.value();
+            let prefix = format!("{tenant}::{ws}::");
+            self.stats_cache.retain(|k, _| !k.starts_with(&prefix));
+            self.negative_cache.retain(|k, _| !k.starts_with(&prefix));
+            let gen_key = format!("{tenant}::{ws}");
+            if let Some(mut g) = self.generation.get_mut(&gen_key) {
+                *g.value_mut() += 1;
+            }
+        }
+        let file_prefix = format!("{}/", key.trim_end_matches('/'));
+        self.line_counts
+            .retain(|k, _| k != &key && !k.starts_with(&file_prefix));
     }
 
     async fn lock_ws(&self, tenant: &str, ws: &str) -> OwnedMutexGuard<()> {
@@ -534,6 +550,17 @@ impl LocalFileBackend {
             .retain(|k, _| !k.starts_with(&format!("{tenant}::{ws}::")));
         self.negative_cache
             .retain(|k, _| !k.starts_with(&format!("{tenant}::{ws}::")));
+        let ws_root_key = self.ws_root_path(tenant, ws).to_string_lossy().to_string();
+        let file_prefix = format!("{}/", ws_root_key.trim_end_matches('/'));
+        self.line_counts.retain(|k, _| !k.starts_with(&file_prefix));
+    }
+
+    fn ws_root_path(&self, tenant: &str, ws: &str) -> PathBuf {
+        self.config.file_root.join(format!(
+            "t_{}__ws_{}",
+            safe_scope_part(tenant),
+            safe_scope_part(ws)
+        ))
     }
 
     /// Normalize TTL metadata for WM only, matching Python `_positive_int_or_none`.
@@ -2075,11 +2102,6 @@ impl MemoryBackend for LocalFileBackend {
                     (false, false) => true,
                 };
                 if should_remove {
-                    if let Ok(index) = self.index_for(&ws) {
-                        let _ = index.delete_doc_key(
-                            e.metadata.get("id").and_then(|v| v.as_str()).unwrap_or(""),
-                        );
-                    }
                     removed_any = true;
                     continue;
                 }
@@ -2104,11 +2126,6 @@ impl MemoryBackend for LocalFileBackend {
                 std::fs::write(&abs, joined.as_bytes())
                     .map_err(|e| BackendError::internal(e.to_string()))?;
                 self.line_counts.remove(&abs.to_string_lossy().to_string());
-                if let Ok(index) = self.index_for(&ws) {
-                    if let Err(e) = index.remove_by_path(&rel) {
-                        tracing::warn!(error = %e, "partial delete index remove_by_path failed");
-                    }
-                }
                 let mut docs = Vec::new();
                 for entry in iter_entries(&joined) {
                     let id = entry
@@ -2117,14 +2134,15 @@ impl MemoryBackend for LocalFileBackend {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    if id.is_empty() {
-                        continue;
-                    }
-                    docs.push(DocInput {
-                        doc_key: id.clone(),
+                    let mut input = DocInput {
+                        doc_key: if id.is_empty() {
+                            format!("{rel}:{}", entry.start_line)
+                        } else {
+                            format!("{id}::{}", Uuid::new_v4().simple())
+                        },
                         path: rel.clone(),
                         line: entry.start_line,
-                        entry_id: Some(id),
+                        entry_id: if id.is_empty() { None } else { Some(id) },
                         tier: entry
                             .metadata
                             .get("tier")
@@ -2148,16 +2166,27 @@ impl MemoryBackend for LocalFileBackend {
                         content: entry.content,
                         metadata: entry.metadata,
                         vector: None,
-                    });
+                    };
+                    input.vector = self.compute_write_embedding(&input.content).await;
+                    docs.push(input);
                 }
                 if let Ok(index) = self.index_for(&ws) {
-                    if let Err(e) = index.upsert_docs(&docs) {
-                        tracing::warn!(error = %e, "partial delete index upsert failed");
+                    if let Err(e) = self
+                        .submit_index_commit(&index, vec![rel.clone()], docs.clone())
+                        .await
+                    {
+                        tracing::warn!(error = %e.detail, "partial delete index commit failed; applying directly");
+                        if let Err(e2) = index.apply_batch(&[rel.clone()], &docs) {
+                            tracing::warn!(error = %e2, "partial delete direct index apply failed");
+                            let _ = index.remove_by_path(&rel);
+                            let _ = index.upsert_docs(&docs);
+                        }
                     }
                 }
             }
         }
         self.invalidate(&req.tenant_id, &req.workspace_id);
+        self.invalidate_path(&ws);
         Ok(json!({"deleted": true, "path": rel}))
     }
 
@@ -2296,6 +2325,7 @@ impl MemoryBackend for LocalFileBackend {
                 BackendError::unavailable(format!("Search index error: {}", e.detail))
             })?;
             self.invalidate(tenant_id, workspace_id);
+            self.invalidate_path(&ws);
             let count = idx.indexed_count();
             return Ok(json!({"status": "success", "indexed_entries": count}));
         }
@@ -2303,6 +2333,8 @@ impl MemoryBackend for LocalFileBackend {
             .index_for(&ws)?
             .rebuild_from_files(&ws)
             .map_err(|e| BackendError::unavailable(format!("Search index error: {e}")))?;
+        self.invalidate(tenant_id, workspace_id);
+        self.invalidate_path(&ws);
         Ok(json!({"status": "success", "indexed_entries": count}))
     }
 
@@ -2330,65 +2362,113 @@ impl MemoryBackend for LocalFileBackend {
 
     async fn retrieve(&self, req: RetrieveRequest) -> Result<RetrieveData, BackendError> {
         require_scope(&req.tenant_id, &req.workspace_id)?;
-        let mut results = Vec::with_capacity(req.queries.len());
-        for q in &req.queries {
-            let started = std::time::Instant::now();
-            let kind = q.kind.trim().to_lowercase();
-            let out: Result<Value, BackendError> = match kind.as_str() {
-                "read" => {
-                    self.read(ReadRequest {
-                        tenant_id: req.tenant_id.clone(),
-                        workspace_id: req.workspace_id.clone(),
-                        tier: q.tier.clone().unwrap_or_else(|| "semantic".into()),
-                        conversation_id: q.conversation_id.clone(),
-                        task_id: q.task_id.clone(),
-                        user_id: q.user_id.clone(),
-                        key: q.key.clone(),
-                        query: q.query.clone(),
-                        limit: q.limit,
-                        top_k: q.top_k,
-                        scopes: q.scopes.clone(),
-                        actor_user_id: req.actor_user_id.clone(),
-                        actor_role: req.actor_role.clone(),
-                    })
-                    .await
+        use futures::StreamExt;
+
+        let total_started = std::time::Instant::now();
+        let n = req.queries.len();
+        let slots: Arc<std::sync::Mutex<Vec<Option<RetrieveItemResult>>>> =
+            Arc::new(std::sync::Mutex::new(vec![None; n]));
+        let slots_writer = slots.clone();
+        let shared_req = Arc::new(req.clone());
+        let run_all = async {
+            let stream = futures::stream::iter((0..n).map(|idx| {
+                let slots_w = slots_writer.clone();
+                let req_c = shared_req.clone();
+                async move {
+                    let q = &req_c.queries[idx];
+                    let tenant_id = req_c.tenant_id.clone();
+                    let workspace_id = req_c.workspace_id.clone();
+                    let actor_user_id = req_c.actor_user_id.clone();
+                    let actor_role = req_c.actor_role.clone();
+                    let started = std::time::Instant::now();
+                    let kind = q.kind.trim().to_lowercase();
+                    let out: Result<Value, BackendError> = match kind.as_str() {
+                        "read" => {
+                            self.read(ReadRequest {
+                                tenant_id,
+                                workspace_id,
+                                tier: q.tier.clone().unwrap_or_else(|| "semantic".into()),
+                                conversation_id: q.conversation_id.clone(),
+                                task_id: q.task_id.clone(),
+                                user_id: q.user_id.clone(),
+                                key: q.key.clone(),
+                                query: q.query.clone(),
+                                limit: q.limit,
+                                top_k: q.top_k,
+                                scopes: q.scopes.clone(),
+                                actor_user_id,
+                                actor_role,
+                            })
+                            .await
+                        }
+                        "search" => {
+                            let tiers = q.tiers.clone().or_else(|| q.tier.clone().map(|t| vec![t]));
+                            self.search(SearchRequest {
+                                tenant_id,
+                                workspace_id,
+                                query: q.query.clone().unwrap_or_default(),
+                                top_k: q.top_k.unwrap_or(5).max(1),
+                                tiers,
+                                scopes: q.scopes.clone(),
+                                memory_kinds: q.memory_kinds.clone(),
+                                path_prefixes: q.path_prefixes.clone(),
+                                actor_user_id,
+                                actor_role,
+                            })
+                            .await
+                        }
+                        other => Err(BackendError::bad_request(format!(
+                            "unsupported retrieve kind {other:?}; expected read or search"
+                        ))),
+                    };
+                    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let item = match out {
+                        Ok(data) => RetrieveItemResult {
+                            name: q.name.clone(),
+                            ok: true,
+                            data: Some(data),
+                            error: None,
+                            latency_ms: Some(latency_ms),
+                        },
+                        Err(e) => RetrieveItemResult {
+                            name: q.name.clone(),
+                            ok: false,
+                            data: None,
+                            error: Some(json!({"status": e.status, "detail": e.detail})),
+                            latency_ms: Some(latency_ms),
+                        },
+                    };
+                    if let Ok(mut guard) = slots_w.lock() {
+                        guard[idx] = Some(item);
+                    }
                 }
-                "search" => {
-                    let tiers = q.tiers.clone().or_else(|| q.tier.clone().map(|t| vec![t]));
-                    self.search(SearchRequest {
-                        tenant_id: req.tenant_id.clone(),
-                        workspace_id: req.workspace_id.clone(),
-                        query: q.query.clone().unwrap_or_default(),
-                        top_k: q.top_k.unwrap_or(5).max(1),
-                        tiers,
-                        scopes: q.scopes.clone(),
-                        memory_kinds: q.memory_kinds.clone(),
-                        path_prefixes: q.path_prefixes.clone(),
-                        actor_user_id: req.actor_user_id.clone(),
-                        actor_role: req.actor_role.clone(),
-                    })
-                    .await
-                }
-                other => Err(BackendError::bad_request(format!(
-                    "unsupported retrieve kind {other:?}; expected read or search"
-                ))),
-            };
-            let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-            match out {
-                Ok(data) => results.push(RetrieveItemResult {
-                    name: q.name.clone(),
-                    ok: true,
-                    data: Some(data),
-                    error: None,
-                    latency_ms: Some(latency_ms),
-                }),
-                Err(e) => results.push(RetrieveItemResult {
-                    name: q.name.clone(),
-                    ok: false,
-                    data: None,
-                    error: Some(json!({"status": e.status, "detail": e.detail})),
-                    latency_ms: Some(latency_ms),
-                }),
+            }));
+            stream.buffer_unordered(8).collect::<Vec<()>>().await;
+        };
+        if let Some(ms) = req.timeout_ms.filter(|ms| *ms > 0) {
+            let _ = tokio::time::timeout(Duration::from_millis(ms), run_all).await;
+        } else {
+            run_all.await;
+        }
+        let elapsed_ms = total_started.elapsed().as_secs_f64() * 1000.0;
+        let budget_ms = req.timeout_ms.unwrap_or(0);
+        let mut guard = slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut results = Vec::with_capacity(n);
+        for item in guard.iter_mut() {
+            results.push(item.take().unwrap_or_else(|| RetrieveItemResult {
+                name: String::new(),
+                ok: false,
+                data: None,
+                error: Some(json!({
+                    "status": 504,
+                    "detail": format!("retrieve sub-query timed out after {budget_ms}ms"),
+                })),
+                latency_ms: Some(elapsed_ms),
+            }));
+        }
+        for (out_item, q) in results.iter_mut().zip(req.queries.iter()) {
+            if out_item.name.is_empty() && !out_item.ok && out_item.data.is_none() {
+                out_item.name = q.name.clone();
             }
         }
         let backend_calls = results.iter().filter(|r| r.ok).count();
@@ -2400,12 +2480,12 @@ impl MemoryBackend for LocalFileBackend {
 }
 
 pub fn safe_scope_part(value: &str) -> String {
+    static SCOPE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-zA-Z0-9_.-]+").unwrap());
     let text = value.trim();
     if text.is_empty() {
         return "unknown".into();
     }
-    let re = Regex::new(r"[^a-zA-Z0-9_.-]+").unwrap();
-    let safe_raw = re
+    let safe_raw = SCOPE_RE
         .replace_all(text, "_")
         .trim_matches(|c| matches!(c, '.' | '_' | '-'))
         .to_string();
@@ -2420,10 +2500,10 @@ pub fn safe_scope_part(value: &str) -> String {
 }
 
 pub fn safe_path_part(value: &str, fallback: &str, prefix_len: usize) -> String {
+    static SCOPE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-zA-Z0-9_.-]+").unwrap());
     let text = value.trim();
     let digest = hex_sha256(text.as_bytes());
-    let re = Regex::new(r"[^a-zA-Z0-9_.-]+").unwrap();
-    let raw = re.replace_all(text, "_");
+    let raw = SCOPE_RE.replace_all(text, "_");
     let trimmed = raw.trim_matches(|c| matches!(c, '.' | '_' | '-'));
     let prefix: String = trimmed.chars().take(prefix_len).collect();
     let prefix = if prefix.is_empty() {
@@ -2435,8 +2515,8 @@ pub fn safe_path_part(value: &str, fallback: &str, prefix_len: usize) -> String 
 }
 
 fn legacy_path_part_with_fallback(value: &str, fallback: &str) -> String {
-    let re = Regex::new(r"[^a-zA-Z0-9_.-]+").unwrap();
-    let s = re.replace_all(value.trim(), "_");
+    static SCOPE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-zA-Z0-9_.-]+").unwrap());
+    let s = SCOPE_RE.replace_all(value.trim(), "_");
     let t = s.trim_matches(|c| matches!(c, '.' | '_'));
     let out: String = t.chars().take(96).collect();
     if out.is_empty() {
@@ -2668,18 +2748,14 @@ fn entries_visible_to_actor(
 }
 
 pub fn normalize_pref_key(key: &str) -> String {
+    static SPACE_DASH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\s\-]+").unwrap());
+    static NON_WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\p{L}\p{N}_]").unwrap());
+    static UNDERSCORE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"_+").unwrap());
     let mut s = key.trim().to_lowercase();
-    s = Regex::new(r"[\s\-]+")
-        .unwrap()
-        .replace_all(&s, "_")
-        .into_owned();
+    s = SPACE_DASH_RE.replace_all(&s, "_").into_owned();
     // Keep Unicode letters (including CJK) and numbers instead of stripping them to empty.
-    s = Regex::new(r"[^\p{L}\p{N}_]")
-        .unwrap()
-        .replace_all(&s, "")
-        .into_owned();
-    s = Regex::new(r"_+")
-        .unwrap()
+    s = NON_WORD_RE.replace_all(&s, "").into_owned();
+    s = UNDERSCORE_RE
         .replace_all(&s, "_")
         .trim_matches('_')
         .to_string();
