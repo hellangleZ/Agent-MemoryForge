@@ -77,6 +77,8 @@ pub struct AgentRuntime {
     pub run_owner_cache: Arc<parking_lot::Mutex<RunOwnerCacheMap>>,
     /// Non-streaming LLM invoker for explicit `run_turn_with_call` callers.
     pub conversation_store: Arc<crate::conversation::CompatConversationStore>,
+    /// Workspace MCP configs activated via `/portal/v1/workspace/apply`.
+    pub applied_mcp: Arc<amf_contract::AppliedMcpRegistry>,
 }
 
 impl Clone for AgentRuntime {
@@ -91,6 +93,7 @@ impl Clone for AgentRuntime {
             workspace_mcp_cache: self.workspace_mcp_cache.clone(),
             run_owner_cache: self.run_owner_cache.clone(),
             conversation_store: self.conversation_store.clone(),
+            applied_mcp: self.applied_mcp.clone(),
         }
     }
 }
@@ -142,6 +145,7 @@ impl AgentRuntime {
             workspace_mcp_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             run_owner_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             conversation_store,
+            applied_mcp: Arc::new(amf_contract::AppliedMcpRegistry::new()),
         }
     }
 

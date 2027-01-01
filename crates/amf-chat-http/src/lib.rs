@@ -39,6 +39,7 @@ pub struct ChatHttpState {
     pub jwt_secret: String,
     pub jwt_alg: String,
     pub jwt_audience: String,
+    pub applied_mcp: Arc<amf_contract::AppliedMcpRegistry>,
 }
 
 impl ChatHttpState {
@@ -53,6 +54,7 @@ impl ChatHttpState {
             jwt_secret: std::env::var("AUTH_JWT_SECRET").unwrap_or_else(|_| "dev-secret".into()),
             jwt_alg: std::env::var("AUTH_JWT_ALG").unwrap_or_else(|_| "HS256".into()),
             jwt_audience: std::env::var("AUTH_JWT_AUDIENCE").unwrap_or_else(|_| "portal".into()),
+            applied_mcp: Arc::new(amf_contract::AppliedMcpRegistry::new()),
         }
     }
 }

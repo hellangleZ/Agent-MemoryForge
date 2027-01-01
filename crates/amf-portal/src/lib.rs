@@ -84,6 +84,7 @@ pub struct PortalState {
     pub memory_url_allowlist: Vec<String>,
     pub service_api_key: Option<String>,
     pub portal_config_path: Option<PathBuf>,
+    pub applied_mcp: Arc<amf_contract::AppliedMcpRegistry>,
 }
 
 impl PortalState {
@@ -130,10 +131,12 @@ impl PortalState {
                 .trim_end_matches('/')
                 .to_ascii_lowercase(),
             memory_url_allowlist: allowlist,
-            service_api_key: std::env::var("MEMORY_SERVICE_API_KEY")
-                .or_else(|_| std::env::var("AGENT_MEMORY_SERVICE_API_KEY"))
-                .ok(),
+            service_api_key: amf_contract::first_non_empty_env(&[
+                "MEMORY_SERVICE_API_KEY",
+                "AGENT_MEMORY_SERVICE_API_KEY",
+            ]),
             portal_config_path: std::env::var("PORTAL_CONFIG_PATH").ok().map(PathBuf::from),
+            applied_mcp: Arc::new(amf_contract::AppliedMcpRegistry::new()),
         }
     }
 }

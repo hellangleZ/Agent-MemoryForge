@@ -70,6 +70,7 @@ async fn portal_harness(
         memory_url_allowlist: vec![],
         service_api_key: service_key.map(str::to_string),
         portal_config_path: Some(config_path),
+        applied_mcp: std::sync::Arc::new(amf_contract::AppliedMcpRegistry::new()),
     });
     let _keep_dir = dir.keep();
     let app = portal_router().with_state(state);

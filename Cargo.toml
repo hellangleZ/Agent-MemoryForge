@@ -34,6 +34,7 @@ bytes = "1"
 chrono = { version = "0.4", features = ["clock", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 dashmap = "6"
+dotenvy = "0.15"
 figment = { version = "0.10", features = ["toml", "env"] }
 futures = "0.3"
 http = "1"
@@ -55,6 +56,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
 subtle = "2"
 tempfile = "3"
 thiserror = "2"

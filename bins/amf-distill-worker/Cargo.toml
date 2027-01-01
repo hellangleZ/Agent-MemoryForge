@@ -13,3 +13,4 @@ amf-distill = { path = "../../crates/amf-distill" }
 tracing-subscriber.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
+dotenvy.workspace = true

@@ -128,17 +128,18 @@ impl RuntimeStores {
                 backend.as_backend()
             };
 
-        let runtime = Arc::new(
-            AgentRuntime::new(AgentRuntimeDeps {
-                memory_backend,
-                conversation_store: conversations.clone(),
-                auth_store: auth_store.clone(),
-                usage_store: usage_store.clone(),
-                obs_store: obs_store.clone(),
-                config_store: config_trait.clone(),
-            })
-            .with_env_llm(),
-        );
+        let applied_mcp = Arc::new(amf_contract::AppliedMcpRegistry::new());
+        let mut agent_rt = AgentRuntime::new(AgentRuntimeDeps {
+            memory_backend,
+            conversation_store: conversations.clone(),
+            auth_store: auth_store.clone(),
+            usage_store: usage_store.clone(),
+            obs_store: obs_store.clone(),
+            config_store: config_trait.clone(),
+        })
+        .with_env_llm();
+        agent_rt.applied_mcp = applied_mcp.clone();
+        let runtime = Arc::new(agent_rt);
 
         let mut portal_cfg = PortalState::from_env(
             auth_store.clone(),
@@ -155,12 +156,14 @@ impl RuntimeStores {
         portal_cfg.memory_url_allowlist = config.memory_url_allowlist.clone();
         portal_cfg.service_api_key = config.service_api_key.clone();
         portal_cfg.portal_config_path = Some(config_path);
+        portal_cfg.applied_mcp = applied_mcp.clone();
         let portal_state = Arc::new(portal_cfg);
 
         let mut chat_cfg = ChatHttpState::new(runtime.clone(), obs_store.clone());
         chat_cfg.jwt_secret = config.jwt.secret.clone();
         chat_cfg.jwt_alg = config.jwt.algorithm.clone();
         chat_cfg.jwt_audience = config.jwt.audience.clone();
+        chat_cfg.applied_mcp = applied_mcp;
         let chat_http_state = Arc::new(chat_cfg);
 
         let mut full_chain_inner = FullChainState::from_env();

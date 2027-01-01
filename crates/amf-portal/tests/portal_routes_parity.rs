@@ -48,6 +48,7 @@ async fn harness_with_url(url: &str, service_key: Option<&str>) -> Harness {
         memory_url_allowlist: vec![],
         service_api_key: service_key.map(str::to_string),
         portal_config_path: Some(dir.path().join("portal_config.json")),
+        applied_mcp: std::sync::Arc::new(amf_contract::AppliedMcpRegistry::new()),
     });
     let app = portal_router().with_state(state);
     Harness {

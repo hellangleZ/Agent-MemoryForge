@@ -21,6 +21,7 @@ amf-metrics = { path = "../amf-metrics" }
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
+dotenvy.workspace = true
 figment.workspace = true
 futures.workspace = true
 reqwest.workspace = true

@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+amf-contract = { path = "../amf-contract" }
 amf-agent = { path = "../amf-agent" }
 amf-store = { path = "../amf-store" }
 axum.workspace = true
