@@ -177,6 +177,9 @@ pub async fn authenticate_principal_with_headers(
     auth_store: &dyn amf_store::AuthStore,
 ) -> Result<AuthPrincipal, String> {
     let mut p = authenticate_jwt(config, token)?;
+    if !auth_store.is_user_active(&p.sub).await.unwrap_or(true) {
+        return Err("User account is disabled".into());
+    }
     let hdr_ws = headers
         .get("x-workspace-id")
         .and_then(|v| v.to_str().ok())

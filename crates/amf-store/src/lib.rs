@@ -281,6 +281,9 @@ pub async fn resolve_portal_identity(
     if sub.is_empty() || tenant_id.is_empty() {
         return Err(StoreError::Unauthorized("Invalid access token".into()));
     }
+    if !auth_store.is_user_active(&sub).await.unwrap_or(true) {
+        return Err(StoreError::Unauthorized("User account is disabled".into()));
+    }
     let user = auth_store.get_user(&sub).await.ok().flatten();
     let role = match user.as_ref().map(|u| u.role.trim().to_ascii_lowercase()) {
         Some(r) if !r.is_empty() => {

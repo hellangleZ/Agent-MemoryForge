@@ -412,3 +412,65 @@ Automatic preference extraction is handled by async distillation rather than the
 
 Environment variable:
 - `PREFERENCE_REQUIRE_CONFIRMATION` (`1`/`0`) — controls explicit pending-preference confirmation handling. Defaults to `0`; set it to `1` for deployments that require manual preference approval.
+
+---
+
+## BY_RAG integration (memory backend, document fanout & enterprise account sync)
+
+All BY_RAG integration features are **opt-in and disabled by default**. When disabled (or when required URLs/keys are empty), AMF makes **zero** HTTP calls to `byrag-rag` sync endpoints and response schemas are **unchanged**.
+
+All `AGENT_MEMORY_BYRAG_*` variables are supported in `docker-compose.rust.yml` and `docker-compose.rust.prod.yml` (`memory` and `gateway` services) and documented in `env.full.example` and `.env.rust.example`.
+
+### 1. Memory backend (`profile=byrag` → `byrag-mem`)
+
+| Env variable | Default | Range / clamp | Behavior & security notes |
+|---|---|---|---|
+| `AMF_PROFILE` / `AGENT_MEMORY_BACKEND` | `simple` / `file_first` | `simple` \| `byrag` / `file_first` \| `byrag_http` | Set `byrag` + `byrag_http` to delegate memory to BY_RAG `byrag-mem`. `simple` uses local Markdown + SQLite FTS. |
+| `AGENT_MEMORY_BYRAG_BASE_URL` | unset (required for `byrag`) | URL string | Base URL of **`byrag-mem`** (e.g. `http://byrag-mem:8010`), **not** `byrag-rag` `/api/query`. |
+| `AGENT_MEMORY_BYRAG_SERVICE_KEY` | falls back to `AGENT_MEMORY_SERVICE_API_KEY` / `MEMORY_SERVICE_API_KEY` | secret string | Sent as `x-agent-memory-service-key` to `byrag-mem`. Never forwarded with end-user JWTs; redacted from logs. |
+| `AGENT_MEMORY_BYRAG_TIMEOUT_MS` | `7500` | ms | Per-call HTTP timeout to `byrag-mem` (never below explicit `timeout_ms + 2000` network margin). |
+| `AGENT_MEMORY_BYRAG_RETRIEVE_TIMEOUT_MS` | `2700` | clamped 300..=3000 | Total retrieval budget for `/v1/memory/context` fan-out/retrieve (`AGENT_MEMORY_BYRAG_RETRIEVE_TIMEOUT_MS`). |
+| `AGENT_MEMORY_BYRAG_RETRIEVE_ENABLED` | `true` | bool (`1/true/yes/on` vs `0/false/no/off`) | Set `false` to force per-tier fan-out instead of batch `/v1/memory/retrieve` (`/health` reports `retrieve: "fanout"` with HTTP 200 when upstream is healthy). |
+| `AGENT_MEMORY_BYRAG_FAIL_OPEN_SEARCH` / `AGENT_MEMORY_BYRAG_FAIL_OPEN_READ` | `true` | bool | Only fail-open on network/5xx errors — **`401` and `403` (including BY_RAG tenant allow-list rejection) are always propagated fail-closed**. |
+
+### 2. Document fanout (`AGENT_MEMORY_BYRAG_DOCS_*` — off by default)
+
+Fanout runs **only** when `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED` is truthy **AND** `AGENT_MEMORY_BYRAG_DOCS_URL` is non-empty **AND** `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` is non-empty. Empty strings (including compose defaults `${VAR:-}`) keep fanout safely off.
+
+| Env variable | Default | Range / clamp | Behavior & security notes |
+|---|---|---|---|
+| `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED` | `false` | `1/true/yes/on` | Master switch for document fanout on `/v1/memory/context` and `/v1/memory/retrieve`. |
+| `AGENT_MEMORY_BYRAG_DOCS_URL` | unset (`""`) | URL (trailing `/` stripped) | Base URL of **`byrag-rag`** (e.g. `http://byrag-api:8000`). Calls `POST {URL}/api/retrieve` only — never `/api/query`, never LLM. |
+| `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` | unset (`""`) | secret string | Sent as `X-Byrag-Tenant-Key`. Redacted in `Debug` formatting and never included in error responses or logs. Must match `byrag-rag` `BYRAG_TENANT_PROJECTION_KEY` (master key) or a per-tenant key in `BYRAG_TENANT_SERVICE_KEYS`. |
+| `AGENT_MEMORY_BYRAG_DOCS_TIMEOUT_MS` | `2000` | clamped `100..=15000` ms | Per-request timeout budget (connect timeout capped at min(1500ms, timeout)). |
+| `AGENT_MEMORY_BYRAG_DOCS_TOP_K` | `5` | clamped `1..=20` | `top_k` sent to `byrag-rag` `/api/retrieve` (request body key is `question`). |
+
+Identity headers sent to `byrag-rag` `/api/retrieve`:
+- `X-Tenant-Id` ← AMF `tenant_id`
+- `X-Workspace-Id` ← AMF `workspace_id`
+- `X-Actor-User-Id` ← caller `actor_user_id` (for JWT callers strictly the authenticated `sub`; body overrides cannot spoof it).
+
+### 3. User sync & deactivation bridge (`AGENT_MEMORY_BYRAG_USER_SYNC_*` — off by default)
+
+Bridge is active **only** when `AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED` is truthy **AND** the resolved URL is non-empty **AND** `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` is non-empty.
+
+| Env variable | Default | Range / clamp | Behavior & security notes |
+|---|---|---|---|
+| `AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED` | `false` | `1/true/yes/on` | Enables automatic push of `disable`/`enable` status changes to BY_RAG. **Does not** block local AMF disable when off or when BY_RAG is down (unless caller passes `"strict_byrag_sync": true`). |
+| `AGENT_MEMORY_BYRAG_RAG_URL` | falls back to `AGENT_MEMORY_BYRAG_DOCS_URL` | URL (trailing `/` stripped) | Base URL of **`byrag-rag`** for `POST {URL}/api/tenant/sync/users`. |
+| `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` | (shared with docs fanout) | secret string | Sent as `X-Byrag-Tenant-Key` on sync calls. BY_RAG accepts master key OR per-tenant key bound to the same `external_tenant_id`. Never logged. |
+| `AGENT_MEMORY_BYRAG_USER_SYNC_TIMEOUT_MS` | `2000` | clamped `100..=15000` ms | Per-batch HTTP timeout for `/api/tenant/sync/users` (connect timeout capped at min(1500ms, timeout)). |
+
+Bulk sync requests are chunked into batches of at most **500** users (matching BY_RAG's per-call limit) and are idempotent in BY_RAG, so retrying `/portal/v1/admin/byrag/sync-users` is safe.
+
+### 4. Local user deactivation state (`portal_user_status`)
+
+- Stored in a dedicated table `portal_user_status (username PRIMARY KEY, tenant_id, is_active, updated_at)` created via `CREATE TABLE IF NOT EXISTS` — **does not alter `portal_users` schema**, so existing DB files, `sdk-compat` tools and migrations remain untouched.
+- Users without a row in `portal_user_status` are **active by default** (`is_active = true`).
+- Disabling a user immediately (same transaction in `SqliteAuthStore`):
+  - upserts `is_active = 0`;
+  - sets `revoked = 1` on all `portal_refresh_tokens` for that username and revokes their `portal_refresh_families`.
+- Checked on **every** protected request without a long-lived cache (direct indexed SQLite lookup in `spawn_blocking`, sub-millisecond):
+  - Gateway JWT auth (`authenticate_principal_with_headers` → all `/v1/memory/*` and chat routes);
+  - Portal JWT auth (`resolve_portal_identity` → `/portal/v1/me` and all `/portal/v1/*` routes);
+  - Login (`/portal/v1/login`) and token refresh (`/portal/v1/token/refresh`).

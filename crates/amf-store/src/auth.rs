@@ -549,12 +549,29 @@ pub trait AuthStore: Send + Sync {
     /// Validate + revoke old refresh token atomically (or persist family revocation on reuse).
     /// The caller then issues the replacement refresh token with the returned `family_id`.
     async fn validate_and_rotate_refresh(&self, refresh_token: &str) -> StoreResult<RefreshRecord>;
+    /// Whether a user account is active (not disabled via admin offboarding).
+    /// Default returns `true` so custom/legacy `AuthStore` implementations stay source-compatible.
+    async fn is_user_active(&self, _username: &str) -> StoreResult<bool> {
+        Ok(true)
+    }
+    /// Set a user's active/disabled flag (default no-op for custom impls without status storage).
+    async fn set_user_active(&self, _username: &str, _is_active: bool) -> StoreResult<()> {
+        Ok(())
+    }
+    /// Map of `username -> is_active` for overrides recorded for a tenant (None = all).
+    async fn user_active_map(
+        &self,
+        _tenant_id: Option<&str>,
+    ) -> StoreResult<std::collections::HashMap<String, bool>> {
+        Ok(std::collections::HashMap::new())
+    }
 }
 
 struct InMemoryAuthInner {
     users: HashMap<String, UserRecord>,
     refresh: HashMap<String, RefreshRecord>,
     family_revoked: HashMap<String, bool>,
+    user_active: HashMap<String, bool>,
 }
 
 #[derive(Clone)]
@@ -587,6 +604,7 @@ impl InMemoryAuthStore {
                 users: HashMap::new(),
                 refresh: HashMap::new(),
                 family_revoked: HashMap::new(),
+                user_active: HashMap::new(),
             })),
             token_secret,
             refresh_ttl_s: refresh_ttl_s.max(1),
@@ -850,6 +868,42 @@ impl AuthStore for InMemoryAuthStore {
             ..rec
         })
     }
+    async fn is_user_active(&self, username: &str) -> StoreResult<bool> {
+        Ok(self
+            .inner
+            .lock()
+            .user_active
+            .get(username)
+            .copied()
+            .unwrap_or(true))
+    }
+    async fn set_user_active(&self, username: &str, is_active: bool) -> StoreResult<()> {
+        let mut g = self.inner.lock();
+        g.user_active.insert(username.to_string(), is_active);
+        if !is_active {
+            let mut fams = Vec::new();
+            for rec in g.refresh.values_mut() {
+                if rec.username == username {
+                    rec.revoked = true;
+                    fams.push(rec.family_id.clone());
+                }
+            }
+            for f in fams {
+                g.family_revoked.insert(f, true);
+            }
+        }
+        Ok(())
+    }
+    async fn user_active_map(&self, tenant_id: Option<&str>) -> StoreResult<HashMap<String, bool>> {
+        let g = self.inner.lock();
+        let mut out = HashMap::new();
+        for (u, rec) in &g.users {
+            if tenant_id.map(|t| rec.tenant_id == t).unwrap_or(true) {
+                out.insert(u.clone(), g.user_active.get(u).copied().unwrap_or(true));
+            }
+        }
+        Ok(out)
+    }
 }
 
 pub struct SqliteAuthStore {
@@ -938,6 +992,12 @@ impl SqliteAuthStore {
               revoked INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_portal_refresh_family ON portal_refresh_tokens(family_id);
+            CREATE TABLE IF NOT EXISTS portal_user_status (
+              username TEXT PRIMARY KEY,
+              tenant_id TEXT NOT NULL,
+              is_active INTEGER NOT NULL DEFAULT 1,
+              updated_at INTEGER NOT NULL
+            );
             "#,
         )?;
         // Python auth_store.py legacy migration: add `role` column when missing and backfill admin tenants.
@@ -1366,5 +1426,93 @@ impl AuthStore for SqliteAuthStore {
         })
         .await
         .map_err(|e| StoreError::Backend(format!("sqlite task join failed: {e}")))?
+    }
+    async fn is_user_active(&self, username: &str) -> StoreResult<bool> {
+        let conn_arc = self.conn.clone();
+        let username = username.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn_arc.lock();
+            let mut stmt = conn
+                .prepare_cached("SELECT is_active FROM portal_user_status WHERE username = ?1")?;
+            let mut rows = stmt.query(rusqlite::params![username])?;
+            match rows.next()? {
+                Some(r) => {
+                    let v: i64 = r.get(0)?;
+                    Ok(v != 0)
+                }
+                None => Ok(true),
+            }
+        })
+        .await
+        .map_err(|e| StoreError::Backend(format!("is_user_active join failed: {e}")))?
+    }
+    async fn set_user_active(&self, username: &str, is_active: bool) -> StoreResult<()> {
+        let conn_arc = self.conn.clone();
+        let username = username.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn_arc.lock();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let now = chrono::Utc::now().timestamp();
+            let tenant_id: String = tx
+                .query_row(
+                    "SELECT tenant_id FROM portal_users WHERE username = ?1",
+                    rusqlite::params![username],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            tx.execute(
+                "INSERT INTO portal_user_status (username, tenant_id, is_active, updated_at) VALUES (?1, ?2, ?3, ?4)                  ON CONFLICT(username) DO UPDATE SET is_active = excluded.is_active, tenant_id = excluded.tenant_id, updated_at = excluded.updated_at",
+                rusqlite::params![username, tenant_id, if is_active { 1 } else { 0 }, now],
+            )?;
+            if !is_active {
+                tx.execute(
+                    "UPDATE portal_refresh_tokens SET revoked = 1 WHERE username = ?1",
+                    rusqlite::params![username],
+                )?;
+                tx.execute(
+                    "UPDATE portal_refresh_families SET revoked = 1 WHERE family_id IN (SELECT DISTINCT family_id FROM portal_refresh_tokens WHERE username = ?1)",
+                    rusqlite::params![username],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| StoreError::Backend(format!("set_user_active join failed: {e}")))?
+    }
+    async fn user_active_map(&self, tenant_id: Option<&str>) -> StoreResult<HashMap<String, bool>> {
+        let conn_arc = self.conn.clone();
+        let tenant_id = tenant_id.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn_arc.lock();
+            let mut out = HashMap::new();
+            match tenant_id {
+                Some(t) => {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT username, is_active FROM portal_user_status WHERE tenant_id = ?1",
+                    )?;
+                    let rows = stmt.query_map(rusqlite::params![t], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    })?;
+                    for row in rows {
+                        let (u, a) = row?;
+                        out.insert(u, a != 0);
+                    }
+                }
+                None => {
+                    let mut stmt =
+                        conn.prepare_cached("SELECT username, is_active FROM portal_user_status")?;
+                    let rows =
+                        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+                    for row in rows {
+                        let (u, a) = row?;
+                        out.insert(u, a != 0);
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| StoreError::Backend(format!("user_active_map join failed: {e}")))?
     }
 }

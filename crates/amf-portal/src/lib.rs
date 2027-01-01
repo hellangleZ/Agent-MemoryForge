@@ -8,9 +8,10 @@
 //! - Portal HTML shell is exposed via [`portal_shell_html`] and [`shell_router`] (mounted at `/portal-shell`,
 //!   never colliding with `/api`, `/v1/*` or Next.js `portal-ui`).
 
-mod handlers;
+pub(crate) mod handlers;
 pub mod mcp;
 mod monitoring;
+pub mod user_admin_sync;
 
 pub use handlers::PortalMeResponse;
 
@@ -237,6 +238,22 @@ pub fn portal_router() -> Router<Arc<PortalState>> {
         .route(
             "/portal/v1/admin/users/{username}/password",
             post(handlers::reset_admin_user_password),
+        )
+        .route(
+            "/portal/v1/admin/users/disable",
+            post(user_admin_sync::disable_user),
+        )
+        .route(
+            "/portal/v1/admin/users/enable",
+            post(user_admin_sync::enable_user),
+        )
+        .route(
+            "/portal/v1/admin/users/status",
+            get(user_admin_sync::list_user_status),
+        )
+        .route(
+            "/portal/v1/admin/byrag/sync-users",
+            post(user_admin_sync::bulk_sync_users),
         )
 }
 
