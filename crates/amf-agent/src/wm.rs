@@ -48,6 +48,48 @@ pub async fn put_wm(
     conversation_id: &str,
     state: &Map<String, Value>,
 ) -> anyhow::Result<Value> {
+    put_wm_with_ttl(
+        backend,
+        tenant_id,
+        workspace_id,
+        user_id,
+        actor_id,
+        actor_role,
+        conversation_id,
+        state,
+        default_wm_ttl_s(),
+    )
+    .await
+}
+
+pub const DEFAULT_WM_TTL_S: i64 = 7 * 24 * 3600;
+
+/// Default WM TTL from policy/env (`wm_ttl_s`, env `WM_TTL_S`, fallback 7 days = 604800s).
+pub fn default_wm_ttl_s() -> i64 {
+    std::env::var("WM_TTL_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_WM_TTL_S)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn put_wm_with_ttl(
+    backend: &dyn amf_contract::MemoryBackend,
+    tenant_id: &str,
+    workspace_id: &str,
+    user_id: &str,
+    actor_id: &str,
+    actor_role: &str,
+    conversation_id: &str,
+    state: &Map<String, Value>,
+    wm_ttl_s: i64,
+) -> anyhow::Result<Value> {
+    let ttl_s = if wm_ttl_s > 0 {
+        wm_ttl_s
+    } else {
+        default_wm_ttl_s()
+    };
     backend
         .write(WriteRequest {
             tenant_id: tenant_id.into(),
@@ -60,6 +102,7 @@ pub async fn put_wm(
                 m.insert("user_id".into(), json!(user_id));
                 m.insert("task_id".into(), json!(conversation_id));
                 m.insert("state".into(), Value::Object(state.clone()));
+                m.insert("ttl_s".into(), json!(ttl_s));
                 m
             },
             target: None,
@@ -72,7 +115,7 @@ pub async fn put_wm(
             relation: None,
             obj: None,
             state: None,
-            ttl_s: None,
+            ttl_s: Some(ttl_s),
             actor_user_id: Some(actor_id.into()),
             actor_role: Some(actor_role.into()),
         })
@@ -87,6 +130,7 @@ pub fn next_wm_step(state: Option<&Value>) -> Option<Map<String, Value>> {
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_lowercase()
         != "active"
     {
@@ -96,15 +140,22 @@ pub fn next_wm_step(state: Option<&Value>) -> Option<Map<String, Value>> {
         let Some(so) = s.as_object() else { continue };
         let st = so
             .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("todo")
+            .map(|v| crate::util::py_str(Some(v)))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "todo".into())
+            .trim()
             .to_lowercase();
-        let text = so.get("text").and_then(Value::as_str).unwrap_or("");
+        let text = so
+            .get("text")
+            .map(|v| crate::util::py_str(Some(v)).trim().to_string())
+            .unwrap_or_default();
         if st != "done" && !text.trim().is_empty() {
             let id = so
                 .get("id")
                 .map(|v| crate::util::py_str(Some(v)))
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .trim()
+                .to_string();
             return Some(
                 json!({"id": id, "text": text, "status": st})
                     .as_object()
@@ -120,16 +171,41 @@ pub fn has_active_step_mode_wm(state: Option<&Value>) -> bool {
     let Some(obj) = state.and_then(Value::as_object) else {
         return false;
     };
-    if obj
+    let mode = obj
         .get("mode")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_lowercase()
-        != "step_mode"
-    {
+        .map(|v| crate::util::py_str(Some(v)).trim().to_lowercase())
+        .unwrap_or_default();
+    if mode != "step_mode" {
         return false;
     }
-    next_wm_step(Some(&Value::Object(obj.clone()))).is_some()
+    let status = obj
+        .get("status")
+        .map(|v| crate::util::py_str(Some(v)).trim().to_lowercase())
+        .unwrap_or_default();
+    if status != "active" {
+        return false;
+    }
+    let Some(steps) = obj.get("steps").and_then(Value::as_array) else {
+        return false;
+    };
+    for step in steps {
+        let Some(so) = step.as_object() else { continue };
+        let st = so
+            .get("status")
+            .map(|v| crate::util::py_str(Some(v)))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "todo".into())
+            .trim()
+            .to_lowercase();
+        let text = so
+            .get("text")
+            .map(|v| crate::util::py_str(Some(v)).trim().to_string())
+            .unwrap_or_default();
+        if !text.is_empty() && st != "done" {
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -288,7 +364,13 @@ pub async fn manage_working_memory(
                 return json!({"status": "error", "message": "no wm state found"});
             };
             let mut obj = existing.as_object().cloned().unwrap_or_default();
-            if obj.get("status").and_then(Value::as_str).unwrap_or("") != "active" {
+            if !obj
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("active")
+            {
                 return json!({"status": "error", "message": "wm is not active"});
             }
             let step_id = args
@@ -434,5 +516,233 @@ async fn write_result(
         }
         Ok(other) => other,
         Err(e) => json!({"status": "error", "message": e.to_string()}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amf_contract::{
+        BackendError, DeleteRequest, GetRequest, MemoryBackend, ReadRequest, SearchRequest,
+        WriteRequest,
+    };
+    use async_trait::async_trait;
+    use parking_lot::Mutex;
+
+    struct WmBackend {
+        state: Mutex<Option<Value>>,
+        last_write: Mutex<Option<WriteRequest>>,
+    }
+
+    #[async_trait]
+    impl MemoryBackend for WmBackend {
+        fn name(&self) -> &str {
+            "wm"
+        }
+        async fn write(&self, req: WriteRequest) -> Result<Value, BackendError> {
+            if let Some(st) = req.metadata.get("state") {
+                *self.state.lock() = Some(st.clone());
+            }
+            *self.last_write.lock() = Some(req);
+            Ok(json!({"status": "success"}))
+        }
+        async fn search(&self, _r: SearchRequest) -> Result<Value, BackendError> {
+            Ok(json!({"hits": []}))
+        }
+        async fn read(&self, _r: ReadRequest) -> Result<Value, BackendError> {
+            Ok(self.state.lock().clone().unwrap_or(Value::Null))
+        }
+        async fn get(&self, _r: GetRequest) -> Result<Value, BackendError> {
+            Ok(Value::Null)
+        }
+        async fn delete(&self, _r: DeleteRequest) -> Result<Value, BackendError> {
+            Ok(json!({}))
+        }
+        async fn stats(&self, _t: &str, _w: &str) -> Result<Value, BackendError> {
+            Ok(json!({}))
+        }
+        async fn rebuild_index(&self, _t: &str, _w: &str) -> Result<Value, BackendError> {
+            Ok(json!({}))
+        }
+        async fn status(&self) -> Value {
+            json!({})
+        }
+    }
+
+    #[tokio::test]
+    async fn wm_lifecycle_and_default_7_day_ttl() {
+        let backend = WmBackend {
+            state: Mutex::new(None),
+            last_write: Mutex::new(None),
+        };
+        let b = &backend;
+        let start = manage_working_memory(b, "t", "w", "u1", "u1", "user", "conv1", &json!({
+            "action": "start", "goal": "Build X", "steps": [{"id": "1", "text": "Do A"}, {"id": "2", "text": "Do B"}]
+        })).await;
+        assert_eq!(start["status"], "success");
+        assert_eq!(start["data"]["status"], "active");
+        let w = backend.last_write.lock().clone().unwrap();
+        assert_eq!(
+            w.ttl_s,
+            Some(604800),
+            "default WM TTL must be 7 days (604800s)"
+        );
+        assert_eq!(
+            w.metadata.get("ttl_s").and_then(Value::as_i64),
+            Some(604800)
+        );
+
+        // Duplicate start rejected while active.
+        let dup = manage_working_memory(
+            b,
+            "t",
+            "w",
+            "u1",
+            "u1",
+            "user",
+            "conv1",
+            &json!({"action": "start", "goal": "Y"}),
+        )
+        .await;
+        assert_eq!(dup["status"], "error");
+        assert!(dup["message"]
+            .as_str()
+            .unwrap()
+            .contains("wm already active"));
+
+        let upd = manage_working_memory(
+            b,
+            "t",
+            "w",
+            "u1",
+            "u1",
+            "user",
+            "conv1",
+            &json!({"action": "update_step", "step_id": "1", "status": "done"}),
+        )
+        .await;
+        assert_eq!(upd["status"], "success");
+        let next = next_wm_step(backend.state.lock().as_ref());
+        assert_eq!(next.unwrap()["id"], "2", "next_wm_step skips done steps");
+
+        let bad_status = manage_working_memory(
+            b,
+            "t",
+            "w",
+            "u1",
+            "u1",
+            "user",
+            "conv1",
+            &json!({"action": "update_step", "step_id": "2", "status": "invalid"}),
+        )
+        .await;
+        assert_eq!(bad_status["status"], "error");
+
+        let cancelled = manage_working_memory(
+            b,
+            "t",
+            "w",
+            "u1",
+            "u1",
+            "user",
+            "conv1",
+            &json!({"action": "cancel", "reason": "user asked"}),
+        )
+        .await;
+        assert_eq!(cancelled["status"], "success");
+        assert_eq!(cancelled["data"]["status"], "cancelled");
+        assert_eq!(cancelled["data"]["cancel_reason"], "user asked");
+
+        let completed_after_cancel = manage_working_memory(
+            b,
+            "t",
+            "w",
+            "u1",
+            "u1",
+            "user",
+            "conv1",
+            &json!({"action": "complete", "summary": "x"}),
+        )
+        .await;
+        assert_eq!(completed_after_cancel["status"], "success");
+        assert_eq!(
+            completed_after_cancel["data"]["status"], "cancelled",
+            "cancelled is terminal"
+        );
+
+        let not_active_upd = manage_working_memory(
+            b,
+            "t",
+            "w",
+            "u1",
+            "u1",
+            "user",
+            "conv1",
+            &json!({"action": "update_step", "step_id": "2", "status": "done"}),
+        )
+        .await;
+        assert_eq!(not_active_upd["status"], "error");
+
+        // Complete active task -> done is terminal too.
+        let b2 = WmBackend {
+            state: Mutex::new(Some(
+                json!({"wm_id": "c2", "status": "active", "goal": "G", "steps": []}),
+            )),
+            last_write: Mutex::new(None),
+        };
+        let done = manage_working_memory(
+            &b2,
+            "t",
+            "w",
+            "u1",
+            "u1",
+            "user",
+            "c2",
+            &json!({"action": "complete", "summary": "finished"}),
+        )
+        .await;
+        assert_eq!(done["data"]["status"], "done");
+        assert_eq!(done["data"]["completion_summary"], "finished");
+        let cancel_after_done = manage_working_memory(
+            &b2,
+            "t",
+            "w",
+            "u1",
+            "u1",
+            "user",
+            "c2",
+            &json!({"action": "cancel"}),
+        )
+        .await;
+        assert_eq!(cancel_after_done["data"]["status"], "done");
+
+        // Policy/custom wm_ttl_s honored via put_wm_with_ttl.
+        put_wm_with_ttl(&b2, "t", "w", "u1", "u1", "user", "c2", &Map::new(), 120)
+            .await
+            .unwrap();
+        assert_eq!(b2.last_write.lock().as_ref().unwrap().ttl_s, Some(120));
+    }
+
+    #[tokio::test]
+    async fn wm_policy_ttl_from_config() {
+        let b = WmBackend {
+            state: Mutex::new(None),
+            last_write: Mutex::new(None),
+        };
+        let policy = crate::context_builder::MemoryPolicy::from_config(&json!({"wm_ttl_s": 3600}));
+        put_wm_with_ttl(
+            &b,
+            "t",
+            "w",
+            "u1",
+            "u1",
+            "user",
+            "c",
+            &Map::new(),
+            policy.wm_ttl_s,
+        )
+        .await
+        .unwrap();
+        assert_eq!(b.last_write.lock().as_ref().unwrap().ttl_s, Some(3600));
     }
 }

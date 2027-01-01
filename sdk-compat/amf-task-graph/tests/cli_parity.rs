@@ -335,6 +335,7 @@ async fn dag_executes_in_dependency_order_and_persists_artifacts() {
 
     // Exact keys printed by Python `OrchestrationResult.as_dict()`.
     let expected_keys: BTreeSet<&str> = [
+        "status",
         "run_id",
         "goal",
         "final",
@@ -351,6 +352,7 @@ async fn dag_executes_in_dependency_order_and_persists_artifacts() {
         .map(String::as_str)
         .collect();
     assert_eq!(actual_keys, expected_keys);
+    assert_eq!(val["status"], "ok");
 
     assert_eq!(val["goal"], "Ship feature");
     assert_eq!(val["final"], "FINAL_SYNTHESIZED_ANSWER");
@@ -919,4 +921,35 @@ async fn llm_env_resolution_supports_llm_aliases_and_validates_provider_and_styl
         .unwrap();
     assert!(!no_creds.status.success());
     assert!(String::from_utf8_lossy(&no_creds.stderr).contains("No LLM provider configured"));
+}
+
+/// Port of `tests/unit/test_scripts_run_task_graph.py`:
+/// `planner-md` read from file, `--no-artifacts`, output JSON contains `"status"`, exit code 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_task_graph_main_mock_llm_planner_md_and_no_artifacts() {
+    let servers = start_mock_servers().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let planner_md = tmp.path().join("planner.md");
+    std::fs::write(&planner_md, "hello").unwrap();
+
+    let out = BinaryRun::new(&servers.memory_url, "hi")
+        .arg("--planner-md", planner_md.to_str().unwrap())
+        .flag("--no-artifacts")
+        .run(&servers.llm_url)
+        .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("status"), "stdout={stdout}");
+    let val: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(val["status"], "ok");
+    {
+        let calls = servers.state.llm_calls.lock().unwrap();
+        assert_eq!(calls[0].body["messages"][0]["content"], "hello");
+    }
+    assert!(servers.state.memory_writes.lock().unwrap().is_empty());
 }

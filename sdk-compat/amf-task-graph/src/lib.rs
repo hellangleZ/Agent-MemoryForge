@@ -7,7 +7,9 @@
 
 use amf_agent::execution::extract_text_response;
 use amf_agent::runtime::LlmClient;
-use amf_agent::task_graph::{validate_task_graph, TaskGraph, TaskGraphOrchestrator, TurnFn};
+use amf_agent::task_graph::{
+    validate_task_graph, LlmTaskGraphPlanner, TaskGraph, TaskGraphOrchestrator, TurnFn,
+};
 use amf_agent::OpenAICompatLlmClient;
 use amf_contract::{
     BackendError, DeleteRequest, GetRequest, MemoryBackend, ReadRequest, RetrieveData,
@@ -384,6 +386,14 @@ impl MemoryBackend for HttpMemoryBackend {
                 .to_string();
             if !actor.is_empty() {
                 if obj
+                    .get("actor_role")
+                    .and_then(Value::as_str)
+                    .map(|r| r.trim().is_empty())
+                    .unwrap_or(true)
+                {
+                    obj.insert("actor_role".into(), Value::String("user".to_string()));
+                }
+                if obj
                     .get("user_id")
                     .and_then(Value::as_str)
                     .map(|u| u.trim().is_empty())
@@ -607,12 +617,8 @@ pub fn validate_python_graph(graph: &TaskGraph) -> Result<(), String> {
     }
 }
 
-/// Planner (`LLMTaskGraphPlanner`) and `TaskGraphOrchestrator.run` loop with
-/// Python's `max_replans = 1` behavior:
-/// - Planning/JSON parse failures (`TaskGraphPlanError`) are NOT retried in
-///   Python (`except (TaskGraphValidationError, TaskGraphExecutionError)` only).
-/// - Validation errors and execution errors (`TaskGraphExecutionError`) trigger
-///   one `replan` call with the planner error appended to the prompt.
+/// Planner (`LlmTaskGraphPlanner`) and `TaskGraphOrchestrator` planner-driven `run` loop
+/// (via `TaskGraphOrchestrator::run_with_planner_max` with Python's default `max_replans = 1`).
 pub async fn plan_and_run(
     args: &CliArgs,
     system_instructions: &str,
@@ -646,89 +652,10 @@ pub async fn plan_and_run(
         tracking_enabled,
         isolation_mode: args.isolation.clone(),
     };
-    let planner = PlannerClient {
-        llm,
-        model,
-        system_instructions: system_instructions.to_string(),
-    };
-
-    let max_replans = 1usize;
-    let mut last_error: Option<String> = None;
-    for attempt in 0..=max_replans {
-        let graph = if attempt > 0 {
-            let err = last_error.clone().unwrap_or_default();
-            planner
-                .replan(&args.message, &err)
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to plan a valid TaskGraph: {e}"))?
-        } else {
-            planner.plan(&args.message).await?
-        };
-
-        if let Err(msg) = validate_python_graph(&graph) {
-            last_error = Some(msg);
-            if attempt >= max_replans {
-                anyhow::bail!("{}", last_error.unwrap());
-            }
-            continue;
-        }
-
-        match orchestrator.execute(&graph, &args.message, None).await {
-            Ok(value) => return Ok(value),
-            Err(err) => {
-                // Classify only orchestrator validation/execution failures as
-                // `TaskGraphExecutionError` (replan-eligible); LLM network/auth
-                // failures propagate like Python's `LLMClientError`.
-                let msg = err.to_string();
-                if is_execution_error(&msg) {
-                    last_error = Some(msg);
-                    if attempt >= max_replans {
-                        return Err(err);
-                    }
-                    continue;
-                }
-                return Err(err);
-            }
-        }
-    }
-
-    Err(anyhow::anyhow!("Failed to plan a valid TaskGraph"))
-}
-
-fn is_execution_error(msg: &str) -> bool {
-    let m = msg.to_ascii_lowercase();
-    m.starts_with("unknown agent_id=")
-        || m.starts_with("deadlock:")
-        || m.contains("missing runtime")
-        || m.contains("memory_write is required")
-        || m.contains("memory client must be scoped")
-}
-
-struct PlannerClient {
-    llm: Arc<dyn LlmClient>,
-    model: String,
-    system_instructions: String,
-}
-
-impl PlannerClient {
-    async fn plan(&self, user_query: &str) -> anyhow::Result<TaskGraph> {
-        let messages = vec![
-            json!({"role": "system", "content": self.system_instructions}),
-            json!({"role": "user", "content": user_query}),
-        ];
-        let raw = self.llm.complete(&self.model, messages, &[], 0.2).await?;
-        let text = extract_text_response(&raw);
-        let json_text = extract_json_object(text.trim());
-        TaskGraph::from_json(&json_text)
-            .map_err(|e| anyhow::anyhow!("Failed to parse TaskGraph JSON: {e}"))
-    }
-
-    async fn replan(&self, user_query: &str, error: &str) -> anyhow::Result<TaskGraph> {
-        let prompt = format!(
-            "{user_query}\n\nPlanner error:\n{error}\n\nReturn a corrected TaskGraph JSON only."
-        );
-        self.plan(&prompt).await
-    }
+    let planner = LlmTaskGraphPlanner::new(llm, system_instructions.to_string()).with_model(model);
+    orchestrator
+        .run_with_planner_max(&planner, &args.message, None, 1)
+        .await
 }
 
 /// Read coordinator instructions from `--planner-md`.

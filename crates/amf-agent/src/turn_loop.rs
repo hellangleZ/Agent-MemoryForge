@@ -69,6 +69,52 @@ fn is_step_decline_no(text: &str) -> bool {
     )
 }
 
+async fn collect_workspace_mcp_resources(
+    rt: &AgentRuntime,
+    cfg: &Value,
+    ctx: &ChatCallContext,
+    active_step_mode_wm: bool,
+    last_user: &str,
+) -> Vec<Value> {
+    let _ = active_step_mode_wm;
+    let clients = rt
+        .workspace_mcp_clients(cfg, &ctx.tenant_id, &ctx.workspace_id)
+        .await;
+    if clients.is_empty() {
+        return Vec::new();
+    }
+    let mut ns_keys: Vec<String> = clients.keys().cloned().collect();
+    ns_keys.sort();
+    let mut out = Vec::new();
+    for ns in ns_keys {
+        let Some(client) = clients.get(&ns) else {
+            continue;
+        };
+        let fut = client.list_resources();
+        if let Ok(Ok(list)) =
+            tokio::time::timeout(std::time::Duration::from_millis(1500), fut).await
+        {
+            for r in list.into_iter().take(20) {
+                if let Some(mut obj) = r.as_object().cloned() {
+                    if let Some(uri) = obj.get("uri").and_then(Value::as_str) {
+                        if uri.contains("://") || uri.starts_with("mcp") {
+                            obj.insert("uri".into(), Value::String(uri.to_string()));
+                        } else {
+                            obj.insert("uri".into(), Value::String(format!("{ns}://{uri}")));
+                        }
+                        out.push(Value::Object(obj));
+                    }
+                }
+            }
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let _ = last_user;
+    out
+}
+
 impl AgentRuntime {
     pub(crate) async fn emit_audit(
         &self,
@@ -340,8 +386,10 @@ impl AgentRuntime {
             }
         }
 
-        // System prompt resolution (workspace default -> custom agent -> per-request override).
-        let mut system_prompt = cfg
+        // System prompt resolution (Python `core_routes.py:1051-1074` + `demo_agent.py:405-428`).
+        // `default_system_prompt` (workspace -> custom agent -> req.system_prompt) is the override;
+        // persona prompt for non-custom agents comes from `agent_def.system_prompt`.
+        let mut override_prompt = cfg
             .get("tenant_workspace_system_prompts")
             .and_then(|v| v.get(&ctx.tenant_id))
             .and_then(|v| v.get(&ctx.workspace_id))
@@ -356,15 +404,14 @@ impl AgentRuntime {
             .unwrap_or_default();
         if let Some(ref cs) = custom_spec {
             if !cs.system_prompt.trim().is_empty() {
-                system_prompt = cs.system_prompt.trim().to_string();
+                override_prompt = cs.system_prompt.trim().to_string();
             }
         }
         if let Some(ref sp) = req.system_prompt {
             if !sp.trim().is_empty() {
-                system_prompt = sp.trim().to_string();
+                override_prompt = sp.trim().to_string();
             }
         }
-        let _base_prompt = system_prompt.clone();
 
         let llm_client = match self.resolve_llm_client().await {
             Some(c) => c,
@@ -706,6 +753,43 @@ impl AgentRuntime {
             };
         }
 
+        // Persona prompt: Python `PortalCustomAgent.get_system_prompt()` returns
+        // `_custom_system_prompt` (which equals `default_system_prompt` or fallback),
+        // and built-in agents return `agent_def.system_prompt`.
+        let persona_prompt = if let Some(ref cs) = custom_spec {
+            if !override_prompt.trim().is_empty() {
+                override_prompt.trim().to_string()
+            } else {
+                let p = cs.system_prompt.trim();
+                if p.is_empty() {
+                    "You are a helpful assistant.".into()
+                } else {
+                    p.to_string()
+                }
+            }
+        } else {
+            agent_def
+                .as_ref()
+                .map(|d| d.system_prompt.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "You are a helpful assistant.".into())
+        };
+        // For custom agents the prompt is already `default_system_prompt` inside
+        // `ContextBuilder`, so Python `run_turn` only prepends `config["system_prompt"]`
+        // for non-custom `DemoAgent`s... Actually `DemoAgent.run_turn` reads
+        // `self.runtime.config["system_prompt"]` for all `DemoAgent` subclasses including
+        // `PortalCustomAgent`; when custom_prompt == default_system_prompt Python prepends
+        // the same string twice. Match Python exact behavior:
+        // `PortalCustomAgent` gets `config["system_prompt"] = default_system_prompt` so Python
+        // produces `[override, persona(same), MEMORY_RULES, ...]` -> dedup would drop one,
+        // keep persona once to avoid duplicate prompt bloat while preserving exact text.
+        let effective_override =
+            if custom_spec.is_some() && override_prompt.trim() == persona_prompt.trim() {
+                String::new()
+            } else {
+                override_prompt.clone()
+            };
+
         // Python's `chat()` calls `store.put` BEFORE `run_turn` (with incoming user messages already merged).
         let _ = self
             .conversation_store
@@ -732,6 +816,19 @@ impl AgentRuntime {
         }
         context_builder::prune_history(&mut history_trimmed, 100);
 
+        // Fetch current conversation WM once for step-mode steering & tool visibility.
+        let current_wm = crate::wm::get_wm(
+            self.deps.memory_backend.as_ref(),
+            &ctx.tenant_id,
+            &ctx.workspace_id,
+            &user_id,
+            &user_id,
+            &actor_role,
+            &conv_id,
+        )
+        .await;
+        let active_step_mode_wm = crate::wm::has_active_step_mode_wm(current_wm.as_ref());
+
         let turn_tools = self
             .build_turn_tools(
                 &cfg,
@@ -741,6 +838,7 @@ impl AgentRuntime {
                 &custom_tools,
                 &conv_id,
                 &user_role,
+                active_step_mode_wm,
             )
             .await;
         self.emit_audit(
@@ -769,6 +867,10 @@ impl AgentRuntime {
 
         let mut streamed_tokens = false;
         if answer_opt.is_none() {
+            // Gather MCP resource index from connected workspace MCP clients (bounded & fail-open).
+            let mcp_resources =
+                collect_workspace_mcp_resources(self, &cfg, &ctx, active_step_mode_wm, &last_user)
+                    .await;
             let prompt_messages = self
                 .build_prompt_messages(
                     &ctx,
@@ -779,7 +881,11 @@ impl AgentRuntime {
                     &conv_id,
                     &last_user,
                     &history_trimmed,
-                    &system_prompt,
+                    &persona_prompt,
+                    &effective_override,
+                    active_step_mode_wm,
+                    current_wm.as_ref(),
+                    &mcp_resources,
                 )
                 .await;
             let model_for_turn = model_name.clone();

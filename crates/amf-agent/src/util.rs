@@ -113,6 +113,96 @@ fn py_json_string(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
+/// Python `json.dumps(s, ensure_ascii=True)` string literal encoding.
+pub fn py_json_string_ensure_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if !(0x20..=0x7e).contains(&(c as u32)) => {
+                let code = c as u32;
+                if code <= 0xffff {
+                    out.push_str(&format!("\\u{code:04x}"));
+                } else {
+                    let v = code - 0x10000;
+                    let hi = 0xd800 + (v >> 10);
+                    let lo = 0xdc00 + (v & 0x3ff);
+                    out.push_str(&format!("\\u{hi:04x}\\u{lo:04x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Exact Python `json.dumps(value, sort_keys=True)` (default `separators=(', ', ': ')`,
+/// `ensure_ascii=True`).
+pub fn python_json_dumps_sorted(value: &Value) -> String {
+    match value {
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                if !n.is_i64() && !n.is_u64() {
+                    return format_py_float(f);
+                }
+            }
+            n.to_string()
+        }
+        Value::String(s) => py_json_string_ensure_ascii(s),
+        Value::Array(arr) => {
+            let items: Vec<String> = arr.iter().map(python_json_dumps_sorted).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let items: Vec<String> = keys
+                .into_iter()
+                .map(|k| {
+                    format!(
+                        "{}: {}",
+                        py_json_string_ensure_ascii(k),
+                        python_json_dumps_sorted(&map[k.as_str()])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", items.join(", "))
+        }
+    }
+}
+
+fn format_py_float(f: f64) -> String {
+    if f == 0.0 {
+        return if f.is_sign_negative() { "-0.0" } else { "0.0" }.into();
+    }
+    let abs = f.abs();
+    if !(1e-4..1e16).contains(&abs) {
+        let s = format!("{f:e}");
+        if let Some((mant, exp)) = s.split_once('e') {
+            let exp_num: i32 = exp.parse().unwrap_or(0);
+            let sign = if exp_num >= 0 { "+" } else { "-" };
+            return format!("{mant}e{sign}{:02}", exp_num.abs());
+        }
+        return s;
+    }
+    let s = f.to_string();
+    if s.contains('.') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
 pub fn compact_json_sorted(value: &Value) -> String {
     let mut out = String::new();
     write_compact_sorted(value, &mut out);

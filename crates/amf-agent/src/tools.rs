@@ -155,6 +155,15 @@ impl ToolRegistry {
         self.tools.read().get(name).map(|(_, h)| h.clone())
     }
 
+    pub fn get_schema(&self, name: &str) -> Option<Value> {
+        self.tools.read().get(name).map(|(d, _)| {
+            let mut m = d.input_schema.clone();
+            m.insert("name".into(), Value::String(d.name.clone()));
+            m.insert("description".into(), Value::String(d.description.clone()));
+            Value::Object(m)
+        })
+    }
+
     pub fn list(&self) -> Vec<ToolDefinition> {
         self.tools.read().values().map(|(d, _)| d.clone()).collect()
     }
@@ -218,7 +227,7 @@ impl ToolRegistry {
             }
             Ok(Err(e)) => {
                 self.record_result(name, false);
-                Err(e)
+                Err(anyhow::anyhow!("Tool execution failed: {name}: {e}"))
             }
             Err(_) => {
                 self.record_result(name, false);
@@ -311,4 +320,89 @@ pub fn tool_policy_allows(
         return false;
     }
     !deny.contains(&name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn registry_init_and_register_tool() {
+        let registry = ToolRegistry::new();
+        assert_eq!(registry.list().len(), 0);
+        registry.register_fn("dummy", "general", "Dummy function", json!({}), |_| async {
+            Ok(Value::String("test".into()))
+        });
+        assert!(registry.get("dummy").is_some());
+        assert!(registry.get_handler("dummy").is_some());
+        assert!(registry.get("nonexistent").is_none());
+        assert_eq!(registry.get_schema("dummy").unwrap()["name"], "dummy");
+    }
+
+    #[test]
+    fn register_with_category_and_list_tools_filtered() {
+        let registry = ToolRegistry::new();
+        registry.register_fn("tool1", "cat1", "", json!({}), |_| async {
+            Ok(json!(null))
+        });
+        registry.register_fn("tool2", "cat2", "", json!({}), |_| async {
+            Ok(json!(null))
+        });
+        registry.register_fn("tool3", "cat1", "", json!({}), |_| async {
+            Ok(json!(null))
+        });
+
+        assert_eq!(registry.list_tools(None).len(), 3);
+        assert_eq!(registry.list_tools(Some("cat1")).len(), 2);
+        assert_eq!(registry.list_tools(Some("cat2")).len(), 1);
+        assert_eq!(registry.list_tools(Some("missing")).len(), 0);
+        // namespace (category) preserved in ToolDefinition
+        assert_eq!(registry.get("tool2").unwrap().0.namespace, "cat2");
+    }
+
+    #[tokio::test]
+    async fn get_handler_executes_and_duplicate_register_overwrites() {
+        let registry = ToolRegistry::new();
+        registry.register_fn("add", "test", "", json!({}), |args| async move {
+            let x = args["x"].as_i64().unwrap_or(0);
+            let y = args["y"].as_i64().unwrap_or(0);
+            Ok(json!(x + y))
+        });
+        let h = registry.get_handler("add").unwrap();
+        assert_eq!(h.call(json!({"x": 1, "y": 2})).await.unwrap(), json!(3));
+        assert_eq!(
+            registry
+                .execute("add", json!({"x": 5, "y": 7}))
+                .await
+                .unwrap(),
+            json!(12)
+        );
+
+        registry.register_fn("add", "other", "replaced", json!({}), |_| async {
+            Ok(json!("second"))
+        });
+        assert_eq!(registry.list().len(), 1);
+        assert_eq!(registry.get("add").unwrap().0.namespace, "other");
+        assert_eq!(
+            registry.execute("add", json!({})).await.unwrap(),
+            json!("second")
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_nonexistent_and_failing_tool_error() {
+        let registry = ToolRegistry::new();
+        let missing = registry
+            .execute("nonexistent", json!({}))
+            .await
+            .unwrap_err();
+        assert!(missing.to_string().contains("Tool not found: nonexistent"));
+
+        registry.register_fn("error", "test", "", json!({}), |_| async {
+            anyhow::bail!("Test error")
+        });
+        let err = registry.execute("error", json!({})).await.unwrap_err();
+        assert!(err.to_string().contains("Tool execution failed: error"));
+    }
 }

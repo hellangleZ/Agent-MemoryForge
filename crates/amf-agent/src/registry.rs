@@ -87,6 +87,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
 
 pub struct AgentRegistry {
     templates: RwLock<BTreeMap<String, AgentDefinition>>,
+    extra_loadable_specs: RwLock<BTreeMap<String, AgentDefinition>>,
 }
 
 impl Default for AgentRegistry {
@@ -99,6 +100,7 @@ impl AgentRegistry {
     pub fn new() -> Self {
         Self {
             templates: RwLock::new(builtin_agent_definitions()),
+            extra_loadable_specs: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -128,6 +130,17 @@ impl AgentRegistry {
         self.templates.write().insert(def.id.clone(), def);
     }
 
+    /// Register an in-process custom agent spec (`module:ClassName` or alias) that
+    /// Rust callers can instantiate via `resolve` without Python dynamic import (M-15).
+    pub fn register_custom_product_spec(&self, key_or_spec: &str, def: AgentDefinition) {
+        self.templates
+            .write()
+            .insert(key_or_spec.to_string(), def.clone());
+        self.extra_loadable_specs
+            .write()
+            .insert(key_or_spec.to_string(), def);
+    }
+
     pub fn load_portal_config_custom_agents(
         &self,
         cfg: &Value,
@@ -154,6 +167,9 @@ impl AgentRegistry {
             return Some(custom_agent_definition(&id, &val, workspace_id));
         }
         if let Some(b) = self.templates.read().get(name_or_spec) {
+            return Some(b.clone());
+        }
+        if let Some(b) = self.extra_loadable_specs.read().get(name_or_spec) {
             return Some(b.clone());
         }
         match name_or_spec {
@@ -210,7 +226,7 @@ impl AgentRegistry {
         {
             return true;
         }
-        false
+        self.extra_loadable_specs.read().contains_key(name_or_spec)
     }
 }
 
@@ -305,4 +321,82 @@ pub fn is_custom_agent(
     let map = custom_agents_for_tenant(cfg, tenant_id, workspace_id);
     let val = map.get(agent_id)?;
     Some(custom_agent_definition(agent_id, val, workspace_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_persona_prompts_match_python_templates_exactly() {
+        assert_eq!(
+            PM_MINIMAL_SYSTEM_PROMPT,
+            "You are a helpful business agent."
+        );
+        assert_eq!(
+            CODE_ASSISTANT_SYSTEM_PROMPT,
+            "You are an expert software engineering assistant. Help the user write, review, debug, and explain code. Prefer precise, working examples, call out risks and edge cases, and ask clarifying questions when requirements are ambiguous."
+        );
+        assert_eq!(
+            CODE_ASSISTANT_SDK_SYSTEM_PROMPT,
+            "You are a helpful code assistant. Be concise, propose safe changes, and ask clarifying questions when needed."
+        );
+        let map = builtin_agent_definitions();
+        assert_eq!(
+            map["code-assistant"].system_prompt,
+            CODE_ASSISTANT_SYSTEM_PROMPT
+        );
+        assert_eq!(map["pm-minimal"].system_prompt, PM_MINIMAL_SYSTEM_PROMPT);
+    }
+
+    #[test]
+    fn registry_resolve_builtin_keys_and_aliases() {
+        let reg = AgentRegistry::new();
+        let cfg = serde_json::json!({});
+        for key in ["code-assistant", "pm-minimal"] {
+            let def = reg.resolve(key, &cfg, "t", "w").unwrap();
+            assert!(!def.custom);
+            assert!(!def.system_prompt.trim().is_empty());
+            assert!(reg.is_loadable_product_agent(key));
+        }
+        let alias = reg.resolve(PM_MINIMAL_ALIAS_SPEC, &cfg, "t", "w").unwrap();
+        assert_eq!(alias.system_prompt, PM_MINIMAL_SYSTEM_PROMPT);
+        let sdk = reg
+            .resolve(CODE_ASSISTANT_AGENT_SPEC, &cfg, "t", "w")
+            .unwrap();
+        assert_eq!(sdk.system_prompt, CODE_ASSISTANT_SDK_SYSTEM_PROMPT);
+    }
+}
+
+#[cfg(test)]
+mod custom_spec_tests {
+    use super::*;
+
+    #[test]
+    fn host_registered_custom_product_spec_is_resolvable_and_loadable() {
+        let reg = AgentRegistry::new();
+        let spec = "my_crate.agents:CustomSupportAgent";
+        assert!(!reg.is_loadable_product_agent(spec));
+        reg.register_custom_product_spec(
+            spec,
+            AgentDefinition {
+                id: "custom-support".into(),
+                name: "custom-support".into(),
+                description: None,
+                spec: spec.into(),
+                system_prompt: "Custom support persona".into(),
+                tools: vec![],
+                custom: false,
+                workspace_id: None,
+                model: None,
+                memory_config: Map::new(),
+                agent_type: Some("demo".into()),
+            },
+        );
+        assert!(reg.is_loadable_product_agent(spec));
+        let resolved = reg
+            .resolve(spec, &serde_json::json!({}), "t1", "w1")
+            .unwrap();
+        assert_eq!(resolved.system_prompt, "Custom support persona");
+    }
 }
