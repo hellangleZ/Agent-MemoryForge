@@ -519,7 +519,7 @@ pub fn utc_date() -> String {
 /// Only configs present here are visible to `/v1/chat` (matching Python `_workspace_mcp_clients`).
 #[derive(Default)]
 pub struct AppliedMcpRegistry {
-    inner: std::sync::RwLock<std::collections::HashMap<String, Map<String, Value>>>,
+    inner: std::sync::RwLock<std::collections::HashMap<String, Value>>,
 }
 
 impl AppliedMcpRegistry {
@@ -527,16 +527,19 @@ impl AppliedMcpRegistry {
         Self::default()
     }
 
-    pub fn get(&self, tenant_id: &str, workspace_id: &str) -> Option<Map<String, Value>> {
+    pub fn get(&self, tenant_id: &str, workspace_id: &str) -> Option<Value> {
         self.inner
             .read()
             .ok()
             .and_then(|m| m.get(&format!("{tenant_id}\u{1f}{workspace_id}")).cloned())
     }
 
-    pub fn set(&self, tenant_id: &str, workspace_id: &str, config: Map<String, Value>) {
+    pub fn set(&self, tenant_id: &str, workspace_id: &str, full_config_snapshot: Value) {
         if let Ok(mut m) = self.inner.write() {
-            m.insert(format!("{tenant_id}\u{1f}{workspace_id}"), config);
+            m.insert(
+                format!("{tenant_id}\u{1f}{workspace_id}"),
+                full_config_snapshot,
+            );
         }
     }
 
