@@ -374,7 +374,7 @@ async fn write_sends_canonical_data_mirrored_metadata_and_top_level_fields() {
     assert_eq!(body["data"]["relationship"]["object"], "postgres");
     assert_eq!(body["data"]["valid_from"], "2026-12-01T00:00:00Z");
     assert_eq!(body["data"]["valid_until"], "2026-12-31T00:00:00Z");
-    assert_eq!(body["data"]["supersedes"], json!(["old-entry-1"]));
+    assert_eq!(body["supersedes"], json!(["old-entry-1"]));
 
     // Entry-id isolation on outbound metadata.id, caller id preserved in client_id; business keys preserved.
     let m = &body["metadata"];
@@ -386,7 +386,7 @@ async fn write_sends_canonical_data_mirrored_metadata_and_top_level_fields() {
 
     assert_eq!(body["valid_from"], "2026-12-01T00:00:00Z");
     assert_eq!(body["valid_until"], "2026-12-31T00:00:00Z");
-    assert_eq!(body["data"]["supersedes"], json!(["old-entry-1"]));
+    assert_eq!(body["supersedes"], json!(["old-entry-1"]));
     assert_eq!(body["auto_supersede"], json!(true));
 
     // Write response enriched: upstream fields preserved, superseded normalized, canonical data.
