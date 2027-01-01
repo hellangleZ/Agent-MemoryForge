@@ -32,7 +32,7 @@ impl MuseClient {
                     .or_else(|| std::env::var("OPENAI_API_KEY").ok())
                     .filter(|s| !s.trim().is_empty()),
                 model: std::env::var("MUSE_MODEL").unwrap_or_else(|_| "muse".into()),
-                timeout_s: 60,
+                timeout_s: 1200,
             },
         }
     }

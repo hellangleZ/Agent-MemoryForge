@@ -139,7 +139,7 @@ impl AgentRuntime {
             context_hook: Arc::new(DefaultContextAssembler),
             llm: None,
             http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(60))
+                .timeout(Duration::from_secs(1200))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             workspace_mcp_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),

@@ -85,13 +85,13 @@ pub struct LocalFileBackend {
 
 const QUERY_VECTOR_TTL: Duration = Duration::from_secs(60);
 const QUERY_VECTOR_CACHE_MAX_ENTRIES: usize = 4096;
-const DEFAULT_EMBEDDING_TIMEOUT_MS: u64 = 900;
+const DEFAULT_EMBEDDING_TIMEOUT_MS: u64 = 2700;
 
 pub fn embedding_timeout_ms_from(raw: Option<&str>) -> u64 {
     raw.and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|ms| *ms > 0)
         .unwrap_or(DEFAULT_EMBEDDING_TIMEOUT_MS)
-        .clamp(100, 5000)
+        .clamp(100, 15000)
 }
 
 pub fn embedding_timeout() -> Duration {
@@ -1829,7 +1829,7 @@ impl LocalFileBackend {
             return None;
         }
         let emb = &self.embedder;
-        match tokio::time::timeout(Duration::from_millis(800), emb.embed(content)).await {
+        match tokio::time::timeout(Duration::from_millis(2400), emb.embed(content)).await {
             Ok(Ok(vec)) => Some(vec),
             _ => None,
         }
@@ -1935,7 +1935,7 @@ impl LocalFileBackend {
             }
         };
         let client = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(6))
             .redirect(reqwest::redirect::Policy::none())
             .build()
         {
@@ -3199,7 +3199,7 @@ async fn azure_embed_texts(texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
         return Err("Azure embedding config missing".into());
     }
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(45))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("azure client build: {e}"))?;

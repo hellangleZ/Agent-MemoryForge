@@ -136,7 +136,7 @@ impl ApiConfig {
                 std::env::var("AMF_REQUEST_TIMEOUT_MS")
                     .ok()
                     .and_then(|s| s.parse().ok())
-                    .unwrap_or(15000),
+                    .unwrap_or(45000),
             ),
             max_body_bytes: std::env::var("AMF_MAX_BODY_BYTES")
                 .ok()
@@ -261,7 +261,9 @@ impl AppState {
                 client.clone(),
                 base_url.clone(),
                 service_key.clone(),
-                (*timeout).min(Duration::from_millis(900)),
+                (*timeout)
+                    .max(Duration::from_millis(300))
+                    .min(Duration::from_secs(15)),
                 1,
                 true,
                 true,
@@ -436,7 +438,7 @@ async fn health_handler(State(state): State<AppState>) -> Response {
     let (byrag_unreachable, byrag_retrieve_unsupported, bulk_config_enabled) = match &state.backend
     {
         MemoryBackendHandle::Byrag(b) => {
-            let upstream_ok = b.upstream_healthy(Duration::from_millis(500)).await;
+            let upstream_ok = b.upstream_healthy(Duration::from_millis(1500)).await;
             let bulk_ok = b.retrieve_bulk_supported();
             let bulk_cfg = b.retrieve_bulk_config_enabled();
             // Intentional operator opt-out of bulk retrieve (fan-out mode) is healthy,
@@ -2078,8 +2080,8 @@ async fn retrieve_impl(state: &AppState, ctx: &Ctx, raw: &[u8]) -> Result<Respon
         }
     }
     if let Some(tm) = val.get("timeout_ms").and_then(Value::as_u64) {
-        if tm == 0 || tm > 5000 {
-            return Err(ApiError::new(422, "timeout_ms must be between 1 and 5000"));
+        if tm == 0 || tm > 15000 {
+            return Err(ApiError::new(422, "timeout_ms must be between 1 and 15000"));
         }
     }
     dispatch_value(state, "/v1/memory/retrieve", val).await

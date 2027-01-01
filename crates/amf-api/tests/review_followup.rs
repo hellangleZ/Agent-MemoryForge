@@ -561,3 +561,42 @@ async fn jwt_body_workspace_ignored_header_wins_and_tier_case_normalized() {
         "retrieve leaked alice STM via mixed-case tier: {body}"
     );
 }
+
+#[tokio::test]
+async fn retrieve_timeout_ms_cap_is_15000_matching_byrag_max_retrieve_timeout() {
+    let (url, _dir) = spawn_configured(base_config(), |_| {}).await;
+    let c = reqwest::Client::new();
+    // 15000 is accepted by schema validation (matches BY_RAG MAX_RETRIEVE_TIMEOUT_MS=15000).
+    let (s_ok, b_ok) = post(
+        &c,
+        &format!("{url}/v1/memory/retrieve"),
+        None,
+        Some(SERVICE_KEY),
+        Some("w1"),
+        &json!({
+            "tenant_id": "t1", "workspace_id": "w1",
+            "timeout_ms": 15000,
+            "queries": [{"name": "q1", "kind": "search", "query": "nonexistent_keyword_zz", "top_k": 1}]
+        }),
+    )
+    .await;
+    assert_eq!(s_ok, 200, "timeout_ms=15000 must not 422: {b_ok}");
+
+    // 15001 and 0 exceed the allowed 1..=15000 range -> 422.
+    for bad in [0u64, 15_001] {
+        let (s_bad, _) = post(
+            &c,
+            &format!("{url}/v1/memory/retrieve"),
+            None,
+            Some(SERVICE_KEY),
+            Some("w1"),
+            &json!({
+                "tenant_id": "t1", "workspace_id": "w1",
+                "timeout_ms": bad,
+                "queries": [{"name": "q1", "kind": "search", "query": "x", "top_k": 1}]
+            }),
+        )
+        .await;
+        assert_eq!(s_bad, 422, "timeout_ms={bad} must be rejected with 422");
+    }
+}

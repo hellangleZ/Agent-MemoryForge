@@ -305,7 +305,7 @@ async fn context_http_planner_and_slow_byrag_stay_under_slo_without_muse() {
             let rb = rb.clone();
             async move {
                 rb.lock().unwrap().push(b);
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 Json(json!({"status": "success", "data": {"results": []}}))
             }
         }),
@@ -359,8 +359,8 @@ async fn context_http_planner_and_slow_byrag_stay_under_slo_without_muse() {
     assert_eq!(resp.status(), 200);
     let v: Value = resp.json().await.unwrap();
     assert!(
-        elapsed < Duration::from_millis(1000),
-        "planner+retrieve end-to-end context exceeded 1s: {elapsed:?}"
+        elapsed < Duration::from_millis(3500),
+        "planner+retrieve end-to-end context exceeded context budget: {elapsed:?}"
     );
     assert_eq!(v["data"]["degraded"], true);
     assert_eq!(v["data"]["prefix_stable"], false);
@@ -378,8 +378,8 @@ async fn context_http_planner_and_slow_byrag_stay_under_slo_without_muse() {
     );
     let sent_timeout = bodies[0]["timeout_ms"].as_u64().unwrap();
     assert!(
-        (700..=900).contains(&sent_timeout),
-        "expected planner remainder budget (700..=900ms), got {sent_timeout}"
+        (2400..=2700).contains(&sent_timeout),
+        "expected planner remainder budget (2400..=2700ms), got {sent_timeout}"
     );
     assert_eq!(muse_hits.load(Ordering::SeqCst), 0);
 }

@@ -29,7 +29,7 @@ fn build_http_client() -> reqwest::Client {
     let timeout_s = std::env::var("AGENT_LLM_TIMEOUT_S")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(60);
+        .unwrap_or(1200);
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_s))
         .build()
