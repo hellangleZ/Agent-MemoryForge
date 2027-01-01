@@ -1008,7 +1008,55 @@ fn build_gateway_write_payload(
             obj.get(opt).cloned().unwrap_or(Value::Null),
         );
     }
+    // 3-tier canonical write fields: forward verbatim when supplied. `actor_user_id`/`actor_role`
+    // above were re-derived server-side from the JWT principal by `apply_gateway_scope`
+    // (client-supplied privileged values are rejected earlier by `sanitize_client_actor_fields`).
+    // The remaining top-level keys (key/value/supersedes/...) are serialized by
+    // `WriteRequest`'s `#[serde(flatten)] extra` map, so they must not be dropped here.
+    for k in [
+        "key",
+        "value",
+        "occurred_at",
+        "occurred_from",
+        "occurred_to",
+        "valid_from",
+        "valid_until",
+        "expires_at",
+        "supersedes",
+        "auto_supersede",
+        "relationship",
+    ] {
+        if let Some(v) = obj.get(k).filter(|v| !v.is_null()) {
+            payload.insert(k.to_string(), v.clone());
+        }
+    }
+    if let Some(data) = obj.get("data").filter(|v| !v.is_null()) {
+        payload.insert("data".into(), data.clone());
+    }
+    for (k, v) in obj {
+        if !k.starts_with('_') && !payload.contains_key(k) && !is_reserved_gateway_key(k) {
+            payload.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(uid) = obj
+        .get("user_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload.insert("user_id".into(), Value::String(uid.to_string()));
+        if let Some(meta) = payload.get_mut("metadata").and_then(Value::as_object_mut) {
+            meta.entry("user_id".to_string())
+                .or_insert_with(|| Value::String(uid.to_string()));
+        }
+    }
     Ok(Value::Object(payload))
+}
+
+/// Keys that gateway-only request envelopes use and that must never be forwarded to the
+/// memory service from the JWT write path.
+fn is_reserved_gateway_key(k: &str) -> bool {
+    matches!(k, "user_id" | "memory_url")
 }
 
 fn sanitize_client_actor_fields(
@@ -1123,10 +1171,78 @@ fn is_private_tier(tier: Option<&Value>) -> bool {
 }
 
 fn is_private_tier_name(tier: &str) -> bool {
-    matches!(
-        tier.trim().to_ascii_lowercase().as_str(),
-        "preferences" | "stm" | "wm"
-    )
+    matches!(tier.trim().to_ascii_lowercase().as_str(), "preferences" | "stm")
+}
+
+/// Tiers that were removed in the 3-tier canonical model. Both are rejected with HTTP 422
+/// `"Unsupported tier: <tier>"` at the `amf-api` boundary (before any proxy/dispatch) so gateway-proxy
+/// deployments return the same error as local backends.
+const REMOVED_TIERS: [&str; 2] = ["wm", "graph"];
+
+/// Returns `Some(tier_lowercased)` when `tier` is a removed (`wm`/`graph`) memory tier.
+fn removed_tier_from_value(v: Option<&Value>) -> Option<String> {
+    let raw = v?.as_str()?;
+    let t = raw.trim().to_ascii_lowercase();
+    if REMOVED_TIERS.contains(&t.as_str()) {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+/// Early 422 gate for removed memory tiers on write/read/search request bodies.
+/// `shape`: `"tier"` (write/read), `"target"` (write `target`), `"tiers"` (search `tiers` array)
+/// or `"retrieve"` (each `queries[]` item's `tier`/`tiers`/`target`).
+fn reject_removed_tiers(body: &Value, path: &str) -> Result<(), ApiError> {
+    let Some(obj) = body.as_object() else {
+        return Ok(());
+    };
+    match path {
+        "/v1/memory/write" => {
+            if let Some(t) = removed_tier_from_value(obj.get("tier")) {
+                return Err(ApiError::new(422, format!("Unsupported tier: {t}")));
+            }
+            if let Some(t) = removed_tier_from_value(obj.get("target")) {
+                return Err(ApiError::new(422, format!("Unsupported tier: {t}")));
+            }
+        }
+        "/v1/memory/read" => {
+            if let Some(t) = removed_tier_from_value(obj.get("tier")) {
+                return Err(ApiError::new(422, format!("Unsupported tier: {t}")));
+            }
+        }
+        "/v1/memory/search" => {
+            if let Some(arr) = obj.get("tiers").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(t) = removed_tier_from_value(Some(item)) {
+                        return Err(ApiError::new(422, format!("Unsupported tier: {t}")));
+                    }
+                }
+            }
+        }
+        "/v1/memory/retrieve" => {
+            if let Some(arr) = obj.get("queries").and_then(Value::as_array) {
+                for q in arr {
+                    let Some(qo) = q.as_object() else { continue };
+                    if let Some(t) = removed_tier_from_value(qo.get("tier")) {
+                        return Err(ApiError::new(422, format!("Unsupported tier: {t}")));
+                    }
+                    if let Some(t) = removed_tier_from_value(qo.get("target")) {
+                        return Err(ApiError::new(422, format!("Unsupported tier: {t}")));
+                    }
+                    if let Some(tiers) = qo.get("tiers").and_then(Value::as_array) {
+                        for item in tiers {
+                            if let Some(t) = removed_tier_from_value(Some(item)) {
+                                return Err(ApiError::new(422, format!("Unsupported tier: {t}")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn scope_service_body(
@@ -1535,11 +1651,15 @@ fn validate_top_k(original: &mut Value, default_top_k: i64) -> Result<(), ApiErr
     Ok(())
 }
 
-/// Project a direct service-key request body onto the exact payload shape that
-/// `agent_memory_service/app.py` constructs for its backend calls, then apply
-/// service-key actor scoping. Extra Pydantic-ignored top-level keys (such as
-/// `key`, `value`, `user_id`, `subject`, `relation`, `obj`, `ttl_s`) are NOT
-/// folded into `metadata` and never reach `local.rs` `WriteRequest`.
+/// Project a direct service-key request body onto the payload shape the backend expects, then
+/// apply service-key actor scoping.
+///
+/// 3-tier canonical fields (`data` / `json` alias, `key`, `value`, `occurred_*`, `valid_*`,
+/// `expires_at`, `supersedes`, `auto_supersede`, `relationship`, ...) are preserved verbatim: the
+/// projection starts from a clone of `scoped`, so unknown/salvageable fields from `WriteRequest`'s
+/// flattened `extra` map are never whitelist-dropped. The only mutations are metadata normalization
+/// (conversation_id/task_id folding, service-key `user_id` → `metadata.user_id` mirror and
+/// stripping of the top-level `user_id` on write) and dropping gateway-only envelope keys.
 fn project_service_payload(path: &str, mut scoped: Value) -> Value {
     let Some(obj) = scoped.as_object_mut() else {
         return scoped;
@@ -1568,22 +1688,20 @@ fn project_service_payload(path: &str, mut scoped: Value) -> Value {
                 meta.insert("task_id".into(), Value::String(t.clone()));
             }
             // `app.py` passes payload["user_id"] only via metadata; `payload.get("user_id")`
-            // in file_first.py is absent on direct writes, so strip top-level user_id.
-            let mut out = Map::new();
-            for k in [
-                "tenant_id",
-                "workspace_id",
-                "tier",
-                "scope",
-                "content",
-                "target",
-                "actor_user_id",
-                "actor_role",
-            ] {
-                if let Some(v) = obj.get(k).cloned() {
-                    out.insert(k.to_string(), v);
-                }
+            // in file_first.py is absent on direct writes, so strip top-level user_id while
+            // mirroring it into `metadata.user_id` for private owner resolution.
+            let top_user = obj
+                .get("user_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(uid) = &top_user {
+                meta.entry("user_id".to_string())
+                    .or_insert_with(|| Value::String(uid.clone()));
             }
+            let mut out = obj.clone();
+            out.remove("user_id");
             out.insert("metadata".into(), Value::Object(meta));
             if let Some(c) = conv {
                 out.insert("conversation_id".into(), Value::String(c));
@@ -1593,47 +1711,9 @@ fn project_service_payload(path: &str, mut scoped: Value) -> Value {
             }
             Value::Object(out)
         }
-        "/v1/memory/search" => {
-            let mut out = Map::new();
-            for k in [
-                "tenant_id",
-                "workspace_id",
-                "query",
-                "top_k",
-                "tiers",
-                "scopes",
-                "memory_kinds",
-                "path_prefixes",
-                "actor_user_id",
-                "actor_role",
-            ] {
-                if let Some(v) = obj.get(k).cloned() {
-                    out.insert(k.to_string(), v);
-                }
-            }
-            Value::Object(out)
-        }
-        "/v1/memory/read" => {
-            let mut out = Map::new();
-            for k in [
-                "tenant_id",
-                "workspace_id",
-                "tier",
-                "conversation_id",
-                "task_id",
-                "user_id",
-                "key",
-                "query",
-                "limit",
-                "top_k",
-                "scopes",
-                "actor_user_id",
-                "actor_role",
-            ] {
-                if let Some(v) = obj.get(k).cloned() {
-                    out.insert(k.to_string(), v);
-                }
-            }
+        "/v1/memory/search" | "/v1/memory/read" => {
+            let mut out = obj.clone();
+            out.remove("memory_url");
             Value::Object(out)
         }
         "/v1/memory/get" => {
@@ -1679,12 +1759,28 @@ async fn write_handler(
 
 async fn write_impl(state: &AppState, ctx: &Ctx, raw: &[u8]) -> Result<Response, ApiError> {
     let mut val = parse_body(raw)?;
+    // Removed memory tiers (`wm`, `graph`) -> 422 before any gateway/auth-derived rewriting, for
+    // both service-key and JWT callers and both local and proxy upstream modes.
+    reject_removed_tiers(&val, "/v1/memory/write")?;
     let mut p = ctx.principal.clone();
     let payload = if ctx.is_service_key {
         // Validate ORIGINAL body BEFORE any actor/metadata mutation.
+        // 3-tier canonical callers may omit `content` when `data`/`json` supplies the memory text
+        // (e.g. semantic `data: {text: ...}`); legacy pydantic required-field detail still applies
+        // otherwise.
+        let has_canonical_data = val
+            .get("data")
+            .filter(|v| !v.is_null())
+            .or_else(|| val.get("json").filter(|v| !v.is_null()))
+            .is_some();
+        let required: &[&str] = if has_canonical_data {
+            &["tenant_id", "workspace_id", "tier", "scope"]
+        } else {
+            &["tenant_id", "workspace_id", "tier", "scope", "content"]
+        };
         validate_pydantic_fields(
             &val,
-            &["tenant_id", "workspace_id", "tier", "scope", "content"],
+            required,
             &[
                 ("tenant_id", false),
                 ("workspace_id", false),
@@ -1699,6 +1795,12 @@ async fn write_impl(state: &AppState, ctx: &Ctx, raw: &[u8]) -> Result<Response,
             ],
             &["metadata"],
         )?;
+        if has_canonical_data && val.get("content").map(Value::is_null).unwrap_or(true) {
+            // `content` is non-Optional str when provided; omitted + `data` present -> default "".
+            if let Some(o) = val.as_object_mut() {
+                o.insert("content".into(), Value::String(String::new()));
+            }
+        }
         scope_service_body(&mut val, &p, state)?;
         project_service_payload("/v1/memory/write", val)
     } else {
@@ -1877,6 +1979,7 @@ async fn search_handler(
 ) -> Response {
     let res: Result<Response, ApiError> = async {
         let mut val = parse_body(raw)?;
+        reject_removed_tiers(&val, "/v1/memory/search")?;
         if ctx.is_service_key {
             validate_pydantic_fields(
                 &val,
@@ -1929,6 +2032,9 @@ async fn handle_simple_post_inner(
     path: &str,
 ) -> Result<Response, ApiError> {
     let mut val = parse_body(raw)?;
+    if matches!(path, "/v1/memory/read" | "/v1/memory/delete" | "/v1/memory/index/rebuild") {
+        reject_removed_tiers(&val, path)?;
+    }
     if ctx.is_service_key {
         match path {
             "/v1/memory/read" => {
@@ -2059,6 +2165,7 @@ async fn retrieve_impl(
     raw: &[u8],
 ) -> Result<(Response, DocsCallerIdentity, String), ApiError> {
     let mut val = parse_body(raw)?;
+    reject_removed_tiers(&val, "/v1/memory/retrieve")?;
     let mut p = ctx.principal.clone();
     if !ctx.is_service_key {
         resolve_jwt_workspace_id(&mut val, &mut p, state, false)?;
@@ -2439,6 +2546,8 @@ async fn context_impl(
             "prompt_chars": result.prompt_chars,
             "degraded": result.degraded,
             "state": result.state,
+            "stable_prefix": result.stable_prefix,
+            "dynamic_context": result.dynamic_context,
         })))
         .into_response(),
         docs_identity,
@@ -2455,5 +2564,136 @@ fn env_bool(name: &str, default: bool) -> bool {
         Some(v) if ["1", "true", "yes", "on"].contains(&v.as_str()) => true,
         Some(v) if ["0", "false", "no", "off"].contains(&v.as_str()) => false,
         _ => default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_service_payload_write_preserves_canonical_fields_and_strips_top_level_user_id() {
+        let body = json!({
+            "tenant_id": "t",
+            "workspace_id": "w",
+            "tier": "preferences",
+            "scope": "user",
+            "content": "theme: dark",
+            "user_id": "alice",
+            "key": "theme",
+            "value": {"mode": "dark"},
+            "ttl_s": 60,
+            "conversation_id": "conv-1",
+            "task_id": "task-1",
+            "actor_user_id": "svc",
+            "actor_role": "service",
+            "data": {"key": "theme", "value": {"mode": "dark"}, "valid_from": "2027-01-01T00:00:00Z"},
+            "occurred_at": "2027-01-01T00:00:00Z",
+            "occurred_from": 1700000000,
+            "occurred_to": 1700000100,
+            "valid_from": "2027-01-01T00:00:00Z",
+            "valid_until": "2028-01-01T00:00:00Z",
+            "expires_at": 1893456000,
+            "supersedes": ["entry-1"],
+            "auto_supersede": true,
+            "custom_extra": {"keep": true},
+            "metadata": {"source": "api"}
+        });
+        let out = project_service_payload("/v1/memory/write", body);
+        // Top-level user_id is stripped (app.py parity) and mirrored into metadata.user_id.
+        assert!(out.get("user_id").is_none(), "{out}");
+        assert_eq!(out["metadata"]["user_id"], json!("alice"));
+        assert_eq!(out["metadata"]["source"], json!("api"));
+        assert_eq!(out["metadata"]["conversation_id"], json!("conv-1"));
+        assert_eq!(out["metadata"]["task_id"], json!("task-1"));
+        // Existing canonical fields survive verbatim.
+        for k in ["tenant_id", "workspace_id", "tier", "scope", "content", "actor_user_id", "actor_role"] {
+            assert!(out.get(k).is_some(), "missing {k}: {out}");
+        }
+        // 3-tier canonical fields are preserved (including extras from the flattened map).
+        assert_eq!(out["data"], json!({"key": "theme", "value": {"mode": "dark"}, "valid_from": "2027-01-01T00:00:00Z"}));
+        assert_eq!(out["key"], json!("theme"));
+        assert_eq!(out["value"], json!({"mode": "dark"}));
+        assert_eq!(out["ttl_s"], json!(60));
+        assert_eq!(out["occurred_at"], json!("2027-01-01T00:00:00Z"));
+        assert_eq!(out["occurred_from"], json!(1700000000));
+        assert_eq!(out["occurred_to"], json!(1700000100));
+        assert_eq!(out["valid_from"], json!("2027-01-01T00:00:00Z"));
+        assert_eq!(out["valid_until"], json!("2028-01-01T00:00:00Z"));
+        assert_eq!(out["expires_at"], json!(1893456000));
+        assert_eq!(out["supersedes"], json!(["entry-1"]));
+        assert_eq!(out["auto_supersede"], json!(true));
+        assert_eq!(out["custom_extra"], json!({"keep": true}));
+        assert_eq!(out["conversation_id"], json!("conv-1"));
+        assert_eq!(out["task_id"], json!("task-1"));
+    }
+
+    #[test]
+    fn project_service_payload_write_keeps_existing_metadata_user_id() {
+        let body = json!({
+            "tenant_id": "t", "workspace_id": "w", "tier": "preferences", "scope": "user",
+            "content": "k: v", "user_id": "bob", "metadata": {"user_id": "alice", "key": "k", "value": "v"}
+        });
+        let out = project_service_payload("/v1/memory/write", body);
+        assert!(out.get("user_id").is_none());
+        assert_eq!(out["metadata"]["user_id"], json!("alice"));
+    }
+
+    #[test]
+    fn project_service_payload_search_and_read_preserve_bitemporal_and_filter_fields() {
+        let search = json!({
+            "tenant_id": "t", "workspace_id": "w", "query": "q", "top_k": 5,
+            "tiers": ["semantic"], "as_of": "2027-01-01T00:00:00Z",
+            "valid_at": 1700000000, "include_superseded": true,
+            "entity": "svc_a", "relation": "hosted_in", "memory_url": "http://evil"
+        });
+        let out = project_service_payload("/v1/memory/search", search);
+        assert_eq!(out["as_of"], json!("2027-01-01T00:00:00Z"));
+        assert_eq!(out["valid_at"], json!(1700000000));
+        assert_eq!(out["include_superseded"], json!(true));
+        assert_eq!(out["entity"], json!("svc_a"));
+        assert_eq!(out["relation"], json!("hosted_in"));
+        assert!(out.get("memory_url").is_none());
+
+        let read = json!({
+            "tenant_id": "t", "workspace_id": "w", "tier": "stm",
+            "exclude_recent_turns": 3, "as_of": 1700000000, "valid_at": "2027-01-01T00:00:00Z",
+            "include_superseded": true, "extra_param": 1
+        });
+        let out = project_service_payload("/v1/memory/read", read);
+        assert_eq!(out["exclude_recent_turns"], json!(3));
+        assert_eq!(out["as_of"], json!(1700000000));
+        assert_eq!(out["valid_at"], json!("2027-01-01T00:00:00Z"));
+        assert_eq!(out["include_superseded"], json!(true));
+        assert_eq!(out["extra_param"], json!(1));
+    }
+
+    #[test]
+    fn reject_removed_tiers_covers_write_read_search_retrieve() {
+        for tier in ["wm", "WM", " wm ", "graph", "Graph"] {
+            let expected = format!("Unsupported tier: {}", tier.trim().to_lowercase());
+            for path in ["/v1/memory/write", "/v1/memory/read"] {
+                let err = reject_removed_tiers(&json!({"tier": tier}), path).unwrap_err();
+                assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+                assert_eq!(err.detail, json!(expected));
+            }
+            let err = reject_removed_tiers(&json!({"tier": "semantic", "target": tier}), "/v1/memory/write")
+                .unwrap_err();
+            assert_eq!(err.detail, json!(expected));
+            let err = reject_removed_tiers(&json!({"query": "q", "tiers": ["semantic", tier]}), "/v1/memory/search")
+                .unwrap_err();
+            assert_eq!(err.detail, json!(expected));
+            let err = reject_removed_tiers(
+                &json!({"queries": [{"name": "q1", "kind": "read", "tier": tier}]}),
+                "/v1/memory/retrieve",
+            )
+            .unwrap_err();
+            assert_eq!(err.detail, json!(expected));
+        }
+        for path in ["/v1/memory/write", "/v1/memory/read", "/v1/memory/search", "/v1/memory/retrieve"] {
+            assert!(reject_removed_tiers(&json!({"tier": "semantic"}), path).is_ok());
+            assert!(reject_removed_tiers(&json!({}), path).is_ok());
+            assert!(reject_removed_tiers(&json!({"tier": null}), path).is_ok());
+        }
     }
 }

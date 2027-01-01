@@ -276,11 +276,11 @@ async fn service_key_actor_rbac_matrix_matches_python() {
         assert_eq!(body["detail"], json!("memory user scope denied"));
     }
 
-    // 3. Bare service key write preferences/stm/wm with metadata.user_id=alice -> 403.
+    // 3. Bare service key write preferences/stm with metadata.user_id=alice -> 403.
+    // (`wm` was removed from the 3-tier model: it is rejected with 422 before scoping.)
     for b in [
         json!({"tenant_id":"t","workspace_id":"w","tier":"preferences","scope":"user","content":"x","metadata":{"user_id":"alice","key":"k"}}),
         json!({"tenant_id":"t","workspace_id":"w","tier":"stm","scope":"user","content":"x","conversation_id":"c1","metadata":{"user_id":"alice"}}),
-        json!({"tenant_id":"t","workspace_id":"w","tier":"wm","scope":"user","content":"x","task_id":"t1","metadata":{"user_id":"alice","state":{"a":1}}}),
     ] {
         let (s, body) = post_json(
             &c,
@@ -292,6 +292,26 @@ async fn service_key_actor_rbac_matrix_matches_python() {
         )
         .await;
         assert_eq!(s, 403, "{body}");
+    }
+
+    // 3b. Removed `wm`/`graph` memory tiers are rejected with 422 "Unsupported tier: ..." for
+    // bare service-key callers on write/read/search (never 403/200).
+    for b in [
+        json!({"tenant_id":"t","workspace_id":"w","tier":"wm","scope":"user","content":"x","task_id":"t1","metadata":{"user_id":"alice","state":{"a":1}}}),
+        json!({"tenant_id":"t","workspace_id":"w","tier":"graph","scope":"project","content":"s r o","subject":"s","relation":"r","obj":"o"}),
+    ] {
+        let (s, body) = post_json(
+            &c,
+            &format!("{}/v1/memory/write", app.url),
+            None,
+            Some(SERVICE_KEY),
+            None,
+            &b,
+        )
+        .await;
+        let tier = b["tier"].as_str().unwrap();
+        assert_eq!(s, 422, "{tier}: {body}");
+        assert_eq!(body["detail"], json!(format!("Unsupported tier: {tier}")));
     }
 
     // 4. actor_user_id="bob" (actor_role omitted) -> acts as user "bob".
@@ -604,7 +624,7 @@ async fn model_layer_pydantic_422_and_metadata_semantics() {
     assert_eq!(s, 422);
     assert_eq!(body["detail"][0]["type"], json!("string_type"));
 
-    // Top-level subject/relation/obj are NOT folded into metadata on direct service-key write.
+    // The removed `graph` memory tier is rejected with 422 even when subject/relation/obj are sent.
     let (s, body) = post_json(
         &c,
         &format!("{}/v1/memory/write", app.url),
@@ -615,9 +635,58 @@ async fn model_layer_pydantic_422_and_metadata_semantics() {
     )
     .await;
     assert_eq!(s, 422, "{body}");
-    assert_eq!(
-        body["detail"],
-        json!("graph write requires subject/relation/obj")
+    assert_eq!(body["detail"], json!("Unsupported tier: graph"));
+
+    // `target: "wm"`/`"graph"` are rejected with 422 "Unsupported tier: ..." too.
+    for removed in ["wm", "graph"] {
+        let (s, body) = post_json(
+            &c,
+            &format!("{}/v1/memory/write", app.url),
+            None,
+            Some(SERVICE_KEY),
+            None,
+            &json!({"tenant_id":"t","workspace_id":"w","tier":"semantic","scope":"project","content":"x","target":removed}),
+        )
+        .await;
+        assert_eq!(s, 422, "target={removed}: {body}");
+        assert_eq!(body["detail"], json!(format!("Unsupported tier: {removed}")));
+    }
+
+    // 3-tier canonical `data` payload (and its `json` alias) is preserved for semantic writes.
+    // `content` is still sent so the foundation local backend (pre-normalize_write) indexes text;
+    // `data`-only canonical writes are covered against the gateway passthrough in three_tier_http.rs.
+    for (field, data) in [
+        ("data", json!({"text": "canonical constraint fact", "category": "constraint", "tags": ["ops"], "importance": 0.9})),
+        ("json", json!({"text": "canonical constraint fact via alias", "category": "constraint"})),
+    ] {
+        let (s, body) = post_json(
+            &c,
+            &format!("{}/v1/memory/write", app.url),
+            None,
+            Some(SERVICE_KEY),
+            None,
+            &json!({"tenant_id":"t","workspace_id":"w","tier":"semantic","scope":"project","content":"canonical constraint fact", field: data}),
+        )
+        .await;
+        assert_eq!(s, 200, "{field}: {body}");
+    }
+    let (s, body) = post_json(
+        &c,
+        &format!("{}/v1/memory/search", app.url),
+        None,
+        Some(SERVICE_KEY),
+        None,
+        &json!({"tenant_id":"t","workspace_id":"w","query":"canonical constraint fact", "top_k": 10}),
+    )
+    .await;
+    assert_eq!(s, 200, "{body}");
+    assert!(
+        body["data"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["snippet"].as_str().unwrap_or("").contains("canonical constraint fact")),
+        "data text must be indexed: {body}"
     );
 
     // Service-key search missing fields & bad top_k.
@@ -700,7 +769,7 @@ async fn model_layer_pydantic_422_and_metadata_semantics() {
     assert_eq!(s, 200);
     assert_eq!(body["data"], json!("top_val"));
 
-    // Gateway graph write using top-level subject/relation/obj -> 200 (folded into metadata).
+    // The removed `graph` memory tier is rejected with 422 for JWT callers too (no metadata folding).
     let (s, body) = post_json(
         &c,
         &format!("{}/v1/memory/write", app.url),
@@ -710,22 +779,38 @@ async fn model_layer_pydantic_422_and_metadata_semantics() {
         &json!({"tier":"graph","subject":"svc_a","relation":"uses","obj":"db_a","content":"svc_a uses db_a"}),
     )
     .await;
-    assert_eq!(s, 200, "{body}");
+    assert_eq!(s, 422, "{body}");
+    assert_eq!(body["detail"], json!("Unsupported tier: graph"));
 
-    // Gateway content omitted -> defaults "" (semantic write rejects empty content with 422 like Python).
+    // Removed `wm` tier -> 422 even when content is omitted.
+    for tier in ["wm", "GRAPH", " wm "] {
+        let (s, body) = post_json(
+            &c,
+            &format!("{}/v1/memory/write", app.url),
+            Some(&alice),
+            None,
+            Some("w1"),
+            &json!({"tier": tier, "task_id":"task1"}),
+        )
+        .await;
+        assert_eq!(s, 422, "tier={tier:?}: {body}");
+        assert_eq!(
+            body["detail"],
+            json!(format!("Unsupported tier: {}", tier.trim().to_lowercase()))
+        );
+    }
+
+    // Gateway semantic write with omitted content -> defaults "" and is rejected 422 like Python.
     let (s, _) = post_json(
         &c,
         &format!("{}/v1/memory/write", app.url),
         Some(&alice),
         None,
         Some("w1"),
-        &json!({"tier":"wm","task_id":"task1"}),
+        &json!({"tier":"semantic"}),
     )
     .await;
-    assert_eq!(
-        s, 200,
-        "wm defaults content from state or json code block: {body}"
-    );
+    assert_eq!(s, 422);
 }
 
 #[tokio::test]

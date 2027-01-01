@@ -48,6 +48,7 @@ fn bench_memory(c: &mut Criterion) {
                 ttl_s: None,
                 actor_user_id: Some("svc".into()),
                 actor_role: Some("service".into()),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -82,6 +83,7 @@ fn bench_memory(c: &mut Criterion) {
                         ttl_s: None,
                         actor_user_id: Some("svc".into()),
                         actor_role: Some("service".into()),
+                        ..Default::default()
                     })
                     .await
                     .unwrap();
@@ -104,6 +106,7 @@ fn bench_memory(c: &mut Criterion) {
                 path_prefixes: None,
                 actor_user_id: Some("svc".into()),
                 actor_role: Some("service".into()),
+                ..Default::default()
             })
         });
     });
@@ -136,6 +139,7 @@ fn bench_memory(c: &mut Criterion) {
                     max_search_queries: 2,
                     actor_user_id: Some("alice".into()),
                     actor_role: Some("user".into()),
+                    ..Default::default()
                 },
             )
             .await
