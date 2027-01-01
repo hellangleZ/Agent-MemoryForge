@@ -39,5 +39,10 @@ tmp/
 # The portal has its own Docker build context.
 portal-ui/
 
+# Rust build artifacts and out-of-band parity harness
+target/
+**/target/
+parity-tests/
+
 # OS/editor noise.
 .DS_Store

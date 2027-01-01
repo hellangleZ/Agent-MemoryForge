@@ -51,6 +51,13 @@ fn base_config() -> ApiConfig {
         request_timeout: std::time::Duration::from_secs(5),
         max_body_bytes: 4 * 1024 * 1024,
         max_concurrency: 128,
+        gateway_parity: amf_api::GatewayParityConfig {
+            enable_portal: false,
+            enable_chat: false,
+            enable_full_chain: false,
+            enable_portal_shell: false,
+            runtime_dir: None,
+        },
     }
 }
 

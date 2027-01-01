@@ -1,0 +1,15 @@
+[package]
+name = "amf-distill-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "amf-distill-worker"
+path = "src/main.rs"
+
+[dependencies]
+amf-distill = { path = "../../crates/amf-distill" }
+tracing-subscriber.workspace = true
+tokio.workspace = true
+anyhow.workspace = true

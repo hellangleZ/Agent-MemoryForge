@@ -235,6 +235,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let listener = tokio::net::TcpListener::bind(addr).await?;
             let actual_addr = listener.local_addr()?;
             tracing::info!(%actual_addr, backend = handle.as_backend().name(), auth_mode = ?api_cfg.auth_mode, "Agent-MemoryForge Rust server listening");
+            // `build_router` is sync, so initialize SQLite runtime stores + bootstrap admin before it.
+            state.init_runtime_stores().await;
             let app = build_router(state);
             axum::serve(listener, app)
                 .with_graceful_shutdown(shutdown_signal())

@@ -1,7 +1,9 @@
 mod auth;
+mod runtime_init;
 
 use crate::auth::Claims;
 pub use auth::{AuthMode, AuthPrincipal, JwtConfig};
+pub use runtime_init::RuntimeStores;
 
 use amf_contract::*;
 use amf_memory_core::{dual_profile_configured, ContextPlanner, MemoryBackendHandle};
@@ -16,9 +18,33 @@ use axum::{
 use serde_json::{json, Map, Value};
 use std::{
     path::PathBuf,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
+
+/// Feature switches for the three parity route groups merged into [`build_router`].
+/// All default to `true` so `amf serve` serves memory + portal + chat/runs/agents + full-chain together.
+#[derive(Debug, Clone)]
+pub struct GatewayParityConfig {
+    pub enable_portal: bool,
+    pub enable_chat: bool,
+    pub enable_full_chain: bool,
+    pub enable_portal_shell: bool,
+    pub runtime_dir: Option<PathBuf>,
+}
+
+impl Default for GatewayParityConfig {
+    fn default() -> Self {
+        Self {
+            enable_portal: true,
+            enable_chat: true,
+            enable_full_chain: true,
+            enable_portal_shell: true,
+            runtime_dir: None,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub enum GatewayUpstream {
@@ -46,6 +72,7 @@ pub struct ApiConfig {
     pub request_timeout: Duration,
     pub max_body_bytes: usize,
     pub max_concurrency: usize,
+    pub gateway_parity: GatewayParityConfig,
 }
 
 impl ApiConfig {
@@ -117,6 +144,13 @@ impl ApiConfig {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(512),
+            gateway_parity: GatewayParityConfig {
+                enable_portal: env_bool("AMF_ENABLE_PORTAL_ROUTES", true),
+                enable_chat: env_bool("AMF_ENABLE_CHAT_ROUTES", true),
+                enable_full_chain: env_bool("AMF_ENABLE_FULL_CHAIN_ROUTES", true),
+                enable_portal_shell: env_bool("AMF_ENABLE_PORTAL_SHELL_ROUTE", true),
+                runtime_dir: std::env::var("AMF_RUNTIME_DIR").ok().map(PathBuf::from),
+            },
         }
     }
 
@@ -145,7 +179,9 @@ pub struct AppState {
     pub backend: MemoryBackendHandle,
     pub config: ApiConfig,
     pub upstream: Option<GatewayUpstream>,
-    pub context_planner: Option<std::sync::Arc<ContextPlanner>>,
+    pub context_planner: Option<Arc<ContextPlanner>>,
+    /// Lazily initialized shared store + router states for portal (B1), chat (B2) and full-chain (D).
+    pub runtime_stores: Arc<OnceLock<Arc<RuntimeStores>>>,
 }
 
 impl AppState {
@@ -155,12 +191,40 @@ impl AppState {
             config,
             upstream: None,
             context_planner: None,
+            runtime_stores: Arc::new(OnceLock::new()),
         }
     }
 
-    pub fn with_context_planner(mut self, planner: std::sync::Arc<ContextPlanner>) -> Self {
+    pub fn with_context_planner(mut self, planner: Arc<ContextPlanner>) -> Self {
         self.context_planner = Some(planner);
         self
+    }
+
+    /// Pre-seed shared store/runtime states (e.g. with custom `AuthStore`/`ObsStore` or custom
+    /// `PortalState`/`ChatHttpState`/`FullChainState`). Must be called before `build_router`.
+    pub fn with_runtime_stores(self, stores: Arc<RuntimeStores>) -> Self {
+        let _ = self.runtime_stores.set(stores);
+        self
+    }
+
+    pub fn runtime_stores(&self) -> Arc<RuntimeStores> {
+        self.runtime_stores
+            .get_or_init(|| {
+                Arc::new(RuntimeStores::build(
+                    &self.backend,
+                    self.upstream.as_ref(),
+                    &self.config,
+                ))
+            })
+            .clone()
+    }
+
+    /// Async initialization (SQLite bootstrap admin user from `AMF_BOOTSTRAP_ADMIN_USERNAME` /
+    /// `AMF_BOOTSTRAP_ADMIN_PASSWORD`). `amf serve` calls this before binding.
+    pub async fn init_runtime_stores(&self) -> Arc<RuntimeStores> {
+        let stores = self.runtime_stores();
+        stores.bootstrap_admin_from_env().await;
+        stores
     }
 }
 
@@ -189,7 +253,13 @@ impl IntoResponse for ApiError {
 
 pub fn build_router(state: AppState) -> Router {
     let conc = state.config.max_concurrency;
-    Router::new()
+    let stores = state.runtime_stores();
+    let parity = state.config.gateway_parity.clone();
+
+    // PR #2 protected memory plane: /health, /readyz, /v1/memory/*, /metrics(/metrics.json).
+    // `auth_middleware` stays scoped here so service-key/JWT semantics and /metrics bypass
+    // are byte-for-byte preserved for existing clients and tests.
+    let protected_memory_router = Router::new()
         .route("/health", get(health_handler))
         .route("/readyz", get(readyz_handler))
         .route("/v1/memory/status", get(status_handler))
@@ -207,13 +277,62 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
-        ))
+        ));
+
+    let mut app = Router::new().merge(protected_memory_router);
+
+    // --- Worker B1 mount stub (portal routes: 39 `/portal/v1/*` endpoints) ---
+    // Owned crate: `amf-portal` (crates/amf-portal/**) + `amf-store` (crates/amf-store/**).
+    // Keep this single merge block fixed; B1 customizes inside `amf-portal::router` / `PortalState`.
+    if parity.enable_portal {
+        let portal_state = stores.portal_state.clone();
+        let portal_r: Router<AppState> =
+            amf_portal::router(portal_state.clone()).with_state(portal_state);
+        app = app.merge(portal_r);
+    }
+
+    // --- Worker B2 mount stub (chat/runs/agents: POST /v1/chat, POST /v1/chat/stream,
+    //     GET /v1/runs, GET /v1/runs/{trace_id}, GET /v1/agents) ---
+    // Owned crate: `amf-chat-http` + `amf-agent` (crates/amf-agent/**, crates/amf-chat-http/**).
+    // Keep this single merge block fixed; B2 customizes inside `amf-chat-http::router`.
+    if parity.enable_chat {
+        let chat_state = stores.chat_http_state.clone();
+        let chat_r: Router<AppState> =
+            amf_chat_http::router(chat_state.clone()).with_state(chat_state);
+        app = app.merge(chat_r);
+    }
+
+    // --- Worker D mount stub (full-chain: GET /healthz + 8 `/v1/full-chain/*` + ops routes/middleware) ---
+    // Owned crates: `amf-fullchain` and `amf-ops` (crates/amf-fullchain/**, crates/amf-ops/**).
+    // Keep these single merge blocks fixed; D customizes inside `amf-fullchain::router` and `amf-ops::router`.
+    if parity.enable_full_chain {
+        let full_chain_state = stores.full_chain_state.clone();
+        let fc_r: Router<AppState> =
+            amf_fullchain::router(full_chain_state.clone()).with_state(full_chain_state);
+        app = app.merge(fc_r);
+    }
+    let ops_extra: Router<AppState> = amf_ops::router().with_state(());
+    app = app.merge(ops_extra);
+
+    // Optional non-conflicting legacy portal shell at `/portal-shell` (never touches `/api` or `portal-ui`).
+    if parity.enable_portal_shell {
+        let shell_r: Router<AppState> = amf_portal::shell_router().with_state(());
+        app = app.merge(shell_r);
+    }
+
+    let merged = app
         .route_layer(middleware::from_fn(metrics_mw))
-        .with_state(state)
+        .with_state(state.clone())
         .layer(tower::limit::ConcurrencyLimitLayer::new(conc))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             8 * 1024 * 1024,
-        ))
+        ));
+
+    // Worker D outer middleware (CORS, security headers, login rate limit) owned by `amf-ops`.
+    amf_ops::apply_middleware(
+        merged,
+        &amf_ops::OpsConfig::from_env(state.config.is_production),
+    )
 }
 
 async fn metrics_mw(req: Request, next: Next) -> Response {
