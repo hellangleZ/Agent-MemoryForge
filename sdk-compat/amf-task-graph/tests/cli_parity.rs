@@ -11,6 +11,62 @@ use std::process::Output;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
+/// Serializes tests that mutate the process-wide `AMF_TASK_ARTIFACT_DIR` env var and
+/// provide an isolated task-artifact root for the duration of a test. The lock is only
+/// taken inside `set_var`/`Drop` (never held across `.await`), so test futures stay `Send`.
+static TASK_ARTIFACT_DIR_LOCK: Mutex<()> = Mutex::new(());
+
+struct TaskArtifactDirGuard {
+    dir: tempfile::TempDir,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl TaskArtifactDirGuard {
+    fn new() -> Self {
+        let _lock = TASK_ARTIFACT_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os("AMF_TASK_ARTIFACT_DIR");
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("AMF_TASK_ARTIFACT_DIR", dir.path());
+        Self { dir, previous }
+    }
+
+    /// Absolute path string of the artifact root (must match once canonicalized by the binary).
+    fn root(&self) -> String {
+        self.dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| self.dir.path().to_path_buf())
+            .to_string_lossy()
+            .to_string()
+    }
+}
+
+impl Drop for TaskArtifactDirGuard {
+    fn drop(&mut self) {
+        let _lock = TASK_ARTIFACT_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match &self.previous {
+            Some(v) => std::env::set_var("AMF_TASK_ARTIFACT_DIR", v),
+            None => std::env::remove_var("AMF_TASK_ARTIFACT_DIR"),
+        }
+    }
+}
+
+fn collect_json_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                out.extend(collect_json_files(&p));
+            } else if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 #[derive(Debug, Clone)]
 struct LlmCall {
     seq: usize,
@@ -144,7 +200,7 @@ fn default_dag_text() -> String {
                 "instructions": "Research the problem",
                 "inputs": {"artifacts_from": []},
                 "parallel_group": "g1",
-                "artifact": {"name": "research_notes", "persist": true, "tier": "wm", "scope": "orchestration"}
+                "artifact": {"name": "research_notes", "persist": true, "tier": "task_state", "scope": "orchestration"}
             },
             {
                 "id": "t2",
@@ -153,7 +209,7 @@ fn default_dag_text() -> String {
                 "depends_on": ["t1"],
                 "instructions": "Implement fix",
                 "inputs": {"artifacts_from": ["t1"]},
-                "artifact": {"name": "impl_patch", "persist": true, "tier": "wm", "scope": "orchestration"}
+                "artifact": {"name": "impl_patch", "persist": true, "scope": "orchestration"}
             },
             {
                 "id": "t3",
@@ -316,6 +372,7 @@ async fn cli_requires_message_and_valid_isolation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dag_executes_in_dependency_order_and_persists_artifacts() {
     let servers = start_mock_servers().await;
+    let art_dir = TaskArtifactDirGuard::new();
     let tmp = tempfile::tempdir().unwrap();
     let md_path = tmp.path().join("planner.md");
     std::fs::write(&md_path, "CUSTOM PLANNER PROMPT MARKER").unwrap();
@@ -376,7 +433,35 @@ async fn dag_executes_in_dependency_order_and_persists_artifacts() {
     assert_eq!(artifacts[0]["task_id"], "t1");
     assert_eq!(artifacts[0]["name"], "research_notes");
     assert_eq!(artifacts[0]["agent_id"], "researcher_1");
-    assert_eq!(artifacts[0]["citation"], "wm/entry_3.md#L1");
+    // Local task-state contract: absolute JSON file path; no memory entry/citation.
+    let root = art_dir.root();
+    let run_id = val["run_id"].as_str().unwrap();
+    let expected = |task: &str, name: &str| {
+        format!(
+            "{root}/{run_id}/artifacts/{task}__{name}.json"
+        )
+    };
+    let expected_paths = [
+        expected("t1", "research_notes"),
+        expected("t2", "impl_patch"),
+        expected("t3", "final_report"),
+    ];
+    for (idx, a) in artifacts.iter().enumerate() {
+        let p = a["path"].as_str().unwrap_or("");
+        assert_eq!(p, expected_paths[idx], "artifact path mismatch: {a}");
+        assert!(PathBuf::from(p).is_absolute(), "path not absolute: {p}");
+        assert!(a["entry_id"].is_null(), "entry_id must be null: {a}");
+        assert!(a["citation"].is_null(), "citation must be null: {a}");
+        let file_text = std::fs::read_to_string(p)
+            .unwrap_or_else(|e| panic!("artifact file {p} unreadable: {e}"));
+        let file_json: Value = serde_json::from_str(&file_text).unwrap();
+        assert_eq!(file_json["task_id"], a["task_id"]);
+        assert_eq!(file_json["name"], a["name"]);
+        assert_eq!(file_json["content"], a["content"]);
+    }
+    assert_eq!(artifacts[0]["content"], "OUTPUT_FROM_T1");
+    assert_eq!(artifacts[1]["content"], "OUTPUT_FROM_T2");
+    assert_eq!(artifacts[2]["content"], "FINAL_SYNTHESIZED_ANSWER");
 
     let trace = &val["orchestration_trace"];
     assert_eq!(trace["isolation_mode"], "shared");
@@ -412,37 +497,39 @@ async fn dag_executes_in_dependency_order_and_persists_artifacts() {
         vec![0, 1, 2, 3]
     );
 
-    // Memory writes: snapshots in base workspace, artifacts with metadata and user_id.
-    let writes = servers.state.memory_writes.lock().unwrap();
-    let artifact_writes: Vec<_> = writes
-        .iter()
-        .filter(|(_, b)| b["metadata"]["kind"] == "task_artifact")
-        .collect();
-    let snapshot_writes: Vec<_> = writes
-        .iter()
-        .filter(|(_, b)| b["metadata"]["kind"] == "task_run_snapshot")
-        .collect();
-    assert_eq!(artifact_writes.len(), 3);
-    assert!(snapshot_writes.len() >= 2);
-    for (_, b) in &artifact_writes {
-        assert_eq!(b["tenant_id"], "t_test");
-        assert_eq!(b["workspace_id"], "ws_test");
-        assert_eq!(b["tier"], "wm");
-        assert_eq!(b["scope"], "orchestration");
-        assert_eq!(b["target"], "wm");
-        assert!(b["metadata"]["user_id"].as_str().is_some());
+    // Task artifacts & snapshots are persisted to local task-state JSON files:
+    // the memory service receives ZERO `/v1/memory/write` calls and never any
+    // removed `wm`/`graph` memory tier.
+    assert!(
+        servers.state.memory_writes.lock().unwrap().is_empty(),
+        "task artifacts/snapshots must not write to the memory service"
+    );
+    let snaps = val["orchestration_trace"]["task_list_snapshots"]
+        .as_array()
+        .unwrap();
+    assert!(snaps.len() >= 2);
+    let mut seqs: Vec<String> = Vec::new();
+    for snap in snaps {
+        let p = snap["path"].as_str().expect("snapshot path missing");
+        assert!(p.starts_with(&format!("{root}/{run_id}/snapshots/snapshot_")), "unexpected snapshot path: {p}");
+        assert!(p.ends_with(".json"), "unexpected snapshot path: {p}");
+        assert!(PathBuf::from(p).is_file(), "snapshot file missing: {p}");
+        let stem = PathBuf::from(p).file_stem().unwrap().to_string_lossy().to_string();
+        let seq = stem.strip_prefix("snapshot_").expect("snapshot_ prefix").to_string();
+        assert_eq!(seq.len(), 4, "snapshot seq not zero-padded: {p}");
+        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        assert!(parsed.is_object(), "snapshot JSON is not an object: {parsed}");
+        seqs.push(seq);
     }
-    assert!(snapshot_writes
-        .last()
-        .unwrap()
-        .1
-        .to_string()
-        .contains("- [x] t1"));
+    assert_eq!(seqs.len(), snaps.len());
+    let unique: std::collections::BTreeSet<&String> = seqs.iter().collect();
+    assert_eq!(unique.len(), seqs.len(), "duplicate snapshot sequence numbers: {seqs:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_artifacts_suppresses_all_memory_writes() {
     let servers = start_mock_servers().await;
+    let _art_dir = TaskArtifactDirGuard::new();
     let out = BinaryRun::new(&servers.memory_url, "Do it without persistence")
         .flag("--no-artifacts")
         .arg("--isolation", "per_role")
@@ -476,11 +563,16 @@ async fn no_artifacts_suppresses_all_memory_writes() {
         servers.state.memory_writes.lock().unwrap().is_empty(),
         "expected zero memory writes with --no-artifacts"
     );
+    assert!(
+        collect_json_files(_art_dir.dir.path()).is_empty(),
+        "expected zero local task-state files with --no-artifacts"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn per_role_isolation_writes_to_role_workspaces() {
+async fn per_role_isolation_keeps_artifacts_local_and_never_writes_memory() {
     let servers = start_mock_servers().await;
+    let art_dir = TaskArtifactDirGuard::new();
     let out = BinaryRun::new(&servers.memory_url, "Per role run")
         .arg("--isolation", "per_role")
         .run(&servers.llm_url)
@@ -490,26 +582,34 @@ async fn per_role_isolation_writes_to_role_workspaces() {
         "stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["orchestration_trace"]["isolation_mode"], "per_role");
 
-    let writes = servers.state.memory_writes.lock().unwrap();
-    let role_workspaces: BTreeSet<String> = writes
-        .iter()
-        .filter(|(_, b)| b["metadata"]["kind"] == "task_artifact")
-        .map(|(_, b)| b["workspace_id"].as_str().unwrap().to_string())
-        .collect();
-    let expected: BTreeSet<String> = [
-        "ws_test__role__researcher_1",
-        "ws_test__role__implementer",
-        "ws_test__role__synthesizer",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    assert_eq!(role_workspaces, expected);
-    assert!(writes
-        .iter()
-        .filter(|(_, b)| b["metadata"]["kind"] == "task_run_snapshot")
-        .all(|(_, b)| b["workspace_id"] == "ws_test"));
+    // Task artifacts and snapshots are local task state: ZERO memory writes, ever.
+    assert!(
+        servers.state.memory_writes.lock().unwrap().is_empty(),
+        "task artifacts/snapshots must not call /v1/memory/write"
+    );
+
+    let root = art_dir.root();
+    let artifacts = val["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 3);
+    for a in artifacts {
+        let p = a["path"].as_str().expect("artifact path missing");
+        assert!(p.starts_with(&root), "artifact path {p} not under {root}");
+        assert!(PathBuf::from(p).is_file(), "artifact file missing: {p}");
+        assert!(a["entry_id"].is_null());
+        assert!(a["citation"].is_null());
+    }
+    let snaps = val["orchestration_trace"]["task_list_snapshots"]
+        .as_array()
+        .unwrap();
+    assert!(snaps.len() >= 2);
+    for s in snaps {
+        let p = s["path"].as_str().expect("snapshot path missing");
+        assert!(p.starts_with(&root), "snapshot path {p} not under {root}");
+        assert!(PathBuf::from(p).is_file(), "snapshot file missing: {p}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -658,7 +758,7 @@ async fn unknown_agent_id_triggers_replan_and_non_object_json_fails() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn http_backend_maps_wm_semantic_graph_tiers_for_real_storage() {
+async fn http_backend_maps_only_canonical_three_tiers() {
     #[derive(Default)]
     struct CaptureState {
         bodies: std::sync::Mutex<Vec<Value>>,
@@ -682,8 +782,12 @@ async fn http_backend_maps_wm_semantic_graph_tiers_for_real_storage() {
     let backend = amf_task_graph::HttpMemoryBackend::new(&mem_url, "ws_tiers").unwrap();
     use amf_contract::{MemoryBackend, WriteRequest};
 
-    for (tier, expected_target) in [("wm", "wm"), ("semantic", "daily"), ("graph", "graph")] {
-        let _ = expected_target;
+    // Canonical tier -> canonical storage target mapping.
+    for (tier, expected_target) in [
+        ("preferences", "preferences"),
+        ("semantic", "daily"),
+        ("stm", "stm"),
+    ] {
         let mut metadata = serde_json::Map::new();
         metadata.insert("kind".into(), json!("task_artifact"));
         metadata.insert("artifact_name".into(), json!("report"));
@@ -695,6 +799,7 @@ async fn http_backend_maps_wm_semantic_graph_tiers_for_real_storage() {
                 scope: "orchestration".into(),
                 content: format!("{tier} body"),
                 metadata,
+                // Legacy callers that still pass target "wm" get the canonical target instead.
                 target: Some("wm".into()),
                 conversation_id: None,
                 task_id: Some("orchestr_t1".into()),
@@ -708,31 +813,94 @@ async fn http_backend_maps_wm_semantic_graph_tiers_for_real_storage() {
                 ttl_s: None,
                 actor_user_id: Some("user_default".into()),
                 actor_role: Some("user".into()),
+                ..Default::default()
             })
             .await
             .expect("write succeeds");
         assert_eq!(res["status"], "success");
+        assert_eq!(res["data"]["entry_id"], "e1");
+        assert_eq!(tier.len(), expected_target.len());
     }
 
     let writes = cap_state.bodies.lock().unwrap();
     assert_eq!(writes.len(), 3);
-    assert_eq!(writes[0]["target"], "wm");
-    assert_eq!(writes[1]["target"], "daily");
-    assert_eq!(writes[2]["target"], "graph");
-    assert_eq!(writes[2]["subject"], "task_orchestr_t1");
-    assert_eq!(writes[2]["relation"], "produces_artifact");
-    assert_eq!(writes[2]["obj"], "report");
-    assert_eq!(writes[2]["metadata"]["subject"], "task_orchestr_t1");
-    assert_eq!(writes[2]["metadata"]["user_id"], "user_default");
+    for (i, (tier, expected_target)) in [
+        ("preferences", "preferences"),
+        ("semantic", "daily"),
+        ("stm", "stm"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(writes[i]["tier"], *tier);
+        assert_eq!(writes[i]["target"], *expected_target);
+    }
+    for w in writes.iter() {
+        assert_eq!(w["user_id"], "user_default");
+        assert_eq!(w["metadata"]["user_id"], "user_default");
+        assert_eq!(w["actor_role"], "user");
+        assert_eq!(w["metadata"]["artifact_name"], "report");
+        // No graph-tier subject/relation/obj synthesis any more.
+        assert!(w.get("subject").is_none());
+        assert!(w.get("relation").is_none());
+        assert!(w.get("obj").is_none());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dag_with_wm_semantic_and_graph_tiers_persists_to_real_local_backend() {
+async fn http_backend_rejects_removed_wm_and_graph_tiers_without_http() {
+    #[derive(Default)]
+    struct CaptureState {
+        bodies: std::sync::Mutex<Vec<Value>>,
+    }
+    async fn capture(State(s): State<Arc<CaptureState>>, Json(b): Json<Value>) -> Json<Value> {
+        s.bodies.lock().unwrap().push(b);
+        Json(json!({"status": "success", "data": {"entry_id": "e1"}}))
+    }
+    let cap_state = Arc::new(CaptureState::default());
+    let app = Router::new()
+        .route("/v1/memory/write", post(capture))
+        .with_state(Arc::clone(&cap_state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mem_url = format!("http://{addr}");
+    let backend = amf_task_graph::HttpMemoryBackend::new(&mem_url, "ws_tiers").unwrap();
+    use amf_contract::{MemoryBackend, WriteRequest};
+
+    for tier in ["wm", "graph", "WM", "Graph"] {
+        let err = backend
+            .write(WriteRequest {
+                tenant_id: "t_tiers".into(),
+                workspace_id: "ws_tiers".into(),
+                tier: tier.into(),
+                scope: "orchestration".into(),
+                content: "legacy body".into(),
+                target: Some(tier.to_ascii_lowercase()),
+                actor_user_id: Some("user_default".into()),
+                actor_role: Some("user".into()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("removed tiers must be rejected locally");
+        assert_eq!(err.status, 422, "tier {tier}: {err:?}");
+        assert!(
+            err.detail.contains("Unsupported tier"),
+            "tier {tier}: {err:?}"
+        );
+    }
+    assert!(
+        cap_state.bodies.lock().unwrap().is_empty(),
+        "removed tiers must never issue an HTTP request"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dag_with_legacy_and_canonical_artifact_tiers_persists_local_files_only() {
     use amf_contract::{MemoryBackend, SearchRequest};
 
-    // Verify the tier/target mapping directly against `amf_memory_core::LocalFileBackend`
-    // (the Rust storage engine behind `/v1/memory/write`) by running a real HTTP
-    // write bridge that forwards parsed WriteRequests into LocalFileBackend.
     let tmp = tempfile::tempdir().unwrap();
     let cfg = amf_memory_core::LocalConfig {
         file_root: tmp.path().join("mem"),
@@ -769,23 +937,27 @@ async fn dag_with_wm_semantic_and_graph_tiers_persists_to_real_local_backend() {
     let mem_url = format!("http://{addr}");
 
     let servers = start_mock_servers().await;
+    let art_dir = TaskArtifactDirGuard::new();
+    // Artifacts use legacy ("wm"/"graph") and canonical ("task_state"/omitted) tier
+    // strings: all must be accepted by validation, never routed to a memory tier,
+    // and persisted as local task-state JSON files.
     let dag = json!({
         "version": "v1",
         "goal": "Persist three tiers",
         "tasks": [
             {
                 "id": "t1", "role": "research", "agent_id": "researcher_1", "depends_on": [],
-                "instructions": "wm step",
+                "instructions": "legacy wm step",
                 "artifact": {"name": "wm_art", "persist": true, "tier": "wm", "scope": "orchestration"}
             },
             {
                 "id": "t2", "role": "implement", "agent_id": "implementer", "depends_on": ["t1"],
-                "instructions": "semantic step", "inputs": {"artifacts_from": ["t1"]},
-                "artifact": {"name": "sem_art", "persist": true, "tier": "semantic", "scope": "orchestration"}
+                "instructions": "task state step", "inputs": {"artifacts_from": ["t1"]},
+                "artifact": {"name": "sem_art", "persist": true, "tier": "task_state", "scope": "orchestration"}
             },
             {
                 "id": "t3", "role": "synthesize", "agent_id": "synthesizer", "depends_on": ["t2"],
-                "instructions": "graph step", "inputs": {"artifacts_from": ["t2"]},
+                "instructions": "legacy graph step", "inputs": {"artifacts_from": ["t2"]},
                 "artifact": {"name": "graph_art", "persist": true, "tier": "graph", "scope": "orchestration"}
             }
         ],
@@ -803,45 +975,59 @@ async fn dag_with_wm_semantic_and_graph_tiers_persists_to_real_local_backend() {
         String::from_utf8_lossy(&out.stderr)
     );
     let val: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(val["artifacts"].as_array().unwrap().len(), 3);
-    for a in val["artifacts"].as_array().unwrap() {
-        assert!(
-            a["entry_id"].as_str().is_some(),
-            "artifact missing entry_id: {a}"
-        );
-        assert!(
-            a["citation"].as_str().is_some(),
-            "artifact missing citation: {a}"
-        );
+    let artifacts = val["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 3);
+    let root = art_dir.root();
+    let run_id = val["run_id"].as_str().unwrap();
+    let expected = [
+        ("t1", "wm_art", format!("{root}/{run_id}/artifacts/t1__wm_art.json")),
+        ("t2", "sem_art", format!("{root}/{run_id}/artifacts/t2__sem_art.json")),
+        ("t3", "graph_art", format!("{root}/{run_id}/artifacts/t3__graph_art.json")),
+    ];
+    for (i, a) in artifacts.iter().enumerate() {
+        assert_eq!(a["task_id"], expected[i].0);
+        assert_eq!(a["name"], expected[i].1);
+        assert_eq!(a["path"], expected[i].2.as_str(), "artifact {a}");
+        assert!(a["entry_id"].is_null(), "artifact must not have memory entry_id: {a}");
+        assert!(a["citation"].is_null());
+        assert!(PathBuf::from(a["path"].as_str().unwrap()).is_file());
     }
+    assert_eq!(artifacts[0]["content"], "OUTPUT_FROM_T1");
+    assert_eq!(artifacts[1]["content"], "OUTPUT_FROM_T2");
+    assert_eq!(artifacts[2]["content"], "FINAL_SYNTHESIZED_ANSWER");
 
-    let md_files: Vec<_> = walk_md(&tmp.path().join("mem"));
-    assert!(md_files.iter().any(|p| {
-        std::fs::read_to_string(p)
-            .unwrap_or_default()
-            .contains("OUTPUT_FROM_T1")
-    }));
-
-    // Search semantic tier finds the persisted semantic artifact text.
+    // Zero memory-service calls, zero memory files, nothing searchable in any tier
+    // (task artifacts must not pollute semantic recall either).
+    assert!(
+        servers.state.memory_writes.lock().unwrap().is_empty(),
+        "task artifacts must not call /v1/memory/write"
+    );
+    assert!(
+        walk_md(&tmp.path().join("mem")).is_empty(),
+        "task artifacts must not create memory markdown files"
+    );
     let found = local
         .search(SearchRequest {
             tenant_id: "t_test".into(),
             workspace_id: "ws_test".into(),
             query: "OUTPUT_FROM_T2".into(),
             top_k: 10,
-            tiers: Some(vec!["semantic".into()]),
+            tiers: None,
             scopes: None,
             memory_kinds: None,
             path_prefixes: None,
             actor_user_id: Some("user_default".into()),
             actor_role: Some("user".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
-    assert!(
-        found.to_string().contains("OUTPUT_FROM_T2"),
-        "search={found}"
-    );
+    let hit_count = found
+        .get("hits")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    assert_eq!(hit_count, 0, "task artifacts leaked into memory search: {found}");
 }
 
 fn walk_md(root: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -851,7 +1037,7 @@ fn walk_md(root: &std::path::Path) -> Vec<std::path::PathBuf> {
             let p = entry.path();
             if p.is_dir() {
                 out.extend(walk_md(&p));
-            } else if p.extension().and_then(|s| s.to_str()) == Some("md") {
+            } else {
                 out.push(p);
             }
         }

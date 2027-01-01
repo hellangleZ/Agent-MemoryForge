@@ -126,13 +126,17 @@ pub struct BuildContextOptions {
     pub system_prompt: Option<String>,
     pub top_k: usize,
     pub semantic_top_k: Option<usize>,
+    /// Legacy ignored option (graph memory tier removed); kept for source compatibility.
     pub graph_top_k: Option<usize>,
     pub stm_last_k: usize,
     pub preference_limit: usize,
     pub include_preferences: bool,
     pub include_stm: bool,
     pub include_semantic: bool,
+    /// Legacy ignored option (graph memory tier removed); never issues a `graph` search.
     pub include_graph: bool,
+    /// Legacy ignored option (wm memory tier removed); never issues a `wm` read.
+    pub include_wm: bool,
     pub include_sources: bool,
     pub fail_open: bool,
     pub max_chars: usize,
@@ -154,7 +158,8 @@ impl BuildContextOptions {
             include_preferences: true,
             include_stm: true,
             include_semantic: true,
-            include_graph: true,
+            include_graph: false,
+            include_wm: false,
             include_sources: false,
             fail_open: true,
             max_chars: 6000,
@@ -173,6 +178,7 @@ pub struct WriteParams {
     pub tenant_id: Option<String>,
     pub workspace_id: Option<String>,
     pub conversation_id: Option<String>,
+    /// Legacy optional metadata tag (wm tier removed; never routes to wm).
     pub task_id: Option<String>,
     pub user_id: Option<String>,
     pub key: Option<String>,
@@ -180,6 +186,18 @@ pub struct WriteParams {
     pub subject: Option<String>,
     pub relation: Option<String>,
     pub obj: Option<String>,
+    /// Canonical per-tier JSON payload (object or plain string). Takes precedence over
+    /// legacy fields when present.
+    pub data: Option<Value>,
+    /// Entry ids this write supersedes.
+    pub supersedes: Option<Vec<String>>,
+    /// Auto-supersede single-valued semantic relationships (`hosted_in`, `reports_to`, ...).
+    pub auto_supersede: Option<bool>,
+    /// Optional event/valid-time and expiry fields forwarded when set.
+    pub occurred_at: Option<Value>,
+    pub valid_from: Option<Value>,
+    pub valid_until: Option<Value>,
+    pub expires_at: Option<Value>,
 }
 
 impl WriteParams {
@@ -207,6 +225,18 @@ pub struct SearchParams {
     pub path_prefixes: Option<Vec<String>>,
     pub tenant_id: Option<String>,
     pub workspace_id: Option<String>,
+    /// System/record-time point-in-time filter (`recorded_at <= as_of`).
+    pub as_of: Option<Value>,
+    /// Event/valid-time point-in-time filter.
+    pub valid_at: Option<Value>,
+    /// Match `relationship.subject` or `relationship.object` (case-insensitive).
+    pub entity: Option<String>,
+    /// Match canonical `relationship.relation`.
+    pub relation: Option<String>,
+    /// Include superseded entries in results.
+    pub include_superseded: Option<bool>,
+    /// STM lane exclusion of the newest N turns.
+    pub exclude_recent_turns: Option<i64>,
 }
 
 impl SearchParams {
@@ -220,6 +250,12 @@ impl SearchParams {
             path_prefixes: None,
             tenant_id: None,
             workspace_id: None,
+            as_of: None,
+            valid_at: None,
+            entity: None,
+            relation: None,
+            include_superseded: None,
+            exclude_recent_turns: None,
         }
     }
 }
@@ -228,6 +264,7 @@ impl SearchParams {
 pub struct ReadParams {
     pub tier: String,
     pub conversation_id: Option<String>,
+    /// Legacy optional metadata tag (wm tier removed; never routes to wm).
     pub task_id: Option<String>,
     pub user_id: Option<String>,
     pub key: Option<String>,
@@ -237,6 +274,14 @@ pub struct ReadParams {
     pub scopes: Option<Vec<String>>,
     pub tenant_id: Option<String>,
     pub workspace_id: Option<String>,
+    /// STM lane: drop the newest N turns (`covers_to_turn <= max_turn - N`).
+    pub exclude_recent_turns: Option<i64>,
+    /// System/record-time point-in-time filter (`recorded_at <= as_of`).
+    pub as_of: Option<Value>,
+    /// Event/valid-time point-in-time filter.
+    pub valid_at: Option<Value>,
+    /// Include superseded entries in results.
+    pub include_superseded: Option<bool>,
 }
 
 impl ReadParams {
@@ -253,6 +298,10 @@ impl ReadParams {
             scopes: None,
             tenant_id: None,
             workspace_id: None,
+            exclude_recent_turns: None,
+            as_of: None,
+            valid_at: None,
+            include_superseded: None,
         }
     }
 }
@@ -704,6 +753,27 @@ impl MemoryClient {
         if let Some(o) = req.obj {
             m.insert("obj".into(), json!(o));
         }
+        if let Some(d) = req.data {
+            m.insert("data".into(), d);
+        }
+        if let Some(s) = req.supersedes {
+            m.insert("supersedes".into(), json!(s));
+        }
+        if let Some(a) = req.auto_supersede {
+            m.insert("auto_supersede".into(), json!(a));
+        }
+        if let Some(v) = req.occurred_at {
+            m.insert("occurred_at".into(), v);
+        }
+        if let Some(v) = req.valid_from {
+            m.insert("valid_from".into(), v);
+        }
+        if let Some(v) = req.valid_until {
+            m.insert("valid_until".into(), v);
+        }
+        if let Some(v) = req.expires_at {
+            m.insert("expires_at".into(), v);
+        }
         let m = self.inject_actor(m);
         self.post_checked("v1/memory/write", m, ws.as_deref()).await
     }
@@ -732,6 +802,24 @@ impl MemoryClient {
         m.insert("scopes".into(), json!(req.scopes));
         m.insert("memory_kinds".into(), json!(req.memory_kinds));
         m.insert("path_prefixes".into(), json!(req.path_prefixes));
+        if let Some(v) = req.as_of {
+            m.insert("as_of".into(), v);
+        }
+        if let Some(v) = req.valid_at {
+            m.insert("valid_at".into(), v);
+        }
+        if let Some(v) = req.entity {
+            m.insert("entity".into(), json!(v));
+        }
+        if let Some(v) = req.relation {
+            m.insert("relation".into(), json!(v));
+        }
+        if let Some(v) = req.include_superseded {
+            m.insert("include_superseded".into(), json!(v));
+        }
+        if let Some(v) = req.exclude_recent_turns {
+            m.insert("exclude_recent_turns".into(), json!(v));
+        }
         let m = self.inject_actor(m);
         self.post_checked("v1/memory/search", m, ws.as_deref())
             .await
@@ -764,6 +852,18 @@ impl MemoryClient {
         m.insert("limit".into(), json!(req.limit));
         m.insert("top_k".into(), json!(req.top_k));
         m.insert("scopes".into(), json!(req.scopes));
+        if let Some(v) = req.exclude_recent_turns {
+            m.insert("exclude_recent_turns".into(), json!(v));
+        }
+        if let Some(v) = req.as_of {
+            m.insert("as_of".into(), v);
+        }
+        if let Some(v) = req.valid_at {
+            m.insert("valid_at".into(), v);
+        }
+        if let Some(v) = req.include_superseded {
+            m.insert("include_superseded".into(), json!(v));
+        }
         let m = self.inject_actor(m);
         self.post_checked("v1/memory/read", m, ws.as_deref()).await
     }
@@ -902,6 +1002,12 @@ impl MemoryClient {
         if let Some(o) = &owner {
             meta.insert("user_id".into(), json!(o));
         }
+        let data = json!({
+            "summary": summary,
+            "content": summary,
+            "round_id": round_id,
+            "conversation_id": conversation_id,
+        });
         self.memory_write(WriteParams {
             tier: "stm".into(),
             scope: "user".into(),
@@ -910,6 +1016,7 @@ impl MemoryClient {
             target: Some("stm".into()),
             conversation_id: Some(conversation_id.to_string()),
             user_id: owner,
+            data: Some(data),
             ..Default::default()
         })
         .await
@@ -936,39 +1043,61 @@ impl MemoryClient {
         .await
     }
 
-    pub async fn store_wm(
+    /// Write a user preference (tier `preferences`) keeping the native JSON value
+    /// (numbers stay numbers, strings stay strings, booleans stay booleans).
+    pub async fn store_preference(
         &self,
         user_id: &str,
-        task_id: &str,
-        state: Value,
-        ttl_s: Option<i64>,
+        key: &str,
+        value: Value,
     ) -> Result<Value> {
-        let mut meta = json!({"user_id": user_id, "task_id": task_id, "state": state})
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        if let Some(ttl) = ttl_s {
-            meta.insert("ttl_s".into(), json!(ttl));
-        }
-        self.memory_write(WriteParams {
-            tier: "wm".into(),
-            scope: "user".into(),
-            content: String::new(),
-            metadata: Some(meta),
-            target: Some("wm".into()),
-            task_id: Some(task_id.to_string()),
-            user_id: Some(user_id.to_string()),
-            ..Default::default()
+        self.store_ltm_preference(user_id, key, value).await
+    }
+
+    /// Read a single user preference by key (tier `preferences`, native value).
+    pub async fn read_preference(&self, user_id: &str, key: &str) -> Result<Value> {
+        self.retrieve_ltm_preference(user_id, key).await
+    }
+
+    /// Read short-term memory entries for a conversation, optionally skipping the
+    /// newest `exclude_recent_turns` turns.
+    pub async fn read_stm(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        limit: Option<i64>,
+        exclude_recent_turns: Option<i64>,
+    ) -> Result<Value> {
+        let owner = user_id.trim();
+        self.memory_read(ReadParams {
+            tier: "stm".into(),
+            conversation_id: Some(conversation_id.to_string()),
+            user_id: (!owner.is_empty()).then(|| owner.to_string()),
+            limit,
+            exclude_recent_turns,
+            ..ReadParams::new("stm")
         })
         .await
     }
 
-    pub async fn retrieve_wm(&self, user_id: &str, task_id: &str) -> Result<Value> {
-        self.memory_read(ReadParams {
-            tier: "wm".into(),
-            user_id: Some(user_id.to_string()),
-            task_id: Some(task_id.to_string()),
-            ..ReadParams::new("wm")
+    /// Write a `semantic` memory. `data_extra` merges into the canonical `data` payload
+    /// (for example `occurred_at`, `valid_from`, `valid_until`, `expires_at`, `category`,
+    /// `tags`, `importance`, `relationship`).
+    pub async fn write_semantic(
+        &self,
+        text: &str,
+        data_extra: Option<Map<String, Value>>,
+    ) -> Result<Value> {
+        let mut data = data_extra.unwrap_or_default();
+        data.entry("text".to_string())
+            .or_insert_with(|| json!(text.to_string()));
+        self.memory_write(WriteParams {
+            tier: "semantic".into(),
+            scope: "project".into(),
+            content: text.to_string(),
+            target: Some("daily".into()),
+            data: Some(Value::Object(data)),
+            ..Default::default()
         })
         .await
     }
@@ -983,6 +1112,9 @@ impl MemoryClient {
             .as_str()
             .map(str::to_string)
             .unwrap_or_else(|| value.to_string());
+        let mut data = Map::new();
+        data.insert("key".into(), json!(key));
+        data.insert("value".into(), value.clone());
         self.memory_write(WriteParams {
             tier: "preferences".into(),
             scope: "user".into(),
@@ -997,6 +1129,7 @@ impl MemoryClient {
             key: Some(key.to_string()),
             value: Some(value),
             user_id: Some(user_id.to_string()),
+            data: Some(Value::Object(data)),
             ..Default::default()
         })
         .await
@@ -1108,26 +1241,9 @@ impl MemoryClient {
             }
         }
 
-        let graph_k = opts.graph_top_k.unwrap_or(opts.top_k);
-        if !q.is_empty() && opts.include_graph && graph_k > 0 {
-            let r = self
-                .search_with_fallback(q, graph_k as i64, "graph", opts.max_search_queries)
-                .await;
-            match r {
-                Ok(val) => {
-                    if let Some(p) =
-                        format_hits_context("Knowledge Graph", &val, opts.include_sources)
-                    {
-                        sections.push(p);
-                    }
-                }
-                Err(e) if opts.fail_open => {
-                    let _ = e;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
+        // Legacy note: `include_graph`, `graph_top_k` and `include_wm` are accepted for
+        // source compatibility but ignored — the graph/wm memory tiers were removed.
+        // Context never issues a `graph` or `wm` tier search/read.
         let mut content = sections
             .into_iter()
             .filter(|s| !s.trim().is_empty())
@@ -1161,7 +1277,10 @@ impl MemoryClient {
         );
         m.insert("include_stm".into(), json!(opts.include_stm));
         m.insert("include_semantic".into(), json!(opts.include_semantic));
-        m.insert("include_graph".into(), json!(opts.include_graph));
+        // Legacy `include_graph`/`graph_top_k`/`include_wm` are accepted and ignored by
+        // the server (graph/wm tiers removed); never forward them as tier requests.
+        m.insert("include_graph".into(), json!(false));
+        m.insert("include_wm".into(), json!(false));
         self.post_checked("v1/memory/build_context", m, None).await
     }
 
@@ -1410,15 +1529,25 @@ fn extract_hits(v: &Value) -> Option<Vec<Value>> {
         .or_else(|| data.as_array().cloned())
 }
 
+fn render_pref_value(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
 fn format_preferences_context(r: &Value) -> Option<String> {
     let data = extract_data(r);
     let mut lines = vec!["## User Preferences".to_string()];
     if let Some(obj) = data.as_object() {
-        for (k, v) in obj.iter().take(50) {
-            lines.push(format!("- {k}: {v}"));
+        let mut pairs: Vec<(&String, &Value)> = obj.iter().collect();
+        pairs.sort_by(|a, b| a.0.cmp(b.0));
+        for (k, v) in pairs.into_iter().take(50) {
+            lines.push(format!("- {k}: {}", render_pref_value(v)));
         }
     } else if let Some(arr) = data.as_array() {
-        for item in arr.iter().take(50) {
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for item in arr.iter() {
             let Some(m) = item.as_object() else { continue };
             let key = m
                 .get("key")
@@ -1426,9 +1555,13 @@ fn format_preferences_context(r: &Value) -> Option<String> {
                 .and_then(|v| v.as_str());
             if let Some(key) = key {
                 if let Some(val) = m.get("value").or_else(|| m.get("content")) {
-                    lines.push(format!("- {key}: {val}"));
+                    pairs.push((key.to_string(), render_pref_value(val)));
                 }
             }
+        }
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, val) in pairs.into_iter().take(50) {
+            lines.push(format!("- {key}: {val}"));
         }
     }
     if lines.len() > 1 {
@@ -1438,6 +1571,9 @@ fn format_preferences_context(r: &Value) -> Option<String> {
     }
 }
 
+/// Render STM items: canonical `summary` first, then `final_answer`,
+/// `conversation_summary`, `content`, `snippet`. Identical summary texts are
+/// rendered only once and a summary is never printed twice.
 fn format_stm_context(r: &Value) -> Option<String> {
     let data = extract_data(r);
     let arr = data.as_array()?;
@@ -1445,31 +1581,60 @@ fn format_stm_context(r: &Value) -> Option<String> {
         return None;
     }
     let mut lines = vec!["## Recent Conversation Memory".to_string()];
-    for item in arr.iter().take(10) {
-        let text = if let Some(m) = item.as_object() {
+    let mut seen: HashSet<String> = HashSet::new();
+    for item in arr.iter() {
+        if lines.len() > 10 {
+            break;
+        }
+        let raw = if let Some(m) = item.as_object() {
             [
-                "final_answer",
                 "summary",
+                "final_answer",
                 "conversation_summary",
                 "content",
                 "snippet",
             ]
             .iter()
             .find_map(|k| m.get(*k).filter(|v| !v.is_null()))
-            .map(clean_context_text)
-            .unwrap_or_default()
+            .cloned()
+            .unwrap_or(Value::Null)
         } else {
-            clean_context_text(item)
+            item.clone()
         };
-        if !text.is_empty() {
-            lines.push(format!("- {text}"));
+        let text = clean_context_text(&raw);
+        if text.is_empty() || !seen.insert(text.clone()) {
+            continue;
         }
+        lines.push(format!("- {text}"));
     }
     if lines.len() > 1 {
         Some(lines.join("\n"))
     } else {
         None
     }
+}
+
+fn relationship_from_hit<'a>(m: &'a serde_json::Map<String, Value>) -> (&'a str, &'a str, &'a str) {
+    let data = m.get("data").and_then(|x| x.as_object());
+    let meta = m.get("metadata").and_then(|x| x.as_object());
+    let rel = data
+        .and_then(|d| d.get("relationship"))
+        .or_else(|| meta.and_then(|x| x.get("relationship")))
+        .and_then(|x| x.as_object());
+    if let Some(r) = rel {
+        let s = r.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+        let rels = r.get("relation").and_then(|v| v.as_str()).unwrap_or("");
+        let o = r.get("object").and_then(|v| v.as_str()).unwrap_or("");
+        if !s.is_empty() || !rels.is_empty() || !o.is_empty() {
+            return (s, rels, o);
+        }
+    }
+    let get = |k: &str| -> &'a str {
+        meta.and_then(|x| x.get(k))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    };
+    (get("subject"), get("relation"), get("obj"))
 }
 
 fn format_hits_context(title: &str, r: &Value, include_sources: bool) -> Option<String> {
@@ -1480,29 +1645,23 @@ fn format_hits_context(title: &str, r: &Value, include_sources: bool) -> Option<
     let mut lines = vec![format!("## {title}")];
     for hit in hits.iter().take(20) {
         let text = if let Some(m) = hit.as_object() {
-            let meta = m.get("metadata").and_then(|x| x.as_object());
-            let subject = meta
-                .and_then(|m| m.get("subject"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let relation = meta
-                .and_then(|m| m.get("relation"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let obj = meta
-                .and_then(|m| m.get("obj"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let (subject, relation, obj) = relationship_from_hit(m);
             if !subject.is_empty() && !relation.is_empty() && !obj.is_empty() {
                 format!("{subject} -[{relation}]-> {obj}")
             } else {
-                clean_context_text(
-                    &m.get("snippet")
+                let data = m.get("data").and_then(|x| x.as_object());
+                let clean_snippet = m.get("snippet").map(clean_context_text);
+                if let Some(s) = clean_snippet.filter(|s| !s.is_empty()) {
+                    s
+                } else {
+                    let fallback = data
+                        .and_then(|d| d.get("text").or_else(|| d.get("summary")))
                         .or_else(|| m.get("content"))
                         .or_else(|| m.get("text"))
                         .cloned()
-                        .unwrap_or(Value::Null),
-                )
+                        .unwrap_or(Value::Null);
+                    clean_context_text(&fallback)
+                }
             }
         } else {
             clean_context_text(hit)
