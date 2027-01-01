@@ -85,11 +85,12 @@ async fn stdio_clears_parent_secrets_and_ignores_tenant_path_hijack() {
                 "-c".into(),
                 concat!(
                     "IFS= read -r line; ",
-                    "printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"out\":\"%s\"}}\\n' ",
+                    "printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"out\":\"%s\"}}\n' ",
                     "\"${AUTH_JWT_SECRET:-clean}|${ENVIRONMENT:-x}|",
                     "${MEMORY_SERVICE_API_KEY:-clean}|${OPENAI_API_KEY:-clean}|",
                     "${PORTAL_SECRETS_KEY:-clean}|${LD_PRELOAD:-clean}|",
-                    "${DYLD_INSERT_LIBRARIES:-clean}|${MCP_ALLOWED_VALUE:-missing}\""
+                    "${DYLD_INSERT_LIBRARIES:-clean}|${MCP_ALLOWED_VALUE:-missing}\"",
+                    "; while IFS= read -r _rest; do :; done",
                 )
                 .into(),
             ],

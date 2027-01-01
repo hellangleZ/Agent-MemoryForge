@@ -51,7 +51,7 @@ jobs:
             "fastapi>=0.115.0,<0.116" "uvicorn[standard]>=0.32.0,<0.33" \
             "redis>=4.5.0,<7" "neo4j>=5.0.0,<6" "numpy>=1.24.0" \
             "psycopg[binary]>=3.1.0,<4" "PyYAML>=6.0" "httpx>=0.27.0" \
-            "mcp>=1.0.0,<2" "openai>=1.0.0" "PyJWT>=2.8.0"
+            "mcp>=1.0.0,<2" "openai>=1.0.0" "PyJWT>=2.8.0" "cryptography>=41.0.0"
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
@@ -112,7 +112,7 @@ jobs:
             "fastapi>=0.115.0,<0.116" "uvicorn[standard]>=0.32.0,<0.33" \
             "redis>=4.5.0,<7" "neo4j>=5.0.0,<6" "numpy>=1.24.0" \
             "psycopg[binary]>=3.1.0,<4" "PyYAML>=6.0" "httpx>=0.27.0" \
-            "mcp>=1.0.0,<2" "openai>=1.0.0" "PyJWT>=2.8.0"
+            "mcp>=1.0.0,<2" "openai>=1.0.0" "PyJWT>=2.8.0" "cryptography>=41.0.0"
 
       - name: pytest tests/unit -q (Original Python unit tests — does NOT run the Rust binary)
         # tests/integration requires live external LLM/Redis/PostgreSQL services; only unit
