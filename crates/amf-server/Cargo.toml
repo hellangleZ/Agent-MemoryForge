@@ -1,0 +1,39 @@
+[package]
+name = "amf-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "amf"
+path = "src/main.rs"
+
+[[bench]]
+name = "memory_bench"
+harness = false
+
+[dependencies]
+amf-api = { path = "../amf-api" }
+amf-clients = { path = "../amf-clients" }
+amf-contract = { path = "../amf-contract" }
+amf-memory-core = { path = "../amf-memory-core" }
+amf-metrics = { path = "../amf-metrics" }
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+figment.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+tempfile.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+criterion = { version = "0.5", features = ["async_tokio"] }
+tempfile.workspace = true

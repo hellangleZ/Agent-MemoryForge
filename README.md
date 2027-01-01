@@ -1,5 +1,7 @@
 # Agent-MemoryForge
 
+> **Rust implementation available:** A complete Rust replacement of the Memory Service and Gateway (Axum + Tokio + SQLite FTS5 + BY_RAG_V2 HTTP backend) lives in [`crates/`](./crates/) with documentation in [`rust/README.md`](./rust/README.md). Build with `cargo build --release -p amf-server` and run `./target/release/amf serve`.
+
 **Agent-MemoryForge is a production-oriented memory layer for AI agents.**
 
 It gives customer-owned agents durable, searchable, scoped, auditable memory
