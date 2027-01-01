@@ -37,13 +37,9 @@ pub enum McpTransportConfig {
         timeout_s: f64,
     },
     Stdio {
-        #[allow(dead_code)]
         command: String,
-        #[allow(dead_code)]
         args: Vec<String>,
-        #[allow(dead_code)]
         env: BTreeMap<String, String>,
-        #[allow(dead_code)]
         cwd: Option<String>,
     },
 }
@@ -932,7 +928,7 @@ async fn mcp_http_tools_list(
 
 /// Discover external MCP tools from a configured client spec (`tools/list`).
 pub async fn discover_client_tools(spec: &McpClientSpec) -> Result<Vec<Value>, String> {
-    match &spec.transport {
+    let raw = match &spec.transport {
         McpTransportConfig::Http {
             url,
             headers,
@@ -943,26 +939,186 @@ pub async fn discover_client_tools(spec: &McpClientSpec) -> Result<Vec<Value>, S
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| e.to_string())?;
-            let raw = mcp_http_tools_list(&client, url, headers).await?;
-            let mut out = Vec::new();
-            let mut seen = BTreeSet::new();
-            for t in raw {
-                if let Some(m) = mcp_tool_metadata(&spec.namespace, &t) {
-                    let n = m["name"].as_str().unwrap_or("").to_string();
-                    if seen.insert(n) {
-                        out.push(m);
-                    }
-                }
-            }
-            Ok(out)
+            mcp_http_tools_list(&client, url, headers).await
         }
         McpTransportConfig::Stdio { .. } => {
-            // Stdio MCP client execution requires spawning subprocesses; stdio is disabled by default
-            // for workspace tenants and only allowed under explicit operator opt-in. Return no tools
-            // unless explicitly enabled to avoid spawning unexpected processes on read-only discovery.
-            Ok(Vec::new())
+            // Workspace stdio specs already passed `validate_workspace_mcp_stdio_command`
+            // in `build_workspace_mcp_specs`. Run with sanitized env and bounded timeout.
+            let McpTransportConfig::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } = &spec.transport
+            else {
+                unreachable!()
+            };
+            mcp_stdio_tools_list(command, args, env, cwd.as_deref(), Duration::from_secs(5))
+                .await
+        }
+    }?;
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for t in raw {
+        if let Some(m) = mcp_tool_metadata(&spec.namespace, &t) {
+            let n = m["name"].as_str().unwrap_or("").to_string();
+            if seen.insert(n) {
+                out.push(m);
+            }
         }
     }
+    Ok(out)
+}
+
+/// Spawn a stdio MCP server with a minimal environment whitelist (never leaks parent secrets
+/// implicitly; explicit `env` from server config is passed), perform MCP `initialize` +
+/// `notifications/initialized` + `tools/list` over newline-delimited JSON-RPC, and kill the child.
+async fn mcp_stdio_tools_list(
+    command: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: Option<&str>,
+    timeout_s: Duration,
+) -> Result<Vec<Value>, String> {
+    if command.trim().is_empty() || command.contains('\0') {
+        return Err("stdio MCP command is empty or invalid".into());
+    }
+    let fut = mcp_stdio_session(command, args, env, cwd);
+    match tokio::time::timeout(timeout_s, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(format!("stdio MCP discovery timed out after {}s", timeout_s.as_secs())),
+    }
+}
+
+async fn mcp_stdio_session(
+    command: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::process::Command;
+
+    let mut cmd = Command::new(command);
+    cmd.args(args)
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    for key in ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"] {
+        if let Ok(val) = std::env::var(key) {
+            if !val.is_empty() {
+                cmd.env(key, val);
+            }
+        }
+    }
+    cmd.env("TERM", std::env::var("TERM").unwrap_or_else(|_| "xterm".into()));
+    if !env.contains_key("PATH") && std::env::var("PATH").is_err() {
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.current_dir(dir);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| format!("stdio spawn failed: {e}"))?;
+    let result = async {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "stdio stdin unavailable".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "stdio stdout unavailable".to_string())?;
+        let mut reader = BufReader::new(stdout).lines();
+
+        async fn read_response<T>(
+            reader: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+            id: u64,
+        ) -> Result<serde_json::Value, String>
+        where
+            T: Send,
+        {
+            let _ = std::marker::PhantomData::<T>;
+            for _ in 0..500 {
+                let line = reader
+                    .next_line()
+                    .await
+                    .map_err(|e| format!("stdio read error: {e}"))?
+                    .ok_or_else(|| "stdio MCP server closed stdout".to_string())?;
+                if line.len() > 16 * 1024 * 1024 {
+                    return Err("stdio MCP line exceeds size limit".into());
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() || !trimmed.starts_with('{') {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    continue;
+                };
+                if val.get("id").and_then(serde_json::Value::as_u64) != Some(id) {
+                    continue;
+                }
+                if let Some(err) = val.get("error") {
+                    return Err(format!("MCP JSON-RPC error: {err}"));
+                }
+                return val
+                    .get("result")
+                    .cloned()
+                    .ok_or_else(|| "MCP response missing result".to_string());
+            }
+            Err("too many non-matching MCP messages".into())
+        }
+
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "amf-portal", "version": "0.1.0"},
+            }
+        });
+        write_json_line(&mut stdin, &init).await?;
+        let _init_res = read_response::<()>(&mut reader, 1).await?;
+
+        let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        write_json_line(&mut stdin, &initialized).await?;
+
+        let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
+        write_json_line(&mut stdin, &list).await?;
+        let list_res = read_response::<()>(&mut reader, 2).await?;
+        match list_res.get("tools").and_then(|t| t.as_array()) {
+            Some(arr) => Ok(arr.clone()),
+            None => Ok(Vec::new()),
+        }
+    }
+    .await;
+
+    let _ = child.kill().await;
+    result
+}
+
+async fn write_json_line(
+    stdin: &mut tokio::process::ChildStdin,
+    value: &serde_json::Value,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    stdin
+        .write_all(&bytes)
+        .await
+        .map_err(|e| format!("stdio write error: {e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("stdio flush error: {e}"))
 }
 
 fn mcp_style_metadata(name: &str, category: &str, desc: &str, params: Value, spec: &str) -> Value {
@@ -1095,119 +1251,253 @@ pub fn builtin_memory_tools() -> BTreeMap<String, Vec<Value>> {
     m
 }
 
-/// Discover operator-configured MCP tools (`AGENT_MEMORY_MCP_SERVERS` / `MCP_STDIO_*`).
-pub async fn discover_operator_tools() -> BTreeMap<String, Vec<Value>> {
+fn operator_env_map() -> BTreeMap<String, String> {
+    std::env::vars().collect()
+}
+
+fn mcp_servers_from_env_list() -> Result<Vec<Value>, String> {
+    let raw = std::env::var("AGENT_MEMORY_MCP_SERVERS").unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Array(arr)) => Ok(arr.into_iter().filter(|v| v.is_object()).collect()),
+        Ok(_) => Err("Invalid AGENT_MEMORY_MCP_SERVERS: expected JSON list".into()),
+        Err(e) => Err(format!("Invalid AGENT_MEMORY_MCP_SERVERS: {e}")),
+    }
+}
+
+fn server_transport(s: &Value) -> String {
+    s.get("transport")
+        .or_else(|| s.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn server_namespace(s: &Value) -> String {
+    s.get("namespace")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mcp")
+        .to_string()
+}
+
+fn push_grouped_unique(
+    out: &mut BTreeMap<String, Vec<Value>>,
+    namespace: &str,
+    raw_tools: Vec<Value>,
+) {
+    let entry = out.entry(namespace.to_string()).or_default();
+    for t in raw_tools {
+        if let Some(meta) = mcp_tool_metadata(namespace, &t) {
+            let name = meta["name"].as_str().unwrap_or("").to_string();
+            if !entry.iter().any(|m| m["name"].as_str() == Some(name.as_str())) {
+                entry.push(meta);
+            }
+        }
+    }
+}
+
+/// Python `plugins.discover_tools_grouped()`.
+pub async fn discover_operator_tools_grouped() -> Result<BTreeMap<String, Vec<Value>>, String> {
     let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    let mut specs: Vec<(String, String, BTreeMap<String, String>, f64)> = Vec::new();
-    if let Ok(raw) = std::env::var("AGENT_MEMORY_MCP_SERVERS") {
-        if let Ok(Value::Array(servers)) = serde_json::from_str::<Value>(&raw) {
-            let env_map: BTreeMap<String, String> = std::env::vars().collect();
-            for s in servers {
-                let transport = s
-                    .get("transport")
+    let mut servers = mcp_servers_from_env_list()?;
+    if servers.is_empty() {
+        // Python `mcp_servers_from_env() or mcp_servers_from_settings()` — settings bridge
+        // (`MCP_STDIO_COMMAND`) is checked before the `AGENT_MEMORY_MCP_STDIO` fallback.
+        let enabled = std::env::var("MCP_ENABLED")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "y" | "on"
+                )
+            })
+            .unwrap_or(true);
+        let cmd = std::env::var("MCP_STDIO_COMMAND").unwrap_or_default();
+        let cmd = cmd.trim();
+        if enabled && !cmd.is_empty() {
+            let args_text = std::env::var("MCP_STDIO_ARGS").unwrap_or_default();
+            let args: Vec<String> = args_text.split_whitespace().map(str::to_string).collect();
+            let ns = std::env::var("MCP_NAMESPACE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "mcp".to_string());
+            servers.push(json!({
+                "transport": "stdio",
+                "namespace": ns,
+                "command": cmd,
+                "args": args,
+            }));
+        }
+
+        // Only fall back to `AGENT_MEMORY_MCP_STDIO` when `servers` is still empty
+        // (i.e. `MCP_STDIO_COMMAND` unset or `MCP_ENABLED` false).
+        if servers.is_empty() {
+            let stdio_raw = std::env::var("AGENT_MEMORY_MCP_STDIO").unwrap_or_default();
+            if !stdio_raw.trim().is_empty() {
+                let obj: Value = serde_json::from_str(stdio_raw.trim())
+                    .map_err(|e| format!("Invalid AGENT_MEMORY_MCP_STDIO: {e}"))?;
+                if !obj.is_object() {
+                    return Err("Invalid AGENT_MEMORY_MCP_STDIO: expected JSON object".into());
+                }
+                let cmd = obj
+                    .get("command")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim()
-                    .to_ascii_lowercase();
-                if matches!(
-                    transport.as_str(),
-                    "http" | "streamable-http" | "streamable_http"
-                ) {
-                    let ns = s
-                        .get("namespace")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("mcp")
-                        .to_string();
-                    let url = s
-                        .get("url")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let (headers, missing) = resolve_headers(&s, &env_map);
-                    if url.is_empty() || !missing.is_empty() {
-                        continue;
-                    }
-                    let timeout = s.get("timeout_s").and_then(|v| v.as_f64()).unwrap_or(30.0);
-                    specs.push((ns, url, headers, timeout));
+                    .to_string();
+                if cmd.is_empty() {
+                    return Err("Invalid AGENT_MEMORY_MCP_STDIO: missing 'command'".into());
                 }
+                let env_map = operator_env_map();
+                let (args, ma) = resolve_args(&obj, &env_map);
+                let (env, me) = resolve_env(&obj, &env_map);
+                if !ma.is_empty() || !me.is_empty() {
+                    let mut missing = ma;
+                    missing.extend(me);
+                    missing.sort();
+                    missing.dedup();
+                    return Err(format!(
+                        "Invalid AGENT_MEMORY_MCP_STDIO: missing required environment variables: {}",
+                        missing.join(", ")
+                    ));
+                }
+                let cwd = obj
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let tools =
+                    mcp_stdio_tools_list(&cmd, &args, &env, cwd, Duration::from_secs(5)).await?;
+                push_grouped_unique(&mut out, "mcp", tools);
+                return Ok(out);
             }
         }
     }
-    if specs.is_empty() {
-        if let Ok(cmd) = std::env::var("MCP_STDIO_COMMAND") {
-            if !cmd.trim().is_empty() {
-                let enabled = std::env::var("MCP_ENABLED")
-                    .map(|v| {
-                        !matches!(
-                            v.trim().to_ascii_lowercase().as_str(),
-                            "0" | "false" | "no" | "off"
-                        )
-                    })
-                    .unwrap_or(true);
-                if !enabled {
-                    return out;
-                }
+
+    let env_map = operator_env_map();
+    for s in servers {
+        let transport = server_transport(&s);
+        let ns = server_namespace(&s);
+        if transport == "stdio" {
+            let cmd = s
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if cmd.is_empty() {
+                continue;
             }
+            let (args, ma) = resolve_args(&s, &env_map);
+            let (env, me) = resolve_env(&s, &env_map);
+            if !ma.is_empty() || !me.is_empty() {
+                continue;
+            }
+            let cwd = s
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let tools =
+                mcp_stdio_tools_list(&cmd, &args, &env, cwd, Duration::from_secs(5)).await?;
+            push_grouped_unique(&mut out, &ns, tools);
+        } else if matches!(
+            transport.as_str(),
+            "http" | "streamable-http" | "streamable_http"
+        ) {
+            let url = s
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if url.is_empty() {
+                continue;
+            }
+            let (headers, mh) = resolve_headers(&s, &env_map);
+            if !mh.is_empty() {
+                continue;
+            }
+            let timeout_s = s.get("timeout_s").and_then(|v| v.as_f64()).unwrap_or(30.0);
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs_f64(timeout_s.clamp(0.1, 30.0)))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| e.to_string())?;
+            let tools = mcp_http_tools_list(&client, &url, &headers).await?;
+            push_grouped_unique(&mut out, &ns, tools);
         }
     }
-    for (ns, url, headers, timeout) in specs {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs_f64(timeout.clamp(0.1, 30.0)))
-            .redirect(reqwest::redirect::Policy::none())
-            .build();
-        if let Ok(client) = client {
-            if let Ok(raw_tools) = mcp_http_tools_list(&client, &url, &headers).await {
-                let entry = out.entry(ns.clone()).or_default();
-                for t in raw_tools {
-                    if let Some(meta) = mcp_tool_metadata(&ns, &t) {
-                        entry.push(meta);
-                    }
-                }
-            }
-        }
-    }
-    out
+    Ok(out)
 }
 
-/// Merge tools grouped by namespace according to Python `_discover_tools_payload` + built-in memory tools.
+/// Discover operator-configured MCP tools (`AGENT_MEMORY_MCP_SERVERS` / `MCP_STDIO_*`).
+pub async fn discover_operator_tools() -> BTreeMap<String, Vec<Value>> {
+    discover_operator_tools_grouped().await.unwrap_or_default()
+}
+
+/// Python `portal_routes._discover_tools_payload` + `portal_list_tools` exception mapping.
 pub async fn discover_tools_grouped_for_workspace(
+    applied_cfg: Option<&Value>,
     cfg: &Value,
     tenant: &str,
     ws: &str,
     is_prod: bool,
+    applied_mcp: &amf_contract::AppliedMcpRegistry,
 ) -> (BTreeMap<String, Vec<Value>>, Option<String>) {
-    match build_workspace_mcp_specs(cfg, tenant, ws, is_prod) {
-        Ok(specs) if !specs.is_empty() => {
-            let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-            for (ns, spec) in &specs {
-                match tokio::time::timeout(Duration::from_secs(5), discover_client_tools(spec))
-                    .await
-                {
-                    Ok(Ok(tools)) => {
-                        out.insert(ns.clone(), tools);
-                    }
-                    Ok(Err(e)) => {
-                        out.insert(ns.clone(), Vec::new());
-                        let _ = e;
-                    }
-                    Err(_) => {
-                        out.insert(ns.clone(), Vec::new());
-                    }
+    let mut specs = applied_cfg
+        .and_then(|snap| build_workspace_mcp_specs(snap, tenant, ws, is_prod).ok())
+        .unwrap_or_default();
+    if specs.is_empty() {
+        if let Ok(built) = build_workspace_mcp_specs(cfg, tenant, ws, is_prod) {
+            if !built.is_empty() {
+                // Python `_discover_tools_payload` stores newly built clients into
+                // `_workspace_mcp_clients()` so subsequent chats see them too.
+                applied_mcp.set(tenant, ws, cfg.clone());
+                let mut namespaces: Vec<String> = built.keys().cloned().collect();
+                namespaces.sort();
+                APPLIED_MCP_NS_REGISTRY
+                    .lock()
+                    .insert(workspace_mcp_cache_key(tenant, ws), namespaces);
+                specs = built;
+            }
+        }
+    }
+
+    if !specs.is_empty() {
+        let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for (ns, spec) in &specs {
+            match tokio::time::timeout(Duration::from_secs(10), discover_client_tools(spec)).await {
+                Ok(Ok(tools)) => {
+                    out.insert(ns.clone(), tools);
+                }
+                Ok(Err(e)) => return (BTreeMap::new(), Some(e)),
+                Err(_) => {
+                    return (
+                        BTreeMap::new(),
+                        Some(format!("MCP discovery timed out for namespace {ns}")),
+                    )
                 }
             }
-            (out, None)
         }
-        Ok(_) => {
-            let op = discover_operator_tools().await;
-            if !op.is_empty() {
-                return (op, None);
-            }
-            // Include built-in/custom memory tools so `/tools` surfaces them alongside MCP tools.
-            (builtin_memory_tools(), None)
-        }
-        Err(e) => (builtin_memory_tools(), Some(e.detail)),
+        return (out, None);
+    }
+
+    match discover_operator_tools_grouped().await {
+        Ok(grouped) => (grouped, None),
+        Err(e) => (BTreeMap::new(), Some(e)),
     }
 }
+
+/// Shared view of namespaces active in `_workspace_mcp_clients` (used by `tools/status`).
+pub static APPLIED_MCP_NS_REGISTRY: std::sync::LazyLock<
+    parking_lot::Mutex<BTreeMap<String, Vec<String>>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(BTreeMap::new()));
 
 pub fn enabled_for_policy(policy: &Value, name: &str) -> bool {
     let allow: Vec<&str> = policy

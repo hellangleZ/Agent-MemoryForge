@@ -187,7 +187,8 @@ async fn portal_proxy_uses_service_key_ignores_spoofed_host_and_strips_actor_ove
     assert_eq!(payload["tenant_id"], "tenant_admin");
     assert_eq!(payload["workspace_id"], "ws_default");
     assert_eq!(payload["actor_user_id"], "admin");
-    assert_eq!(payload["actor_role"], "user");
+    // Python `portal_memory_read` uses `_role_for_me` (DB role `admin` here), not a hardcoded `"user"`.
+    assert_eq!(payload["actor_role"], "admin");
 }
 
 #[tokio::test]
