@@ -34,6 +34,13 @@ fn base_config() -> ApiConfig {
         request_timeout: Duration::from_secs(5),
         max_body_bytes: 4 * 1024 * 1024,
         max_concurrency: 64,
+        gateway_parity: amf_api::GatewayParityConfig {
+            enable_portal: false,
+            enable_chat: false,
+            enable_full_chain: false,
+            enable_portal_shell: false,
+            runtime_dir: None,
+        },
     }
 }
 
@@ -83,7 +90,28 @@ async fn simple_profile_status_and_health_expose_capability_contract() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 200);
+    // Python `/readyz` is public and checks redis/neo4j/embedding/memory: 200 only
+    // when all four are up, otherwise 503 with detail={"ok": false, "dependencies": ...}.
+    let r_status = r.status();
+    let r_body: Value = r.json().await.unwrap();
+    if r_status == StatusCode::OK {
+        assert_eq!(r_body["ok"], json!(true), "{r_body}");
+    } else {
+        assert_eq!(r_status, StatusCode::SERVICE_UNAVAILABLE, "{r_body}");
+        assert_eq!(r_body["detail"]["ok"], json!(false), "{r_body}");
+    }
+    let deps = if r_status == StatusCode::OK {
+        &r_body["dependencies"]
+    } else {
+        &r_body["detail"]["dependencies"]
+    };
+    for key in ["redis", "neo4j", "embedding", "memory"] {
+        assert!(deps.get(key).and_then(|v| v.get("ok")).is_some(), "{deps}");
+    }
+    assert!(
+        deps.get("postgres").is_none(),
+        "postgres must not be in /readyz deps: {deps}"
+    );
 
     let s: Value = c
         .get(format!("{url}/v1/memory/status"))

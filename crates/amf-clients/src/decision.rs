@@ -24,7 +24,11 @@ pub struct DecisionTuning {
     pub retry_base_delay: Duration,
 }
 
-pub const DEFAULT_DECISION_URL: &str = "http://40.162.41.233:8031/decide";
+/// Default decision endpoint when `DECISION_API_URL` is unset: empty (disabled).
+///
+/// An operator must explicitly configure `DECISION_API_URL`; never send user queries
+/// to a hardcoded external plaintext HTTP endpoint.
+pub const DEFAULT_DECISION_URL: &str = "";
 
 pub struct DecisionOutcome {
     pub body: Value,
@@ -193,7 +197,7 @@ impl DecisionClient {
             .decide(
                 Value::String(format!(
                     "User query: {}",
-                    &question[..question.len().min(1500)]
+                    question.chars().take(1500).collect::<String>()
                 )),
                 questions,
             )

@@ -1,110 +1,11 @@
 use crate::entry_expired;
 use amf_contract::*;
-use amf_index::clean_context_text;
 use futures::join;
+use once_cell::sync::Lazy;
+use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
-
-/// Budget priority for deterministic section selection. Lower values survive
-/// tighter `max_chars` budgets so stable rules/preferences/facts are not crowded
-/// out by volatile STM/WM.
-const SECTION_PRIORITY: [&str; 7] = [
-    "rules",
-    "preferences",
-    "semantic",
-    "graph",
-    "stm",
-    "wm",
-    "sources",
-];
-
-fn section_priority(name: &str) -> usize {
-    SECTION_PRIORITY
-        .iter()
-        .position(|v| *v == name)
-        .unwrap_or(SECTION_PRIORITY.len())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SectionKind {
-    Preferences,
-    Semantic,
-    Graph,
-    Stm,
-    Wm,
-}
-
-impl SectionKind {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Preferences => "preferences",
-            Self::Semantic => "semantic",
-            Self::Graph => "graph",
-            Self::Stm => "stm",
-            Self::Wm => "wm",
-        }
-    }
-}
-
-struct BudgetSection {
-    kind: SectionKind,
-    items: Vec<(String, String)>,
-    priority: usize,
-}
-
-impl BudgetSection {
-    fn new(kind: SectionKind, items: Vec<(String, String)>) -> Self {
-        Self {
-            priority: section_priority(kind.name()),
-            kind,
-            items,
-        }
-    }
-
-    fn render_with_budget(&self, include_sources: bool, max_chars: Option<usize>) -> String {
-        let mut lines = vec![format!("## {}", self.header())];
-        for (text, cite) in &self.items {
-            let line = if include_sources && !cite.is_empty() {
-                format!("{text}{cite}")
-            } else {
-                text.clone()
-            };
-            if let Some(cap) = max_chars {
-                let used: usize = lines.iter().map(|l: &String| l.chars().count() + 1).sum();
-                let remaining = cap.saturating_sub(used);
-                if line.chars().count() > remaining {
-                    if remaining > 8 && !lines.is_empty() {
-                        let take = remaining.saturating_sub(5);
-                        let head: String = line.chars().take(take).collect();
-                        lines.push(format!("{} ...", head.trim_end()));
-                    }
-                    break;
-                }
-            }
-            lines.push(line);
-        }
-        if lines.len() > 1 {
-            lines.join("\n")
-        } else {
-            String::new()
-        }
-    }
-
-    fn render(&self, include_sources: bool) -> String {
-        self.render_with_budget(include_sources, None)
-    }
-
-    fn header(&self) -> &'static str {
-        match self.kind {
-            SectionKind::Preferences => "User Preferences",
-            SectionKind::Semantic => "Relevant Semantic Facts",
-            SectionKind::Graph => "Relation Triple Memory",
-            SectionKind::Stm => "Recent Conversation Memory",
-            SectionKind::Wm => "Working Memory",
-        }
-    }
-}
 
 pub const DEFAULT_BYRAG_RETRIEVE_TIMEOUT_MS: u64 = 900;
 pub const MIN_BYRAG_RETRIEVE_TIMEOUT_MS: u64 = 100;
@@ -156,46 +57,89 @@ fn byrag_retrieve_enabled() -> bool {
 }
 
 pub fn clean_context_text_public(s: &str) -> String {
-    clean_context_text(s)
+    amf_index::clean_context_text(s)
 }
 
 pub fn format_context(sections: &[String], max_chars: usize) -> String {
-    let mut content = sections
+    let content = sections
         .iter()
         .filter(|s| !s.trim().is_empty())
         .cloned()
         .collect::<Vec<_>>()
         .join("\n\n");
-    if max_chars > 0 && content.chars().count() > max_chars {
-        content = truncate_chars(&content, max_chars);
-    }
-    content
+    truncate_chars(&content, max_chars)
 }
 
+/// Python `MemoryClient.build_context`: `max_chars == 0` means unlimited; otherwise
+/// slice the first `max_chars` Unicode characters, `.rstrip()`, and append `"\n..."`.
 fn truncate_chars(content: &str, max_chars: usize) -> String {
     if max_chars == 0 {
-        return String::new();
-    }
-    if content.chars().count() <= max_chars {
         return content.to_string();
     }
-    let suffix = "\n...";
-    let suffix_len = suffix.chars().count();
-    if max_chars <= suffix_len {
-        return content.chars().take(max_chars).collect();
+    let mut it = content.chars();
+    let head: String = (&mut it).take(max_chars).collect();
+    if it.next().is_none() {
+        return content.to_string();
     }
-    let head: String = content
-        .chars()
-        .take(max_chars - suffix_len)
-        .collect::<String>()
-        .trim_end()
-        .to_string();
-    format!("{head}{suffix}")
+    let head = head.trim_end_matches(char::is_whitespace);
+    format!("{head}\n...")
+}
+
+fn py_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+fn py_str_value(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => {
+            if *b {
+                "True".into()
+            } else {
+                "False".into()
+            }
+        }
+        Some(other) => other.to_string(),
+    }
+}
+
+static PY_COMMENT_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?s)<!--\s*am:entry\b.*?-->").unwrap());
+static PY_METADATA_KEY_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#""(?:created_at|entry_id|memory_kind|source|tenant_id|workspace_id|score)"\s*:"#)
+        .unwrap()
+});
+
+/// Python `agent_memory_lib.client._clean_context_text` (matches `.strip(" …")`).
+fn clean_sdk_context_text(value: &str) -> String {
+    let mut text = PY_COMMENT_RE.replace_all(value, "").to_string();
+    if let Some(idx) = text.rfind("-->") {
+        text = text[idx + 3..].to_string();
+    }
+    if !text.contains("-[") {
+        text = text.replace(['[', ']'], "");
+    }
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if PY_METADATA_KEY_RE.is_match(&text) {
+        return String::new();
+    }
+    text.trim_matches(|c: char| c.is_whitespace() || c == '…')
+        .to_string()
 }
 
 fn hit_context_text(hit: &Value) -> String {
-    let meta = hit.get("metadata").and_then(|m| m.as_object());
-    if let Some(m) = meta {
+    if !hit.is_object() {
+        return clean_sdk_context_text(&py_str_value(Some(hit)));
+    }
+    if let Some(m) = hit.get("metadata").and_then(|m| m.as_object()) {
         let s = m
             .get("subject")
             .and_then(|v| v.as_str())
@@ -211,88 +155,98 @@ fn hit_context_text(hit: &Value) -> String {
             return format!("{s} -[{r}]-> {o}");
         }
     }
-    for field in ["snippet", "content", "text"] {
-        if let Some(s) = hit.get(field).and_then(|v| v.as_str()) {
-            if !s.trim().is_empty() {
-                return clean_context_text(s);
-            }
-        }
+    let raw = hit
+        .get("snippet")
+        .filter(|v| py_truthy(v))
+        .or_else(|| hit.get("content").filter(|v| py_truthy(v)))
+        .or_else(|| hit.get("text").filter(|v| py_truthy(v)));
+    match raw {
+        Some(v) => clean_sdk_context_text(&py_str_value(Some(v))),
+        None => String::new(),
     }
-    if let Some(m) = meta {
-        if let Some(content) = m.get("content").and_then(|v| v.as_str()) {
-            let cleaned = clean_context_text(content);
-            if !cleaned.is_empty() {
-                return cleaned;
-            }
-        }
-    }
-    String::new()
 }
 
-fn stable_source_id(hit: &Value) -> String {
-    if let Some(id) = hit
-        .get("entry_id")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-    {
-        return format!("am:entry:{id}");
-    }
-    if let Some(id) = hit
-        .get("metadata")
-        .and_then(|m| m.get("id"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-    {
-        return format!("am:entry:{id}");
-    }
+/// Python `_format_hit_source`: `path:line` (line falls back to `line_start`).
+fn format_hit_source(hit: &Value) -> String {
     let path = hit
         .get("path")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
+        .map(|v| py_str_value(Some(v)))
+        .unwrap_or_default();
+    let path = path.trim();
     let line = hit
         .get("line")
-        .or_else(|| hit.get("line_start"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    format!("am:source:{path}:{line}")
+        .filter(|v| py_truthy(v))
+        .or_else(|| hit.get("line_start").filter(|v| py_truthy(v)));
+    match line {
+        Some(l) if !path.is_empty() => format!("{path}:{}", py_str_value(Some(l))),
+        _ => path.to_string(),
+    }
 }
 
-fn format_preferences_context(data: Option<&Value>) -> String {
-    let Some(data) = data else {
+fn unwrap_data(value: &Value) -> &Value {
+    if value.get("status").and_then(Value::as_str).is_some() {
+        if let Some(data) = value.get("data") {
+            return data;
+        }
+    }
+    value
+}
+
+/// Python `file_first.py` only expires WM. Guard local `entry_expired` with a
+/// section/metadata tier check so pre-W2 `local.rs` cannot drop non-WM hits here.
+fn item_expired_for_section(item: &Value, section: &str) -> bool {
+    if section != "wm" {
+        return false;
+    }
+    if let Some(meta) = item.get("metadata").and_then(Value::as_object) {
+        if entry_expired(meta) {
+            return true;
+        }
+    }
+    item.as_object().is_some_and(entry_expired)
+}
+
+fn format_preferences_section(data: Option<&Value>) -> String {
+    let Some(raw) = data else {
         return String::new();
     };
+    let data = unwrap_data(raw);
+    if !py_truthy(data) {
+        return String::new();
+    }
     let mut lines = vec!["## User Preferences".to_string()];
     match data {
         Value::Object(map) => {
-            // Explicit sort makes preference order deterministic even when
-            // serde_json `preserve_order` keeps upstream insertion order.
-            let mut entries: Vec<_> = map.iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(b.0));
-            for (k, v) in entries.into_iter().take(50) {
-                let val = match v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                lines.push(format!("- {k}: {val}"));
+            for (k, v) in map.iter().take(50) {
+                if item_expired_for_section(v, "preferences") {
+                    continue;
+                }
+                lines.push(format!("- {k}: {}", py_str_value(Some(v))));
             }
         }
         Value::Array(arr) => {
             for item in arr.iter().take(50) {
+                if item_expired_for_section(item, "preferences") {
+                    continue;
+                }
                 let Some(obj) = item.as_object() else {
                     continue;
                 };
                 let key = obj
                     .get("key")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| obj.get("name").and_then(|v| v.as_str()));
-                let value = obj.get("value").or_else(|| obj.get("content"));
+                    .filter(|v| py_truthy(v))
+                    .or_else(|| obj.get("name").filter(|v| py_truthy(v)));
+                let value = obj
+                    .get("value")
+                    .filter(|v| py_truthy(v))
+                    .or_else(|| obj.get("content"));
                 if let (Some(k), Some(v)) = (key, value) {
-                    if !k.is_empty() && !v.is_null() {
-                        let val = match v {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
-                        lines.push(format!("- {k}: {val}"));
+                    if !v.is_null() {
+                        lines.push(format!(
+                            "- {}: {}",
+                            py_str_value(Some(k)),
+                            py_str_value(Some(v))
+                        ));
                     }
                 }
             }
@@ -306,79 +260,12 @@ fn format_preferences_context(data: Option<&Value>) -> String {
     }
 }
 
-fn preference_lines(data: Option<&Value>) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let pref_data = match data {
-        Some(Value::Object(obj)) if obj.contains_key("hits") || obj.contains_key("results") => {
-            let hits = obj
-                .get("hits")
-                .or_else(|| obj.get("results"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            Value::Array(
-                hits.into_iter()
-                    .filter(|h| !entry_expired_value(h))
-                    .collect(),
-            )
-        }
-        Some(Value::Array(items)) => {
-            let filtered: Vec<Value> = items
-                .iter()
-                .filter(|item| !entry_expired_value(item))
-                .cloned()
-                .collect();
-            Value::Array(filtered)
-        }
-        Some(Value::Object(map)) => {
-            let filtered: serde_json::Map<String, Value> = map
-                .iter()
-                .filter(|(k, _)| {
-                    !k.ends_with("_at_s")
-                        && !matches!(
-                            k.as_str(),
-                            "expires_at_s"
-                                | "ttl_s"
-                                | "degraded"
-                                | "score"
-                                | "path"
-                                | "line"
-                                | "entry_id"
-                                | "snippet"
-                                | "content"
-                        )
-                        && !k.starts_with("am:")
-                })
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            Value::Object(filtered)
-        }
-        other => other.cloned().unwrap_or(Value::Null),
+fn format_stm_section(data: Option<&Value>) -> String {
+    let Some(raw) = data else {
+        return String::new();
     };
-    if entry_expired_value(&pref_data) {
-        return out;
-    }
-    for line in format_preferences_context(Some(&pref_data)).lines().skip(1) {
-        if seen.insert(line.to_string()) {
-            out.push(line.to_string());
-        }
-    }
-    out
-}
-
-fn format_stm_context(data: Option<&Value>) -> String {
-    let items = match data {
-        Some(Value::Array(arr)) => Some(arr.clone()),
-        Some(Value::Object(map)) => map
-            .get("items")
-            .or_else(|| map.get("summaries"))
-            .or_else(|| map.get("results"))
-            .and_then(|v| v.as_array())
-            .cloned(),
-        _ => None,
-    };
-    let Some(items) = items else {
+    let data = unwrap_data(raw);
+    let Some(items) = data.as_array() else {
         return String::new();
     };
     if items.is_empty() {
@@ -386,32 +273,28 @@ fn format_stm_context(data: Option<&Value>) -> String {
     }
     let mut lines = vec!["## Recent Conversation Memory".to_string()];
     for item in items.iter().take(10) {
-        let raw = if let Some(obj) = item.as_object() {
-            if let Some(s) = obj
-                .get("stm_summary")
-                .and_then(|v| v.get("final_answer").or_else(|| v.get("summary")))
-                .and_then(|v| v.as_str())
-            {
-                Some(s)
-            } else {
-                [
-                    "final_answer",
-                    "summary",
-                    "conversation_summary",
-                    "content",
-                    "snippet",
-                ]
-                .iter()
-                .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
-            }
+        if item_expired_for_section(item, "stm") {
+            continue;
+        }
+        let raw_text = if let Some(obj) = item.as_object() {
+            [
+                "final_answer",
+                "summary",
+                "conversation_summary",
+                "content",
+                "snippet",
+            ]
+            .iter()
+            .filter_map(|k| obj.get(*k))
+            .find(|v| py_truthy(v))
+            .map(|v| py_str_value(Some(v)))
+            .unwrap_or_default()
         } else {
-            item.as_str()
+            py_str_value(Some(item))
         };
-        if let Some(s) = raw {
-            let cleaned = clean_context_text(s);
-            if !cleaned.is_empty() {
-                lines.push(format!("- {cleaned}"));
-            }
+        let cleaned = clean_sdk_context_text(&raw_text);
+        if !cleaned.is_empty() {
+            lines.push(format!("- {cleaned}"));
         }
     }
     if lines.len() > 1 {
@@ -421,81 +304,81 @@ fn format_stm_context(data: Option<&Value>) -> String {
     }
 }
 
-fn stm_lines(data: Option<&Value>) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let stm_data = match data {
-        Some(Value::Array(items)) => Value::Array(
-            items
-                .iter()
-                .filter(|item| !entry_expired_value(item))
-                .cloned()
-                .collect(),
-        ),
-        Some(Value::Object(map)) => {
-            let mut copy = map.clone();
-            for key in ["items", "summaries", "results"] {
-                if let Some(Value::Array(items)) = copy.get(key).cloned() {
-                    copy.insert(
-                        key.to_string(),
-                        Value::Array(
-                            items
-                                .iter()
-                                .filter(|item| !entry_expired_value(item))
-                                .cloned()
-                                .collect(),
-                        ),
-                    );
-                }
-            }
-            Value::Object(copy)
-        }
-        other => other.cloned().unwrap_or(Value::Null),
+fn format_hits_section(
+    title: &str,
+    data: Option<&Value>,
+    include_sources: bool,
+    tier: &str,
+) -> String {
+    let Some(raw) = data else {
+        return String::new();
     };
-    for line in format_stm_context(Some(&stm_data)).lines().skip(1) {
-        if seen.insert(line.to_string()) {
-            out.push(line.to_string());
-        }
+    let data = unwrap_data(raw);
+    let arr = match data {
+        Value::Object(map) => map
+            .get("hits")
+            .or_else(|| map.get("results"))
+            .and_then(Value::as_array),
+        Value::Array(a) => Some(a),
+        _ => None,
+    };
+    let Some(hits) = arr else {
+        return String::new();
+    };
+    if hits.is_empty() {
+        return String::new();
     }
-    out
-}
-
-fn hit_lines(hits: &[Value], include_sources: bool) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut seen_text = std::collections::HashSet::new();
-    let mut seen_ids = std::collections::HashSet::new();
+    let mut lines = vec![format!("## {title}")];
     for hit in hits.iter().take(20) {
-        let raw_text = hit_context_text(hit);
-        if raw_text.is_empty() || entry_expired_value(hit) {
+        if item_expired_for_section(hit, tier) {
             continue;
         }
-        let source_id = stable_source_id(hit);
-        if !seen_text.insert(raw_text.clone()) || !seen_ids.insert(source_id.clone()) {
+        let text = hit_context_text(hit);
+        if text.is_empty() {
             continue;
         }
-        let cite = if include_sources {
-            format!(" [{source_id}]")
+        let source = if include_sources {
+            format_hit_source(hit)
         } else {
             String::new()
         };
-        out.push((format!("- {raw_text}"), cite));
+        let suffix = if source.is_empty() {
+            String::new()
+        } else {
+            format!(" ({source})")
+        };
+        lines.push(format!("- {text}{suffix}"));
     }
-    out
+    if lines.len() > 1 {
+        lines.join("\n")
+    } else {
+        String::new()
+    }
 }
 
-fn wm_lines(data: Option<&Value>, include_sources: bool) -> Vec<(String, String)> {
-    if let Some(obj) = data.and_then(Value::as_object) {
-        if obj.contains_key("hits") || obj.contains_key("results") {
-            let hits: Vec<Value> = obj
-                .get("hits")
-                .or_else(|| obj.get("results"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            return hit_lines(&hits, include_sources);
+fn format_wm_section(data: Option<&Value>, include_sources: bool) -> String {
+    let Some(raw) = data else {
+        return String::new();
+    };
+    let data = unwrap_data(raw);
+    if !py_truthy(data) {
+        return String::new();
+    }
+    if item_expired_for_section(data, "wm") {
+        return String::new();
+    }
+    if let Some(obj) = data.as_object() {
+        if obj.contains_key("hits") || obj.contains_key("results") || obj.get("state").is_some() {
+            if obj.contains_key("state")
+                && !obj.contains_key("hits")
+                && !obj.contains_key("results")
+            {
+                let state = obj.get("state").unwrap_or(data);
+                return format_wm_section(Some(state), include_sources);
+            }
+            return format_hits_section("Working Memory", Some(data), include_sources, "wm");
         }
-        let inner = obj.get("state").and_then(Value::as_object).unwrap_or(obj);
-        let mut entries: Vec<_> = inner
+        let mut entries: Vec<_> = obj
             .iter()
             .filter(|(k, v)| {
                 !k.starts_with('_')
@@ -512,31 +395,20 @@ fn wm_lines(data: Option<&Value>, include_sources: bool) -> Vec<(String, String)
             })
             .collect();
         entries.sort_by(|a, b| a.0.cmp(b.0));
-        return entries
-            .into_iter()
-            .take(50)
-            .map(|(k, v)| {
-                let val = match v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                (format!("- {k}: {val}"), String::new())
-            })
-            .collect();
-    }
-    if let Some(arr) = data.and_then(Value::as_array) {
-        return hit_lines(arr, include_sources);
-    }
-    Vec::new()
-}
-
-fn entry_expired_value(hit: &Value) -> bool {
-    if let Some(meta) = hit.get("metadata").and_then(|m| m.as_object()) {
-        if entry_expired(meta) {
-            return true;
+        let mut lines = vec!["## Working Memory".to_string()];
+        for (k, v) in entries.into_iter().take(50) {
+            if item_expired_for_section(v, "wm") {
+                continue;
+            }
+            lines.push(format!("- {k}: {}", py_str_value(Some(v))));
         }
+        return if lines.len() > 1 {
+            lines.join("\n")
+        } else {
+            String::new()
+        };
     }
-    hit.as_object().is_some_and(entry_expired)
+    format_hits_section("Working Memory", Some(data), include_sources, "wm")
 }
 
 fn fill_scope<T: ScopeTarget>(
@@ -629,6 +501,7 @@ fn build_retrieve_queries(req: &ContextRequest) -> Vec<RetrieveQuery> {
         let mut q = RetrieveQuery::new("stm", "read");
         q.tier = Some("stm".into());
         q.conversation_id = req.conversation_id.clone();
+        q.user_id = req.user_id.clone();
         q.limit = Some(req.stm_last_k);
         queries.push(q);
     }
@@ -687,12 +560,13 @@ fn fill_from_retrieve_results(results: Vec<RetrieveItemResult>) -> ContextSlots 
 /// call, 0 fallback calls on success). On 404/501 or when disabled, falls back to
 /// <=4 concurrent per-tier read/search calls. Never invokes an LLM.
 ///
-/// Deterministic prefix order for SGLang prefix caching:
-/// fixed system prompt + Memory Use Rules -> preferences -> semantic/graph ->
-/// volatile STM/WM last. `prefix_stable` is false whenever retrieval is degraded,
-/// dynamic planner/volatile sections were selected, or sources were requested.
+/// Canonical Python `MemoryClient.build_context` section order:
+/// system prompt -> Memory Use Rules -> preferences -> STM -> semantic -> graph.
+/// `prefix_stable` is false whenever retrieval is degraded, STM/WM were selected,
+/// sources were requested, or truncation occurred.
 /// WM requires an explicit `task_id`; without it the WM lane is intentionally skipped.
-/// `max_chars` is strictly enforced on the final string.
+/// `max_chars == 0` means unlimited; otherwise Python slices `max_chars` characters,
+/// trims trailing whitespace, and appends `"\n..."`.
 pub async fn build_context_for(
     backend: &dyn MemoryBackend,
     req: ContextRequest,
@@ -838,7 +712,7 @@ async fn build_context_fanout(
                         tier: "stm".into(),
                         conversation_id: req.conversation_id.clone(),
                         task_id: None,
-                        user_id: None,
+                        user_id: req.user_id.clone(),
                         key: None,
                         query: None,
                         limit: Some(req.stm_last_k),
@@ -1016,193 +890,72 @@ fn assemble_context(
     backend_calls: usize,
     degraded: bool,
 ) -> ContextData {
-    let mut fixed_lines = Vec::new();
+    // Python `MemoryClient.build_context` canonical section order:
+    // system_prompt -> Memory Use Rules -> Preferences -> STM -> Semantic -> Graph.
+    let mut sections = Vec::new();
     if let Some(sp) = req
         .system_prompt
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        fixed_lines.push(sp.to_string());
+        sections.push(sp.to_string());
     }
-    fixed_lines.push(SDK_MEMORY_CONTEXT_RULES.trim().to_string());
-    let fixed_prefix = fixed_lines.join("\n\n");
+    sections.push(SDK_MEMORY_CONTEXT_RULES.trim().to_string());
 
-    let hits_of = |data: Option<&Value>| -> Vec<Value> {
-        data.and_then(|d| {
-            d.get("hits")
-                .and_then(|h| h.as_array())
-                .or_else(|| d.get("results").and_then(|h| h.as_array()))
-                .or_else(|| d.as_array())
-        })
-        .cloned()
-        .unwrap_or_default()
-    };
-
-    // Cross-section deduplication: keep first occurrence in canonical priority order
-    // (preferences -> semantic -> graph -> STM -> WM) so repeated facts never crowd
-    // out distinct memories under tight budgets.
-    let mut seen_global = std::collections::HashSet::new();
-    let mut dedup = |items: Vec<(String, String)>| -> Vec<(String, String)> {
-        items
-            .into_iter()
-            .filter(|(text, _)| {
-                let key = text.trim_start_matches('-').trim().to_lowercase();
-                !key.is_empty() && seen_global.insert(key)
-            })
-            .collect()
-    };
-
-    let mut budget_sections: Vec<BudgetSection> = Vec::new();
-    let pref_items = dedup(
-        preference_lines(slots.prefs.as_ref())
-            .into_iter()
-            .map(|l| (l, String::new()))
-            .collect(),
-    );
-    if !pref_items.is_empty() {
-        budget_sections.push(BudgetSection::new(SectionKind::Preferences, pref_items));
-    }
-    let sem_items = dedup(hit_lines(&hits_of(slots.sem.as_ref()), req.include_sources));
-    if !sem_items.is_empty() {
-        budget_sections.push(BudgetSection::new(SectionKind::Semantic, sem_items));
-    }
-    let graph_items = dedup(hit_lines(
-        &hits_of(slots.graph.as_ref()),
-        req.include_sources,
-    ));
-    if !graph_items.is_empty() {
-        budget_sections.push(BudgetSection::new(SectionKind::Graph, graph_items));
-    }
-    let stm_items = dedup(
-        stm_lines(slots.stm.as_ref())
-            .into_iter()
-            .map(|l| (l, String::new()))
-            .collect(),
-    );
-    if !stm_items.is_empty() {
-        budget_sections.push(BudgetSection::new(SectionKind::Stm, stm_items));
-    }
-    let wm_items = dedup(wm_lines(slots.wm.as_ref(), req.include_sources));
-    if !wm_items.is_empty() {
-        budget_sections.push(BudgetSection::new(SectionKind::Wm, wm_items));
-    }
-
-    if req.max_chars == 0 {
-        return ContextData {
-            messages: messages_value("").as_array().cloned().unwrap_or_default(),
-            content: String::new(),
-            backend_calls,
-            prefix_stable: false,
-            prompt_chars: 0,
-            degraded,
-            state: "empty".to_string(),
-        };
-    }
-
-    // Budget selection: stable sections (preferences, semantic, graph) are fitted
-    // first in priority order so they are never crowded out by volatile STM/WM.
-    // Volatile lanes are only admitted whole and only when they preserve at least
-    // 10% budget headroom; any omitted or partially fitted content marks `truncated`.
-    let fixed_chars = fixed_prefix.chars().count();
-    let mut used = fixed_chars.min(req.max_chars);
-    let mut chosen: Vec<Option<Vec<(String, String)>>> = vec![None; budget_sections.len()];
-    let mut truncated = fixed_chars > req.max_chars;
-
-    let candidates: Vec<usize> = (0..budget_sections.len()).collect();
-    let mut ordered = candidates.clone();
-    ordered.sort_by_key(|&i| {
-        let sec = &budget_sections[i];
-        let volatile = matches!(sec.kind, SectionKind::Stm | SectionKind::Wm);
-        (volatile as usize, sec.priority, i)
-    });
-
-    for i in ordered {
-        let sec = &budget_sections[i];
-        let volatile = matches!(sec.kind, SectionKind::Stm | SectionKind::Wm);
-        let remaining = req.max_chars.saturating_sub(used);
-        let cap = if volatile {
-            let headroom = (req.max_chars / 10).max(1);
-            remaining.saturating_sub(headroom)
-        } else {
-            remaining
-        };
-        let sep = if used == 0 { 0 } else { 2 };
-        let header_len: usize = format!("## {}", sec.header()).chars().count();
-        if sep + header_len > cap {
-            truncated = true;
-            continue;
-        }
-        let full = sec.render(req.include_sources);
-        let full_len = full.chars().count() + sep;
-        let is_volatile_full_only = volatile;
-        if full_len <= cap {
-            used += full_len;
-            chosen[i] = Some(sec.items.clone());
-            continue;
-        }
-        if is_volatile_full_only {
-            truncated = true;
-            continue;
-        }
-        // Stable sections may be admitted as a line-bounded prefix that keeps the header.
-        let mut keep: Vec<(String, String)> = Vec::new();
-        let mut running = sep + header_len;
-        let mut broke = false;
-        for item in &sec.items {
-            let mut line = item.0.clone();
-            if req.include_sources && !item.1.is_empty() {
-                let with_cite = format!("{}{}", item.0, item.1);
-                if running + 1 + with_cite.chars().count() <= cap {
-                    line = with_cite;
-                }
-            }
-            let cost = 1 + line.chars().count();
-            if running + cost <= cap {
-                running += cost;
-                keep.push((line, String::new()));
-            } else {
-                broke = true;
-                break;
-            }
-        }
-        if keep.is_empty() {
-            // Try a bounded excerpt of the first item so semantic facts still surface.
-            if let Some(first) = sec.items.first() {
-                let avail = cap.saturating_sub(sep + header_len + 2);
-                if avail >= 12 {
-                    let head: String = first.0.chars().take(avail.saturating_sub(4)).collect();
-                    keep.push((format!("{} ...", head.trim_end()), String::new()));
-                    running = sep + header_len + 1 + keep[0].0.chars().count();
-                    broke = true;
-                }
-            }
-        }
-        if !keep.is_empty() {
-            used = running.min(req.max_chars);
-            chosen[i] = Some(keep);
-        }
-        let _ = broke;
-        truncated = true;
-    }
-
-    let mut sections = Vec::new();
-    if used >= fixed_chars {
-        sections.push(fixed_prefix.clone());
+    let (want_pref, want_stm, want_sem, want_graph, want_wm) = planned_counts(req);
+    let pref_sec = if want_pref {
+        format_preferences_section(slots.prefs.as_ref())
     } else {
-        sections.push(truncate_chars(&fixed_prefix, used.max(1)));
-    }
-    // Render in canonical stable order regardless of fitting order.
-    for (i, sec) in budget_sections.iter().enumerate() {
-        if let Some(items) = &chosen[i] {
-            let sec_view = BudgetSection::new(sec.kind, items.clone());
-            let rendered = sec_view.render(req.include_sources);
-            if !rendered.is_empty() {
-                sections.push(rendered);
-            }
+        String::new()
+    };
+    let stm_sec = if want_stm {
+        format_stm_section(slots.stm.as_ref())
+    } else {
+        String::new()
+    };
+    let sem_sec = if want_sem {
+        format_hits_section(
+            "Relevant Semantic Facts",
+            slots.sem.as_ref(),
+            req.include_sources,
+            "semantic",
+        )
+    } else {
+        String::new()
+    };
+    let graph_sec = if want_graph {
+        format_hits_section(
+            "Knowledge Graph",
+            slots.graph.as_ref(),
+            req.include_sources,
+            "graph",
+        )
+    } else {
+        String::new()
+    };
+    let wm_sec = if want_wm {
+        format_wm_section(slots.wm.as_ref(), req.include_sources)
+    } else {
+        String::new()
+    };
+    let memory_sections = [pref_sec, stm_sec, sem_sec, graph_sec, wm_sec];
+    let memory_section_present = memory_sections.iter().any(|s| !s.is_empty());
+    for s in memory_sections {
+        if !s.is_empty() {
+            sections.push(s);
         }
     }
-    let content = format_context(&sections, req.max_chars);
+    // Optional extension: WM is task-scoped in ContextRequest (Python SDK build_context
+    // has no WM lane); place it after Knowledge Graph only when explicitly requested.
+    let full_content = sections
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let truncated = req.max_chars > 0 && full_content.chars().count() > req.max_chars;
+    let content = truncate_chars(&full_content, req.max_chars);
     let prompt_chars = content.chars().count();
     let wm_intentionally_skipped = req.include_wm
         && req
@@ -1211,21 +964,14 @@ fn assemble_context(
             .map(str::trim)
             .unwrap_or("")
             .is_empty();
-    let volatile_requested = req.include_stm || req.include_wm;
-    let all_sections_selected = chosen.iter().all(Option::is_some);
-    let rendered_memory = budget_sections
-        .iter()
-        .enumerate()
-        .any(|(i, _)| chosen[i].as_ref().is_some_and(|items| !items.is_empty()));
+    let volatile_requested = want_stm || want_wm;
     let prefix_stable = !degraded
         && !volatile_requested
         && !req.include_sources
         && !wm_intentionally_skipped
         && !truncated
-        && all_sections_selected
-        && rendered_memory
-        && prompt_chars > 0
-        && prompt_chars <= req.max_chars;
+        && memory_section_present
+        && prompt_chars > 0;
     if prefix_stable {
         amf_metrics::METRICS.inc_counter("context_prefix_stable_total");
     }
@@ -1234,7 +980,7 @@ fn assemble_context(
     }
     let state = if degraded {
         "degraded"
-    } else if !rendered_memory || prompt_chars == 0 {
+    } else if !memory_section_present || content.is_empty() {
         "empty"
     } else {
         "ok"

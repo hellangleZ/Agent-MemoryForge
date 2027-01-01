@@ -1,13 +1,100 @@
 # syntax=docker/dockerfile:1
+# Multi-stage build producing both `amf` (memory service + product gateway) and
+# `amf-distill-worker` binaries on a slim Debian runtime with curl healthchecks.
+
 FROM rust:1-bookworm AS builder
 WORKDIR /app
+
+# Pre-fetch dependencies using manifests first for better layer caching, then build real crates.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release --bin amf
+COPY bins ./bins
 
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+# Multi-binary release build (explicit -p keeps selection unambiguous with default-members).
+RUN cargo build --release --locked -p amf-server --bin amf && \
+    cargo build --release --locked -p amf-distill-worker --bin amf-distill-worker
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl tini && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --gid 10001 appuser && \
+    useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin appuser
+
 COPY --from=builder /app/target/release/amf /usr/local/bin/amf
-EXPOSE 8001
-ENV AMF_HOST=0.0.0.0 AMF_PORT=8001 AGENT_MEMORY_BACKEND=file_first
-ENTRYPOINT ["/usr/local/bin/amf", "serve"]
+COPY --from=builder /app/target/release/amf-distill-worker /usr/local/bin/amf-distill-worker
+RUN chmod 0755 /usr/local/bin/amf /usr/local/bin/amf-distill-worker
+
+# Entrypoint behavior:
+# - Default (no args / `serve ...`): runs `amf serve` bound to $AMF_HOST / $AMF_PORT.
+# - `distill_worker` / `worker` or `AMF_CONTAINER_ROLE=distill_worker`: runs `amf-distill-worker`.
+# - Any explicit binary or subcommand (`mcp`, `bench`, `status`, `amf ...`) is exec'd directly.
+RUN printf '%s\n' \
+    '#!/bin/sh' \
+    'set -eu' \
+    'role="${AMF_CONTAINER_ROLE:-server}"' \
+    'if [ "$#" -eq 0 ]; then' \
+    '  case "$role" in' \
+    '    distill_worker|worker|distill)' \
+    '      exec /usr/local/bin/amf-distill-worker' \
+    '      ;;' \
+    '    mcp)' \
+    '      exec /usr/local/bin/amf mcp' \
+    '      ;;' \
+    '    *)' \
+    '      exec /usr/local/bin/amf serve' \
+    '      ;;' \
+    '  esac' \
+    'fi' \
+    'case "$1" in' \
+    '  serve)' \
+    '    shift' \
+    '    exec /usr/local/bin/amf serve "$@"' \
+    '    ;;' \
+    '  distill_worker|worker|distill)' \
+    '    shift' \
+    '    exec /usr/local/bin/amf-distill-worker "$@"' \
+    '    ;;' \
+    '  amf)' \
+    '    shift' \
+    '    exec /usr/local/bin/amf "$@"' \
+    '    ;;' \
+    '  amf-distill-worker)' \
+    '    shift' \
+    '    exec /usr/local/bin/amf-distill-worker "$@"' \
+    '    ;;' \
+    '  -*)' \
+    '    exec /usr/local/bin/amf "$@"' \
+    '    ;;' \
+    '  sh|bash|ash|/bin/*|/usr/bin/*|./*|/*)' \
+    '    exec "$@"' \
+    '    ;;' \
+    '  *)' \
+    '    exec /usr/local/bin/amf "$@"' \
+    '    ;;' \
+    'esac' > /usr/local/bin/amf-entrypoint && \
+    chmod 0755 /usr/local/bin/amf-entrypoint
+
+RUN mkdir -p /data/workspaces /app/.runtime /app/logs/full_chain && \
+    chown -R appuser:appuser /data /app/.runtime /app/logs && \
+    chmod -R u+rwX,g+rwX /data /app/.runtime /app/logs
+VOLUME ["/data", "/app/.runtime"]
+WORKDIR /app
+
+EXPOSE 8001 8080
+
+ENV AMF_HOST=0.0.0.0 \
+    AMF_PORT=8001 \
+    AGENT_MEMORY_BACKEND=file_first \
+    AGENT_MEMORY_FILE_ROOT=/data/workspaces \
+    AMF_RUNTIME_DIR=/app/.runtime \
+    RUST_LOG=info
+
+USER appuser
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=10 \
+    CMD curl -fsS "http://127.0.0.1:${AMF_PORT:-8001}/healthz" || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/amf-entrypoint"]
+CMD ["serve"]

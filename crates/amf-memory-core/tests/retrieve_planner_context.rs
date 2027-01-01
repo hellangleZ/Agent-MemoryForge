@@ -158,12 +158,13 @@ async fn retrieve_batch_single_http_call_assembles_exact_context_and_no_jwt() {
     let pos_sys = ctx.content.find("FIXED_SYSTEM_PROMPT_V1").unwrap();
     let pos_rules = ctx.content.find(SDK_MEMORY_CONTEXT_RULES).unwrap();
     let pos_pref = ctx.content.find("## User Preferences").unwrap();
-    let pos_sem = ctx.content.find("## Relevant Semantic Facts").unwrap();
-    let pos_graph = ctx.content.find("## Relation Triple Memory").unwrap();
     let pos_stm = ctx.content.find("## Recent Conversation Memory").unwrap();
+    let pos_sem = ctx.content.find("## Relevant Semantic Facts").unwrap();
+    let pos_graph = ctx.content.find("## Knowledge Graph").unwrap();
     assert!(pos_sys < pos_rules && pos_rules < pos_pref);
-    assert!(pos_pref < pos_sem && pos_sem < pos_graph && pos_graph < pos_stm);
-    assert!(ctx.content.contains("- a_key: first\n- z_key: last"));
+    assert!(pos_pref < pos_stm && pos_stm < pos_sem && pos_sem < pos_graph);
+    // Python `_format_preferences_context` iterates `data.items()` in insertion order.
+    assert!(ctx.content.contains("- z_key: last\n- a_key: first"));
 
     let sent = seen_body.lock().unwrap().clone();
     assert_eq!(sent["tenant_id"], "t1");
@@ -173,7 +174,14 @@ async fn retrieve_batch_single_http_call_assembles_exact_context_and_no_jwt() {
     assert_eq!(sent["queries"].as_array().unwrap().len(), 4);
     assert_eq!(sent["queries"][0]["kind"], "read");
     assert_eq!(sent["queries"][0]["tier"], "preferences");
-    assert_eq!(sent["queries"][2]["kind"], "search");
+    let stm_q = sent["queries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["tier"] == "stm")
+        .expect("STM query present");
+    assert_eq!(stm_q["user_id"], "u1");
+    assert_eq!(sent["queries"][3]["kind"], "search");
 
     // Deterministic identical prefix across repeated identical inputs.
     let ctx2 = build_context_for(backend.as_ref(), ctx_req("semantic query"))
@@ -308,7 +316,7 @@ async fn retrieve_404_501_and_env_disabled_fall_back_to_at_most_four_calls() {
 }
 
 #[tokio::test]
-async fn max_chars_is_strict_and_preserves_fixed_prefix() {
+async fn max_chars_slices_chars_with_ellipsis_and_zero_is_unlimited() {
     let dir = tempfile::tempdir().unwrap();
     let local = LocalFileBackend::new(LocalConfig {
         file_root: dir.path().to_path_buf(),
@@ -316,19 +324,31 @@ async fn max_chars_is_strict_and_preserves_fixed_prefix() {
         neo4j_url: None,
     })
     .unwrap();
+    let mut full_req = ctx_req("query");
+    full_req.system_prompt = Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ".into());
+    full_req.max_chars = 0;
+    let full = build_context_for(&local, full_req).await.unwrap();
+    assert_eq!(full.prompt_chars, full.content.chars().count());
+    assert!(full
+        .content
+        .starts_with("ABCDEFGHIJKLMNOPQRSTUVWXYZ\n\n## Memory Use Rules"));
+    assert!(!full.content.ends_with("\n..."));
+    assert_eq!(full.messages[0]["content"], json!(full.content));
+    assert!(
+        !full.prefix_stable,
+        "volatile STM requested -> prefix_stable false"
+    );
+
     for max_chars in [1, 5, 50, 120] {
         let mut req = ctx_req("query");
         req.max_chars = max_chars;
         req.system_prompt = Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ".into());
         let ctx = build_context_for(&local, req).await.unwrap();
-        assert!(ctx.content.chars().count() <= max_chars);
+        let head: String = full.content.chars().take(max_chars).collect();
+        let expected = format!("{}\n...", head.trim_end());
+        assert_eq!(ctx.content, expected);
         assert_eq!(ctx.prompt_chars, ctx.content.chars().count());
         assert!(!ctx.prefix_stable);
-        if max_chars >= 10 {
-            assert!(ctx.content.starts_with("ABCDE"));
-        } else if max_chars == 5 {
-            assert!(ctx.content.starts_with('A'));
-        }
     }
 }
 

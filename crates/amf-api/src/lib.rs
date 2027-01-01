@@ -1,12 +1,14 @@
 mod auth;
+mod runtime_init;
 
 use crate::auth::Claims;
 pub use auth::{AuthMode, AuthPrincipal, JwtConfig};
+pub use runtime_init::RuntimeStores;
 
 use amf_contract::*;
 use amf_memory_core::{dual_profile_configured, ContextPlanner, MemoryBackendHandle};
 use axum::{
-    extract::{Request, State},
+    extract::{OriginalUri, Request, State},
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -16,9 +18,33 @@ use axum::{
 use serde_json::{json, Map, Value};
 use std::{
     path::PathBuf,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
+
+/// Feature switches for the three parity route groups merged into [`build_router`].
+/// All default to `true` so `amf serve` serves memory + portal + chat/runs/agents + full-chain together.
+#[derive(Debug, Clone)]
+pub struct GatewayParityConfig {
+    pub enable_portal: bool,
+    pub enable_chat: bool,
+    pub enable_full_chain: bool,
+    pub enable_portal_shell: bool,
+    pub runtime_dir: Option<PathBuf>,
+}
+
+impl Default for GatewayParityConfig {
+    fn default() -> Self {
+        Self {
+            enable_portal: true,
+            enable_chat: true,
+            enable_full_chain: true,
+            enable_portal_shell: true,
+            runtime_dir: None,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub enum GatewayUpstream {
@@ -46,6 +72,7 @@ pub struct ApiConfig {
     pub request_timeout: Duration,
     pub max_body_bytes: usize,
     pub max_concurrency: usize,
+    pub gateway_parity: GatewayParityConfig,
 }
 
 impl ApiConfig {
@@ -53,12 +80,13 @@ impl ApiConfig {
         let env_name = std::env::var("APP_ENV")
             .or_else(|_| std::env::var("ENVIRONMENT"))
             .unwrap_or_default()
-            .to_lowercase();
+            .trim()
+            .to_ascii_lowercase();
         let is_production = matches!(env_name.as_str(), "prod" | "production");
-        let service_api_key = std::env::var("MEMORY_SERVICE_API_KEY")
-            .or_else(|_| std::env::var("AGENT_MEMORY_SERVICE_API_KEY"))
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+        let service_api_key = amf_contract::first_non_empty_env(&[
+            "MEMORY_SERVICE_API_KEY",
+            "AGENT_MEMORY_SERVICE_API_KEY",
+        ]);
         let allow_unauth_local_dev = env_bool(
             "AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV",
             false,
@@ -83,6 +111,7 @@ impl ApiConfig {
             .filter(|s| !s.is_empty())
             .map(normalize_base_url)
             .collect();
+        let is_service_only = matches!(auth_mode, AuthMode::ServiceKeyOnly);
         let repo_root = std::env::current_dir().unwrap_or_default();
         let portal_cfg = std::env::var("PORTAL_CONFIG_PATH")
             .ok()
@@ -112,11 +141,22 @@ impl ApiConfig {
             max_body_bytes: std::env::var("AMF_MAX_BODY_BYTES")
                 .ok()
                 .and_then(|s| s.parse().ok())
+                .filter(|n| *n > 0)
                 .unwrap_or(4 * 1024 * 1024),
             max_concurrency: std::env::var("AGENT_MEMORY_MAX_CONCURRENCY")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(512),
+            gateway_parity: GatewayParityConfig {
+                // Pure ServiceKeyOnly role is the Memory Service data plane (Python
+                // memory service); do not expose JWT-trusting portal/chat/full-chain
+                // routers by default unless operator explicitly enables them.
+                enable_portal: env_bool("AMF_ENABLE_PORTAL_ROUTES", !is_service_only),
+                enable_chat: env_bool("AMF_ENABLE_CHAT_ROUTES", !is_service_only),
+                enable_full_chain: env_bool("AMF_ENABLE_FULL_CHAIN_ROUTES", !is_service_only),
+                enable_portal_shell: env_bool("AMF_ENABLE_PORTAL_SHELL_ROUTE", true),
+                runtime_dir: std::env::var("AMF_RUNTIME_DIR").ok().map(PathBuf::from),
+            },
         }
     }
 
@@ -127,14 +167,25 @@ impl ApiConfig {
                     .into(),
             );
         }
-        if self.is_production
-            && self.jwt.secret == "dev-secret"
-            && !matches!(self.auth_mode, AuthMode::ServiceKeyOnly)
-        {
+        if self.is_production && self.jwt.secret.trim().is_empty() {
+            return Err("AUTH_JWT_SECRET must be set in production".into());
+        }
+        if self.is_production && self.jwt.secret == "dev-secret" {
             return Err("AUTH_JWT_SECRET must be set to a non-default value in production".into());
         }
         if self.is_production && self.service_api_key.is_none() {
             return Err("MEMORY_SERVICE_API_KEY must be configured in production".into());
+        }
+        if self.is_production {
+            let refresh_secret =
+                std::env::var("AUTH_REFRESH_TOKEN_HASH_SECRET").unwrap_or_default();
+            let refresh_secret = refresh_secret.trim();
+            if refresh_secret.is_empty() || refresh_secret == "dev-secret" {
+                return Err(
+                    "AUTH_REFRESH_TOKEN_HASH_SECRET must be set to a non-default value in production (APP_ENV/ENVIRONMENT=production)."
+                        .into(),
+                );
+            }
         }
         Ok(())
     }
@@ -145,7 +196,9 @@ pub struct AppState {
     pub backend: MemoryBackendHandle,
     pub config: ApiConfig,
     pub upstream: Option<GatewayUpstream>,
-    pub context_planner: Option<std::sync::Arc<ContextPlanner>>,
+    pub context_planner: Option<Arc<ContextPlanner>>,
+    /// Lazily initialized shared store + router states for portal (B1), chat (B2) and full-chain (D).
+    pub runtime_stores: Arc<OnceLock<Arc<RuntimeStores>>>,
 }
 
 impl AppState {
@@ -155,12 +208,68 @@ impl AppState {
             config,
             upstream: None,
             context_planner: None,
+            runtime_stores: Arc::new(OnceLock::new()),
         }
     }
 
-    pub fn with_context_planner(mut self, planner: std::sync::Arc<ContextPlanner>) -> Self {
+    pub fn with_context_planner(mut self, planner: Arc<ContextPlanner>) -> Self {
         self.context_planner = Some(planner);
         self
+    }
+
+    /// Pre-seed shared store/runtime states (e.g. with custom `AuthStore`/`ObsStore` or custom
+    /// `PortalState`/`ChatHttpState`/`FullChainState`). Must be called before `build_router`.
+    pub fn with_runtime_stores(self, stores: Arc<RuntimeStores>) -> Self {
+        let _ = self.runtime_stores.set(stores);
+        self
+    }
+
+    pub fn runtime_stores(&self) -> Arc<RuntimeStores> {
+        self.runtime_stores
+            .get_or_init(|| {
+                Arc::new(RuntimeStores::build(
+                    &self.backend,
+                    self.upstream.as_ref(),
+                    &self.config,
+                ))
+            })
+            .clone()
+    }
+
+    /// Async initialization (SQLite bootstrap admin user from `AMF_BOOTSTRAP_ADMIN_USERNAME` /
+    /// `AMF_BOOTSTRAP_ADMIN_PASSWORD`). `amf serve` calls this before binding.
+    pub async fn init_runtime_stores(&self) -> Arc<RuntimeStores> {
+        let stores = self.runtime_stores();
+        stores.bootstrap_admin_from_env().await;
+        stores
+    }
+
+    /// Upstream HTTP memory backend when this server acts as a gateway proxy.
+    /// Used by retrieve/context/status so they never fall back to gateway-local FS.
+    pub fn upstream_backend(&self) -> Option<Arc<dyn amf_contract::MemoryBackend>> {
+        if let Some(GatewayUpstream::Http {
+            client,
+            base_url,
+            service_key,
+            timeout,
+        }) = &self.upstream
+        {
+            if base_url.trim().is_empty() {
+                return None;
+            }
+            let backend = amf_memory_core::ByragHttpBackend::new(
+                client.clone(),
+                base_url.clone(),
+                service_key.clone(),
+                (*timeout).min(Duration::from_millis(900)),
+                1,
+                true,
+                true,
+            )
+            .ok()?;
+            return Some(Arc::new(backend));
+        }
+        None
     }
 }
 
@@ -176,6 +285,12 @@ impl ApiError {
             detail: Value::String(detail.into()),
         }
     }
+    pub fn json_error(status: u16, detail: Value) -> Self {
+        Self {
+            status: StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            detail,
+        }
+    }
     pub fn from_backend(e: &BackendError) -> Self {
         Self::new(e.status, e.detail.clone())
     }
@@ -189,9 +304,13 @@ impl IntoResponse for ApiError {
 
 pub fn build_router(state: AppState) -> Router {
     let conc = state.config.max_concurrency;
-    Router::new()
-        .route("/health", get(health_handler))
-        .route("/readyz", get(readyz_handler))
+    let stores = state.runtime_stores();
+    let parity = state.config.gateway_parity.clone();
+
+    // PR #2 protected memory plane: /health, /readyz, /v1/memory/*, /metrics(/metrics.json).
+    // `auth_middleware` stays scoped here so service-key/JWT semantics and /metrics bypass
+    // are byte-for-byte preserved for existing clients and tests.
+    let protected_memory_router = Router::new()
         .route("/v1/memory/status", get(status_handler))
         .route("/v1/memory/write", post(write_handler))
         .route("/v1/memory/search", post(search_handler))
@@ -207,13 +326,65 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
-        ))
+        ));
+
+    let mut app = Router::new()
+        .route("/health", get(health_handler))
+        .route("/readyz", get(readyz_handler))
+        .merge(protected_memory_router);
+
+    // --- Worker B1 mount stub (portal routes: 39 `/portal/v1/*` endpoints) ---
+    // Owned crate: `amf-portal` (crates/amf-portal/**) + `amf-store` (crates/amf-store/**).
+    // Keep this single merge block fixed; B1 customizes inside `amf-portal::router` / `PortalState`.
+    if parity.enable_portal {
+        let portal_state = stores.portal_state.clone();
+        let portal_r: Router<AppState> =
+            amf_portal::router(portal_state.clone()).with_state(portal_state);
+        app = app.merge(portal_r);
+    }
+
+    // --- Worker B2 mount stub (chat/runs/agents: POST /v1/chat, POST /v1/chat/stream,
+    //     GET /v1/runs, GET /v1/runs/{trace_id}, GET /v1/agents) ---
+    // Owned crate: `amf-chat-http` + `amf-agent` (crates/amf-agent/**, crates/amf-chat-http/**).
+    // Keep this single merge block fixed; B2 customizes inside `amf-chat-http::router`.
+    if parity.enable_chat {
+        let chat_state = stores.chat_http_state.clone();
+        let chat_r: Router<AppState> =
+            amf_chat_http::router(chat_state.clone()).with_state(chat_state);
+        app = app.merge(chat_r);
+    }
+
+    // --- Worker D mount stub (full-chain: GET /healthz + 8 `/v1/full-chain/*` + ops routes/middleware) ---
+    // Owned crates: `amf-fullchain` and `amf-ops` (crates/amf-fullchain/**, crates/amf-ops/**).
+    // Keep these single merge blocks fixed; D customizes inside `amf-fullchain::router` and `amf-ops::router`.
+    if parity.enable_full_chain {
+        let full_chain_state = stores.full_chain_state.clone();
+        let fc_r: Router<AppState> =
+            amf_fullchain::router(full_chain_state.clone()).with_state(full_chain_state);
+        app = app.merge(fc_r);
+    }
+    let ops_extra: Router<AppState> = amf_ops::router().with_state(());
+    app = app.merge(ops_extra);
+
+    // Optional non-conflicting legacy portal shell at `/portal-shell` (never touches `/api` or `portal-ui`).
+    if parity.enable_portal_shell {
+        let shell_r: Router<AppState> = amf_portal::shell_router().with_state(());
+        app = app.merge(shell_r);
+    }
+
+    let merged = app
         .route_layer(middleware::from_fn(metrics_mw))
-        .with_state(state)
+        .with_state(state.clone())
         .layer(tower::limit::ConcurrencyLimitLayer::new(conc))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
-            8 * 1024 * 1024,
-        ))
+            state.config.max_body_bytes.max(1),
+        ));
+
+    // Worker D outer middleware (CORS, security headers, login rate limit) owned by `amf-ops`.
+    amf_ops::apply_middleware(
+        merged,
+        &amf_ops::OpsConfig::from_env(state.config.is_production),
+    )
 }
 
 async fn metrics_mw(req: Request, next: Next) -> Response {
@@ -276,6 +447,7 @@ async fn health_handler(State(state): State<AppState>) -> Response {
         MemoryBackendHandle::Byrag(_) => "byrag_http",
     };
     let mut body = json!({
+        "ok": !byrag_degraded,
         "status": if byrag_unreachable { "degraded" } else { "healthy" },
         "message": if byrag_unreachable { "BY_RAG upstream is degraded or unreachable" } else { "Memory service is running" },
         "mode": profile,
@@ -340,28 +512,87 @@ fn health_checks(
 }
 
 async fn readyz_handler(State(state): State<AppState>) -> Response {
-    let ok = match &state.backend {
-        MemoryBackendHandle::Local(_) => state
-            .backend
-            .as_backend()
-            .status()
+    use amf_fullchain::dependencies;
+    let budget = Duration::from_millis(1500);
+    let timeout_probe = |f: std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>>| async move {
+        tokio::time::timeout(budget, f)
             .await
-            .get("file_root")
-            .is_some(),
-        MemoryBackendHandle::Byrag(b) => b.probe_startup().await.0,
+            .unwrap_or_else(|_| json!({"ok": false, "detail": "dependency probe timed out"}))
     };
-    let profile = profile_of(&state);
-    let payload = json!({
-        "status": if ok { "ready" } else { "not_ready" },
-        "mode": profile,
-        "profile": profile,
-        "degraded": !ok,
-        "storage_profile_dual_configured": dual_profile_configured(),
+    let probe_client = reqwest::Client::builder()
+        .timeout(budget)
+        .connect_timeout(Duration::from_millis(600))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default();
+    let memory_probe: std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>> =
+        if let Some(GatewayUpstream::Http {
+            base_url,
+            service_key,
+            timeout,
+            ..
+        }) = &state.upstream
+        {
+            let url = format!("{}/health", base_url.trim().trim_end_matches('/'));
+            let key = service_key
+                .clone()
+                .or_else(|| state.config.service_api_key.clone());
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_default();
+            let req_timeout = (*timeout).min(budget);
+            Box::pin(async move {
+                let mut req = client.get(url).timeout(req_timeout);
+                if let Some(k) = key {
+                    req = req.header("x-agent-memory-service-key", k);
+                }
+                match req.send().await {
+                    Ok(resp) if resp.status().is_success() => json!({"ok": true}),
+                    Ok(resp) => {
+                        json!({"ok": false, "detail": format!("memory service HTTP {}", resp.status().as_u16())})
+                    }
+                    Err(e) => json!({"ok": false, "detail": e.to_string()}),
+                }
+            })
+        } else {
+            Box::pin({
+                let client = probe_client.clone();
+                async move { dependencies::memory_health(&client, budget).await }
+            })
+        };
+
+    let (redis_v, neo4j_v, embedding_v, memory_v) = tokio::join!(
+        timeout_probe(Box::pin(dependencies::redis_health(budget))),
+        timeout_probe(Box::pin(dependencies::neo4j_health(&probe_client, budget))),
+        timeout_probe(Box::pin(dependencies::embedding_health(
+            &probe_client,
+            budget
+        ))),
+        timeout_probe(memory_probe),
+    );
+    let deps = serde_json::Map::from_iter([
+        ("redis".to_string(), redis_v),
+        ("neo4j".to_string(), neo4j_v),
+        ("embedding".to_string(), embedding_v),
+        ("memory".to_string(), memory_v),
+    ]);
+    let deps_val = Value::Object(deps);
+    let all_ok = ["redis", "neo4j", "embedding", "memory"].iter().all(|k| {
+        deps_val
+            .get(*k)
+            .and_then(|v| v.get("ok"))
+            .and_then(Value::as_bool)
+            == Some(true)
     });
-    if ok {
-        (StatusCode::OK, Json(payload)).into_response()
+    if all_ok {
+        (
+            StatusCode::OK,
+            Json(json!({"ok": true, "dependencies": deps_val})),
+        )
+            .into_response()
     } else {
-        (StatusCode::SERVICE_UNAVAILABLE, Json(payload)).into_response()
+        ApiError::json_error(503, json!({"ok": false, "dependencies": deps_val})).into_response()
     }
 }
 
@@ -377,7 +608,7 @@ async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: 
         return next.run(req).await;
     }
     let headers = req.headers().clone();
-    match authorize(&state, &headers) {
+    match authorize(&state, &headers, &path).await {
         Ok(ctx) => {
             req.extensions_mut().insert(ctx);
             next.run(req).await
@@ -386,7 +617,7 @@ async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: 
     }
 }
 
-fn authorize(state: &AppState, headers: &HeaderMap) -> Result<Ctx, ApiError> {
+async fn authorize(state: &AppState, headers: &HeaderMap, path: &str) -> Result<Ctx, ApiError> {
     let key_header = headers
         .get("x-agent-memory-service-key")
         .and_then(|v| v.to_str().ok());
@@ -407,34 +638,55 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> Result<Ctx, ApiError> {
         })
         .or_else(|| cookie_token(headers));
 
-    if let Some(key) = key_header.filter(|k| !k.trim().is_empty()) {
-        if let Some(expected) = &state.config.service_api_key {
+    // Anonymous local dev is only honored when explicitly enabled via env, non-prod,
+    // and no service key is configured (independent of main.rs overrides).
+    let unauth_local_dev_effective = !state.config.is_production
+        && state.config.service_api_key.is_none()
+        && env_bool(
+            "AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV",
+            false,
+        );
+
+    if let Some(expected) = &state.config.service_api_key {
+        if let Some(key) = key_header.filter(|k| !k.trim().is_empty()) {
             let ok =
                 key.len() == expected.len() && key.as_bytes().ct_eq(expected.as_bytes()).into();
             if ok && !matches!(state.config.auth_mode, AuthMode::JwtOnly) {
                 return Ok(Ctx {
-                    principal: server_service_principal(state),
+                    principal: server_service_principal(),
                     is_service_key: true,
                 });
             }
-            if !matches!(state.config.auth_mode, AuthMode::JwtOnly) {
+            if !matches!(state.config.auth_mode, AuthMode::JwtOnly) || bearer_token.is_none() {
                 return Err(ApiError::new(401, "Unauthorized"));
             }
-        } else if !state.config.allow_unauth_local_dev || state.config.is_production {
+        } else if key_header.is_some() && bearer_token.is_none() {
+            return Err(ApiError::new(401, "Unauthorized"));
+        }
+    } else {
+        if matches!(state.config.auth_mode, AuthMode::ServiceKeyOnly) {
+            // Pure memory-service mode follows Python app.py `_require_internal_api_key`.
+            if unauth_local_dev_effective && key_header.is_none() {
+                return Ok(Ctx {
+                    principal: anonymous_local_principal(),
+                    is_service_key: true,
+                });
+            }
             return Err(ApiError::new(
                 500,
                 "AGENT_MEMORY_SERVICE_API_KEY must be configured",
             ));
         }
-    } else if key_header.is_some() {
-        return Err(ApiError::new(401, "Unauthorized"));
+        if unauth_local_dev_effective && bearer_token.is_none() && key_header.is_none() {
+            return Ok(Ctx {
+                principal: anonymous_local_principal(),
+                is_service_key: true,
+            });
+        }
     }
 
     if matches!(state.config.auth_mode, AuthMode::ServiceKeyOnly) {
-        return Err(ApiError::new(
-            401,
-            "Missing Authorization header or portal_access_token cookie",
-        ));
+        return Err(ApiError::new(401, "Unauthorized"));
     }
 
     let token = bearer_token.ok_or_else(|| {
@@ -443,8 +695,15 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> Result<Ctx, ApiError> {
             "Missing Authorization header or portal_access_token cookie",
         )
     })?;
-    let mut principal = auth::authenticate_principal_with_headers(&state.config, &token, headers)
-        .map_err(|e| {
+    let stores = state.runtime_stores();
+    let mut principal = auth::authenticate_principal_with_headers(
+        &state.config,
+        &token,
+        headers,
+        stores.auth.as_ref(),
+    )
+    .await
+    .map_err(|e| {
         if e.contains("x-workspace-id does not match") {
             ApiError::new(403, e)
         } else {
@@ -452,8 +711,17 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> Result<Ctx, ApiError> {
         }
     })?;
     if principal.workspace_id.is_some() {
-        auth::assert_workspace_access(&state.config, &mut principal, false)
-            .map_err(|e| ApiError::new(403, e))?;
+        let ws_write = matches!(path, "/v1/memory/index/rebuild" | "/v1/memory/delete");
+        auth::assert_workspace_access(&state.config, &mut principal, ws_write).map_err(|e| {
+            ApiError::new(
+                if e == "Missing x-workspace-id" {
+                    400
+                } else {
+                    403
+                },
+                e,
+            )
+        })?;
     }
     Ok(Ctx {
         principal,
@@ -461,7 +729,7 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> Result<Ctx, ApiError> {
     })
 }
 
-fn server_service_principal(state: &AppState) -> AuthPrincipal {
+fn server_service_principal() -> AuthPrincipal {
     let claims = Claims {
         sub: "service".into(),
         tenant_id: "service".into(),
@@ -477,11 +745,28 @@ fn server_service_principal(state: &AppState) -> AuthPrincipal {
         sub: claims.sub.clone(),
         tenant_id: claims.tenant_id.clone(),
         workspace_id: None,
-        role: Some(if state.config.allow_privileged_service_actor {
-            "admin".into()
-        } else {
-            "service".into()
-        }),
+        role: Some("service".into()),
+        claims,
+    }
+}
+
+fn anonymous_local_principal() -> AuthPrincipal {
+    let claims = Claims {
+        sub: String::new(),
+        tenant_id: String::new(),
+        exp: i64::MAX,
+        iat: None,
+        aud: None,
+        role: None,
+        workspace_id: None,
+        workspaces: None,
+        jti: None,
+    };
+    AuthPrincipal {
+        sub: String::new(),
+        tenant_id: String::new(),
+        workspace_id: None,
+        role: None,
         claims,
     }
 }
@@ -504,13 +789,14 @@ fn apply_gateway_scope(
     principal: &AuthPrincipal,
     state: &AppState,
     is_write: bool,
-    is_proxy_shape: bool,
 ) -> Result<(), ApiError> {
     // Deny client actor elevation before deriving any trusted scope fields.
-    sanitize_client_actor_fields(val.as_object(), principal, state)?;
+    sanitize_client_actor_fields(val.as_object(), principal)?;
     let obj = val
         .as_object_mut()
         .ok_or_else(|| ApiError::new(422, "object body required"))?;
+    // Python Gateway (`_require_workspace_id` Header + `me.tenant_id`) always uses
+    // the validated principal's workspace_id/tenant_id and ignores any body values.
     let ws = principal.workspace_id.clone().unwrap_or_default();
     let role = principal.role.as_deref().unwrap_or("user");
     if role != "admin" {
@@ -520,38 +806,24 @@ fn apply_gateway_scope(
             .unwrap_or("")
             .trim()
             .to_string();
-        if is_write
-            && (is_proxy_shape
-                || matches!(
-                    obj.get("tier").and_then(|v| v.as_str()),
-                    Some("preferences" | "stm" | "wm")
-                ))
+        if is_private_tier(obj.get("tier"))
             && !requested_user.is_empty()
             && requested_user != principal.sub
         {
-            return Err(ApiError::new(403, "memory user scope denied"));
-        }
-        if !is_write
-            && matches!(
-                obj.get("tier").and_then(|v| v.as_str()),
-                Some("preferences" | "stm" | "wm")
-            )
-            && !requested_user.is_empty()
-            && requested_user != principal.sub
-        {
-            return Err(ApiError::new(403, "preference user scope denied"));
+            let detail = if is_write {
+                "memory user scope denied"
+            } else {
+                "preference user scope denied"
+            };
+            return Err(ApiError::new(403, detail));
         }
     }
 
     apply_derived_scope(obj, principal, &ws, role, true, true);
-    let requested_user_top = obj
-        .get("user_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    // Never let clients pass actor_user_id/actor_role overrides through.
     if is_write {
+        if !obj.contains_key("scope") || obj.get("scope").is_some_and(Value::is_null) {
+            obj.insert("scope".into(), Value::String("project".into()));
+        }
         let mut meta = obj
             .get("metadata")
             .and_then(|m| m.as_object())
@@ -562,15 +834,22 @@ fn apply_gateway_scope(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim()
-            .to_lowercase();
-        if matches!(tier.as_str(), "preferences" | "stm" | "wm") {
-            let requested = if !requested_user_top.is_empty() {
-                requested_user_top
+            .to_ascii_lowercase();
+        if is_private_tier_name(&tier) {
+            let requested_top = obj
+                .get("user_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let requested_meta = meta
+                .get("user_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let requested = if !requested_top.is_empty() {
+                requested_top
             } else {
-                meta.get("user_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string()
+                requested_meta
             };
             if !requested.is_empty() && requested != principal.sub && role != "admin" {
                 return Err(ApiError::new(403, "memory user scope denied"));
@@ -578,36 +857,42 @@ fn apply_gateway_scope(
             let owner = if !requested.is_empty() {
                 requested
             } else {
-                principal.sub.clone()
+                principal.sub.as_str()
             };
-            meta.insert("user_id".into(), Value::String(owner));
+            meta.insert("user_id".into(), Value::String(owner.to_string()));
         }
-        let _ = is_proxy_shape;
-        for field in [
-            "key", "value", "subject", "relation", "obj", "state", "ttl_s",
-        ] {
+        // Python `core_routes.py::_write_metadata_for_gateway`: non-null top-level fields
+        // OVERRIDE metadata keys.
+        for field in ["key", "value", "subject", "relation", "obj", "state"] {
             if let Some(v) = obj.get(field).filter(|v| !v.is_null()).cloned() {
-                meta.entry(field.to_string()).or_insert(v);
+                meta.insert(field.to_string(), v);
             }
+        }
+        if let Some(ttl) = obj.get("ttl_s").filter(|v| !v.is_null()) {
+            let n = coerce_i64_like_pydantic(ttl)
+                .ok_or_else(|| ApiError::new(422, "ttl_s must be an integer"))?;
+            meta.insert("ttl_s".into(), json!(n));
         }
         for field in ["conversation_id", "task_id"] {
             if let Some(v) = obj
                 .get(field)
-                .filter(|v| !v.is_null() && !v.as_str().map(|s| s.is_empty()).unwrap_or(false))
-                .cloned()
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
             {
-                meta.entry(field.to_string()).or_insert(v);
+                let key = field.to_string();
+                if !meta.contains_key(&key) {
+                    meta.insert(key, Value::String(v.to_string()));
+                }
             }
         }
         obj.insert("metadata".into(), Value::Object(meta));
-    } else if matches!(
-        obj.get("tier").and_then(|v| v.as_str()),
-        Some("preferences" | "stm" | "wm")
-    ) && obj
-        .get("user_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .is_empty()
+    } else if is_private_tier(obj.get("tier"))
+        && obj
+            .get("user_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
     {
         obj.insert("user_id".into(), Value::String(principal.sub.clone()));
     }
@@ -619,7 +904,7 @@ fn apply_gateway_scope(
         .filter(|s| !s.is_empty())
     {
         let norm = normalize_base_url(murl);
-        if norm != state.config.default_memory_service_url
+        if norm != normalize_base_url(&state.config.default_memory_service_url)
             && !state.config.memory_url_allowlist.contains(&norm)
         {
             return Err(ApiError::new(400, "memory_url override is not allowed. Configure MEMORY_SERVICE_URL on the gateway or add the exact URL to AGENT_GATEWAY_MEMORY_URL_ALLOWLIST."));
@@ -629,14 +914,80 @@ fn apply_gateway_scope(
     Ok(())
 }
 
+/// JWT gateway `FileFirstWriteProxyRequest` semantics (`models.py:124-152`,
+/// `core_routes.py::_write_metadata_for_gateway`). Produces only the memory-service
+/// write payload fields so Pydantic-ignored extra keys never reach `local.rs`.
+fn build_gateway_write_payload(
+    original: &Value,
+    principal: &AuthPrincipal,
+    ws: &str,
+    state: &AppState,
+) -> Result<Value, ApiError> {
+    let mut val = original.clone();
+    validate_pydantic_fields(
+        &val,
+        &["tier"],
+        &[
+            ("tier", false),
+            ("scope", false),
+            ("content", false),
+            ("target", true),
+            ("conversation_id", true),
+            ("task_id", true),
+            ("user_id", true),
+            ("subject", true),
+            ("relation", true),
+            ("obj", true),
+            ("memory_url", true),
+        ],
+        &["metadata"],
+    )?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.entry("scope".to_string())
+            .or_insert_with(|| Value::String("project".into()));
+        obj.entry("content".to_string())
+            .or_insert_with(|| Value::String(String::new()));
+        obj.entry("metadata".to_string())
+            .or_insert_with(|| json!({}));
+        if let Some(ttl) = obj.get("ttl_s").filter(|v| !v.is_null()) {
+            let n = coerce_i64_like_pydantic(ttl).ok_or_else(|| int_422_error("ttl_s", ttl))?;
+            obj.insert("ttl_s".into(), json!(n));
+        }
+    }
+    apply_gateway_scope(&mut val, principal, state, true)?;
+    let obj = val.as_object().expect("object body");
+    let mut payload = Map::new();
+    for k in [
+        "tenant_id",
+        "workspace_id",
+        "tier",
+        "scope",
+        "content",
+        "metadata",
+        "actor_user_id",
+        "actor_role",
+    ] {
+        payload.insert(k.to_string(), obj.get(k).cloned().unwrap_or(Value::Null));
+    }
+    payload.insert("workspace_id".into(), Value::String(ws.to_string()));
+    for opt in ["target", "conversation_id", "task_id"] {
+        payload.insert(
+            opt.to_string(),
+            obj.get(opt).cloned().unwrap_or(Value::Null),
+        );
+    }
+    Ok(Value::Object(payload))
+}
+
 fn sanitize_client_actor_fields(
     obj: Option<&Map<String, Value>>,
     principal: &AuthPrincipal,
-    state: &AppState,
 ) -> Result<(), ApiError> {
     let Some(obj) = obj else {
         return Ok(());
     };
+    // JWT anti-spoofing: clients (including admins) may never claim privileged
+    // actor roles. `actor_role` is always server-derived from DB role ("admin"|"user").
     if let Some(role) = obj
         .get("actor_role")
         .and_then(|v| v.as_str())
@@ -644,11 +995,7 @@ fn sanitize_client_actor_fields(
         .filter(|s| !s.is_empty())
     {
         let lower = role.to_ascii_lowercase();
-        let privileged = matches!(lower.as_str(), "service" | "admin" | "system");
-        let explicitly_allowed = state.config.allow_privileged_service_actor
-            && principal.role.as_deref() == Some("admin")
-            && matches!(lower.as_str(), "service" | "admin");
-        if privileged && !explicitly_allowed {
+        if matches!(lower.as_str(), "service" | "admin" | "system") {
             return Err(ApiError::new(
                 403,
                 "client-supplied privileged actor_role is forbidden",
@@ -661,12 +1008,58 @@ fn sanitize_client_actor_fields(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if principal.role.as_deref() != Some("admin") && actor != principal.sub {
+        if actor != principal.sub {
             return Err(ApiError::new(
                 403,
                 "client-supplied actor_user_id is forbidden",
             ));
         }
+    }
+    Ok(())
+}
+
+fn resolve_jwt_workspace_id(
+    val: &mut Value,
+    p: &mut AuthPrincipal,
+    state: &AppState,
+    is_write: bool,
+) -> Result<(), ApiError> {
+    // Python Gateway `_require_workspace_id` reads ONLY the `x-workspace-id` header
+    // (or workspace claim from token), never `body["workspace_id"]`. A differing body
+    // `workspace_id` is ignored, never merged over the header/claim workspace.
+    let has_header_or_claim_ws = p
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_header_or_claim_ws {
+        let body_ws = val
+            .get("workspace_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(body_ws) = body_ws {
+            let mut scoped = p.clone();
+            scoped.workspace_id = Some(body_ws.to_string());
+            auth::assert_workspace_access(&state.config, &mut scoped, is_write).map_err(|e| {
+                ApiError::new(
+                    if e == "Missing x-workspace-id" {
+                        400
+                    } else {
+                        403
+                    },
+                    e,
+                )
+            })?;
+            p.workspace_id = Some(body_ws.to_string());
+            p.role = scoped.role;
+        }
+    }
+    if p.workspace_id.as_deref().map(str::is_empty).unwrap_or(true) {
+        return Err(ApiError::new(400, "Missing x-workspace-id"));
+    }
+    if is_write {
+        auth::assert_workspace_access(&state.config, p, true).map_err(|e| ApiError::new(403, e))?;
     }
     Ok(())
 }
@@ -692,369 +1085,1001 @@ fn apply_derived_scope(
     obj.insert("actor_role".into(), Value::String(role.to_string()));
 }
 
+fn is_private_tier(tier: Option<&Value>) -> bool {
+    tier.and_then(Value::as_str)
+        .is_some_and(is_private_tier_name)
+}
+
+fn is_private_tier_name(tier: &str) -> bool {
+    matches!(
+        tier.trim().to_ascii_lowercase().as_str(),
+        "preferences" | "stm" | "wm"
+    )
+}
+
 fn scope_service_body(
     val: &mut Value,
-    principal: &AuthPrincipal,
-    state: &AppState,
-    is_write: bool,
-    is_proxy_shape: bool,
+    _principal: &AuthPrincipal,
+    _state: &AppState,
 ) -> Result<(), ApiError> {
     if !val.is_object() {
-        return Ok(());
+        return Err(ApiError::new(422, "JSON object body required"));
     }
-    let role = if state.config.allow_privileged_service_actor {
-        "admin"
+    // Authenticated service-key callers are trusted internal callers (Python app.py
+    // passes body actor_user_id/actor_role straight to FileFirstBackend). Never
+    // sanitize or overwrite their explicit roles, and never inject "service" defaults.
+    let obj = val.as_object_mut().expect("checked object");
+    let role_trimmed = obj
+        .get("actor_role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if role_trimmed.is_empty() {
+        // Python `_actor_role` defaults to "user" when omitted/null/empty.
+        obj.insert("actor_role".into(), Value::String("user".into()));
     } else {
-        "service"
-    };
-    sanitize_client_actor_fields(val.as_object(), principal, state)?;
-    if is_write {
-        normalize_service_write_metadata(val);
+        // Preserve explicit role case-insensitively (`local.rs::is_privileged` lowercases;
+        // unknown roles stay non-privileged just like Python `_is_privileged`).
+        obj.insert(
+            "actor_role".into(),
+            Value::String(role_trimmed.to_ascii_lowercase()),
+        );
     }
-    let obj = val.as_object_mut().expect("validated object body");
-    // Service-key callers select their own tenant/workspace via the request body;
-    // only actor identity is server-derived. Overwriting tenant_id with literal
-    // "service" would collapse every tenant's data into one tenant namespace.
-    apply_derived_scope(obj, principal, "", role, false, false);
-    let _ = is_proxy_shape;
+    let actor_present = obj
+        .get("actor_user_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+    if !actor_present {
+        // Fail closed: omitted/null/empty actor_user_id stays absent/None so local.rs
+        // `resolve_private_owner` and `viewer_for` enforce least-privilege user scope.
+        obj.remove("actor_user_id");
+    }
     Ok(())
 }
 
-async fn dispatch<T: serde::Serialize>(
+/// Pydantic-style 422 detail array against the ORIGINAL request body.
+/// `string_fields`: `(field, nullable)`; `dict_fields`: non-null object-required fields.
+fn validate_pydantic_fields(
+    original: &Value,
+    required: &[&str],
+    string_fields: &[(&str, bool)],
+    dict_fields: &[&str],
+) -> Result<(), ApiError> {
+    let obj = original
+        .as_object()
+        .ok_or_else(|| ApiError::new(422, "JSON object body required"))?;
+    let mut errors: Vec<Value> = Vec::new();
+    for field in required {
+        if !obj.contains_key(*field) {
+            errors.push(json!({
+                "type": "missing",
+                "loc": ["body", field],
+                "msg": "Field required",
+                "input": original,
+            }));
+        }
+    }
+    for (field, nullable) in string_fields {
+        let Some(v) = obj.get(*field) else {
+            continue;
+        };
+        if v.is_null() {
+            if !*nullable {
+                errors.push(json!({
+                    "type": "string_type",
+                    "loc": ["body", field],
+                    "msg": "Input should be a valid string",
+                    "input": v,
+                }));
+            }
+            continue;
+        }
+        if !v.is_string() {
+            errors.push(json!({
+                "type": "string_type",
+                "loc": ["body", field],
+                "msg": "Input should be a valid string",
+                "input": v,
+            }));
+        }
+    }
+    for field in dict_fields {
+        if let Some(v) = obj.get(*field) {
+            if !v.is_object() {
+                errors.push(json!({
+                    "type": "dict_type",
+                    "loc": ["body", field],
+                    "msg": "Input should be a valid dictionary",
+                    "input": v,
+                }));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError::json_error(422, Value::Array(errors)))
+    }
+}
+
+fn int_422_error(field: &str, input: &Value) -> ApiError {
+    let item = if input.is_f64() {
+        json!({
+            "type": "int_from_float",
+            "loc": ["body", field],
+            "msg": "Input should be a valid integer, got a number with a fractional part",
+            "input": input,
+        })
+    } else if input.is_string() {
+        json!({
+            "type": "int_parsing",
+            "loc": ["body", field],
+            "msg": "Input should be a valid integer, unable to parse string as an integer",
+            "input": input,
+        })
+    } else {
+        json!({
+            "type": "int_type",
+            "loc": ["body", field],
+            "msg": "Input should be a valid integer",
+            "input": input,
+        })
+    };
+    ApiError::json_error(422, json!([item]))
+}
+
+fn coerce_i64_like_pydantic(v: &Value) -> Option<i64> {
+    if let Some(b) = v.as_bool() {
+        return Some(if b { 1 } else { 0 });
+    }
+    if let Some(n) = v.as_i64() {
+        return Some(n);
+    }
+    if let Some(f) = v.as_f64() {
+        if f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+            return Some(f as i64);
+        }
+        return None;
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if let Ok(n) = t.parse::<i64>() {
+            return Some(n);
+        }
+        if let Ok(f) = t.parse::<f64>() {
+            if f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+                return Some(f as i64);
+            }
+        }
+    }
+    None
+}
+
+fn no_redirect_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("no-redirect HTTP client")
+    })
+}
+
+fn hex_sha256(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(data);
+    let mut s = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+async fn forward_upstream_http(
     state: &AppState,
+    base_url: &str,
+    service_key: Option<&String>,
+    timeout: Duration,
+    method: axum::http::Method,
     path: &str,
-    payload: &T,
-) -> Result<Value, BackendError> {
-    let body = serde_json::to_value(payload)?;
+    body: Option<Value>,
+) -> Result<(StatusCode, Value), ApiError> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(ApiError::new(
+            503,
+            "memory service upstream URL is not configured",
+        ));
+    }
+    let url = format!("{base}{path}");
+    let ws_header = body
+        .as_ref()
+        .and_then(|b| b.get("workspace_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let key = service_key
+        .and_then(|k| {
+            let t = k.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(k.as_str())
+            }
+        })
+        .or(state.config.service_api_key.as_deref());
+
+    let mut req = no_redirect_client().request(method, url).timeout(timeout);
+    if let Some(k) = key {
+        req = req.header("x-agent-memory-service-key", k);
+    }
+    if let Some(ws) = ws_header {
+        req = req.header("x-workspace-id", ws);
+    }
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let resp = req.send().await.map_err(|e| {
+        if e.is_timeout() {
+            ApiError::new(503, format!("memory service timeout: {e}"))
+        } else {
+            ApiError::new(503, format!("memory service unreachable: {e}"))
+        }
+    })?;
+    let status = resp.status();
+    if status.is_redirection() {
+        return Err(ApiError::new(
+            503,
+            format!(
+                "memory service returned unexpected redirect status {}",
+                status.as_u16()
+            ),
+        ));
+    }
+    let code = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| ApiError::new(503, format!("memory service response read failed: {e}")))?;
+    let val: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).to_string()));
+    Ok((code, val))
+}
+
+fn upstream_pair_into_response((status, val): (StatusCode, Value)) -> Response {
+    (status, Json(val)).into_response()
+}
+
+/// Forwards to HTTP upstream when configured (preserving upstream status + JSON body),
+/// otherwise dispatches locally and wraps the backend result in `success_json`.
+async fn dispatch_value(state: &AppState, path: &str, body: Value) -> Result<Response, ApiError> {
     if let Some(GatewayUpstream::Http {
-        client,
         base_url,
         service_key,
         timeout,
+        ..
     }) = &state.upstream
     {
-        let mut req = client
-            .post(format!("{base_url}{path}"))
-            .json(&body)
-            .timeout(*timeout);
-        if let Some(k) = service_key {
-            req = req.header("x-agent-memory-service-key", k.as_str());
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| BackendError::unavailable(format!("memory service unreachable: {e}")))?;
-        let status = resp.status();
-        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-        if !status.is_success() {
-            let detail = val
-                .get("detail")
-                .and_then(|d| d.as_str())
-                .unwrap_or("memory service error")
-                .to_string();
-            return Err(BackendError::new(status.as_u16(), detail));
-        }
-        if val.get("status").and_then(|s| s.as_str()) == Some("success") {
-            return Ok(val.get("data").cloned().unwrap_or(Value::Null));
-        }
-        return Ok(val);
+        return forward_upstream_http(
+            state,
+            base_url,
+            service_key.as_ref(),
+            *timeout,
+            axum::http::Method::POST,
+            path,
+            Some(body),
+        )
+        .await
+        .map(upstream_pair_into_response);
     }
+    let data = local_dispatch(state, path, body).await?;
+    Ok(Json(success_json(data)).into_response())
+}
+
+async fn local_dispatch(state: &AppState, path: &str, body: Value) -> Result<Value, ApiError> {
     let backend = state.backend.as_backend();
-    match path {
-        "/v1/memory/write" => backend.write(serde_json::from_value(body)?).await,
-        "/v1/memory/search" => backend.search(serde_json::from_value(body)?).await,
-        "/v1/memory/read" => backend.read(serde_json::from_value(body)?).await,
-        "/v1/memory/retrieve" => {
-            let r = serde_json::from_value::<RetrieveRequest>(body)?;
-            let out = backend.retrieve(r).await?;
-            Ok(serde_json::to_value(out)?)
+    let res: Result<Value, BackendError> = match path {
+        "/v1/memory/write" => {
+            let req: WriteRequest =
+                serde_json::from_value(body).map_err(|e| ApiError::new(422, e.to_string()))?;
+            backend.write(req).await
         }
-        "/v1/memory/get" => backend.get(serde_json::from_value(body)?).await,
-        "/v1/memory/delete" => backend.delete(serde_json::from_value(body)?).await,
+        "/v1/memory/search" => {
+            let req: SearchRequest =
+                serde_json::from_value(body).map_err(|e| ApiError::new(422, e.to_string()))?;
+            backend.search(req).await
+        }
+        "/v1/memory/read" => {
+            let req: ReadRequest =
+                serde_json::from_value(body).map_err(|e| ApiError::new(422, e.to_string()))?;
+            backend.read(req).await
+        }
+        "/v1/memory/retrieve" => {
+            let r: RetrieveRequest =
+                serde_json::from_value(body).map_err(|e| ApiError::new(422, e.to_string()))?;
+            return backend
+                .retrieve(r)
+                .await
+                .map_err(|e| ApiError::from_backend(&e))
+                .and_then(|out| {
+                    serde_json::to_value(out).map_err(|e| ApiError::new(500, e.to_string()))
+                });
+        }
+        "/v1/memory/get" => {
+            let req: GetRequest =
+                serde_json::from_value(body).map_err(|e| ApiError::new(422, e.to_string()))?;
+            backend.get(req).await
+        }
+        "/v1/memory/delete" => {
+            let req: DeleteRequest =
+                serde_json::from_value(body).map_err(|e| ApiError::new(422, e.to_string()))?;
+            backend.delete(req).await
+        }
         "/v1/memory/stats" => {
-            let s = serde_json::from_value::<StatsRequest>(body)?;
+            let s: StatsRequest =
+                serde_json::from_value(body).map_err(|e| ApiError::new(422, e.to_string()))?;
             backend.stats(&s.tenant_id, &s.workspace_id).await
         }
         "/v1/memory/index/rebuild" => {
-            let r = serde_json::from_value::<RebuildRequest>(body)?;
+            let r: RebuildRequest =
+                serde_json::from_value(body).map_err(|e| ApiError::new(422, e.to_string()))?;
             backend.rebuild_index(&r.tenant_id, &r.workspace_id).await
         }
-        _ => Err(BackendError::internal("unknown dispatch path")),
-    }
-}
-
-fn parse_with_scope<T: serde::de::DeserializeOwned>(mut val: Value) -> Result<T, ApiError> {
-    if let Some(obj) = val.as_object_mut() {
-        // Handle Pydantic-style missing required field reporting
-        let missing: Vec<&str> = ["tenant_id", "workspace_id"]
-            .into_iter()
-            .filter(|f| {
-                obj.get(*f)
-                    .and_then(|v| v.as_str())
-                    .map(str::is_empty)
-                    .unwrap_or(true)
-            })
-            .collect();
-        if !missing.is_empty() {
-            return Err(ApiError::new(
-                422,
-                format!("Missing required field(s): {}", missing.join(", ")),
-            ));
+        _ => return Err(ApiError::new(404, "Not found")),
+    };
+    res.map_err(|e| {
+        if e.status == 422 && !e.detail.is_empty() {
+            ApiError::new(422, e.detail)
+        } else {
+            ApiError::from_backend(&e)
         }
-    }
-    serde_json::from_value::<T>(val)
-        .map_err(|e| ApiError::new(422, format!("Invalid request payload: {e}")))
+    })
 }
 
-fn parse_body(raw: &[u8]) -> Result<Value, ApiError> {
-    if raw.is_empty() {
-        return Err(ApiError::new(422, "Request body required"));
+fn parse_body(raw: impl AsRef<[u8]>) -> Result<Value, ApiError> {
+    let raw = raw.as_ref();
+    if raw.iter().all(|b| b.is_ascii_whitespace()) {
+        return Err(ApiError::json_error(
+            422,
+            json!([{
+                "type": "missing",
+                "loc": ["body"],
+                "msg": "Field required",
+                "input": Value::Null,
+            }]),
+        ));
     }
     let val: Value = serde_json::from_slice(raw)
         .map_err(|e| ApiError::new(422, format!("Invalid JSON body: {e}")))?;
     if !val.is_object() {
-        return Err(ApiError::new(422, "JSON object body required"));
+        return Err(ApiError::json_error(
+            422,
+            json!([{
+                "type": "dict_type",
+                "loc": ["body"],
+                "msg": "Input should be a valid dictionary",
+                "input": val,
+            }]),
+        ));
     }
     Ok(val)
+}
+
+fn validate_string_list_fields(original: &Value, fields: &[&str]) -> Result<(), ApiError> {
+    let obj = original.as_object().expect("validated object");
+    for field in fields {
+        if let Some(v) = obj.get(*field).filter(|v| !v.is_null()) {
+            if !v.is_array() {
+                return Err(ApiError::json_error(
+                    422,
+                    json!([{
+                        "type": "list_type",
+                        "loc": ["body", field],
+                        "msg": "Input should be a valid list",
+                        "input": v,
+                    }]),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_top_k(original: &mut Value, default_top_k: i64) -> Result<(), ApiError> {
+    if let Some(v) = original.get("top_k").filter(|v| !v.is_null()).cloned() {
+        let Some(n) = coerce_i64_like_pydantic(&v) else {
+            return Err(int_422_error("top_k", &v));
+        };
+        if !(1..=100).contains(&n) {
+            return Err(ApiError::new(422, "top_k must be between 1 and 100"));
+        }
+        original["top_k"] = json!(n);
+    } else {
+        original["top_k"] = json!(default_top_k);
+    }
+    Ok(())
+}
+
+/// Project a direct service-key request body onto the exact payload shape that
+/// `agent_memory_service/app.py` constructs for its backend calls, then apply
+/// service-key actor scoping. Extra Pydantic-ignored top-level keys (such as
+/// `key`, `value`, `user_id`, `subject`, `relation`, `obj`, `ttl_s`) are NOT
+/// folded into `metadata` and never reach `local.rs` `WriteRequest`.
+fn project_service_payload(path: &str, mut scoped: Value) -> Value {
+    let Some(obj) = scoped.as_object_mut() else {
+        return scoped;
+    };
+    match path {
+        "/v1/memory/write" => {
+            let mut meta = obj
+                .get("metadata")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let conv = obj
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let task = obj
+                .get("task_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(c) = &conv {
+                meta.insert("conversation_id".into(), Value::String(c.clone()));
+            }
+            if let Some(t) = &task {
+                meta.insert("task_id".into(), Value::String(t.clone()));
+            }
+            // `app.py` passes payload["user_id"] only via metadata; `payload.get("user_id")`
+            // in file_first.py is absent on direct writes, so strip top-level user_id.
+            let mut out = Map::new();
+            for k in [
+                "tenant_id",
+                "workspace_id",
+                "tier",
+                "scope",
+                "content",
+                "target",
+                "actor_user_id",
+                "actor_role",
+            ] {
+                if let Some(v) = obj.get(k).cloned() {
+                    out.insert(k.to_string(), v);
+                }
+            }
+            out.insert("metadata".into(), Value::Object(meta));
+            if let Some(c) = conv {
+                out.insert("conversation_id".into(), Value::String(c));
+            }
+            if let Some(t) = task {
+                out.insert("task_id".into(), Value::String(t));
+            }
+            Value::Object(out)
+        }
+        "/v1/memory/search" => {
+            let mut out = Map::new();
+            for k in [
+                "tenant_id",
+                "workspace_id",
+                "query",
+                "top_k",
+                "tiers",
+                "scopes",
+                "memory_kinds",
+                "path_prefixes",
+                "actor_user_id",
+                "actor_role",
+            ] {
+                if let Some(v) = obj.get(k).cloned() {
+                    out.insert(k.to_string(), v);
+                }
+            }
+            Value::Object(out)
+        }
+        "/v1/memory/read" => {
+            let mut out = Map::new();
+            for k in [
+                "tenant_id",
+                "workspace_id",
+                "tier",
+                "conversation_id",
+                "task_id",
+                "user_id",
+                "key",
+                "query",
+                "limit",
+                "top_k",
+                "scopes",
+                "actor_user_id",
+                "actor_role",
+            ] {
+                if let Some(v) = obj.get(k).cloned() {
+                    out.insert(k.to_string(), v);
+                }
+            }
+            Value::Object(out)
+        }
+        "/v1/memory/get" => {
+            let mut out = Map::new();
+            for k in [
+                "tenant_id",
+                "workspace_id",
+                "path",
+                "start_line",
+                "max_lines",
+                "actor_user_id",
+                "actor_role",
+            ] {
+                if let Some(v) = obj.get(k).cloned() {
+                    out.insert(k.to_string(), v);
+                }
+            }
+            Value::Object(out)
+        }
+        "/v1/memory/stats" | "/v1/memory/index/rebuild" => {
+            let mut out = Map::new();
+            for k in ["tenant_id", "workspace_id"] {
+                if let Some(v) = obj.get(k).cloned() {
+                    out.insert(k.to_string(), v);
+                }
+            }
+            Value::Object(out)
+        }
+        _ => scoped,
+    }
 }
 
 async fn write_handler(
     State(state): State<AppState>,
     axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
     raw: axum::body::Bytes,
-) -> Result<Json<Value>, ApiError> {
-    let mut val = parse_body(&raw)?;
-    let p = &ctx.principal;
-    if !ctx.is_service_key {
-        if p.workspace_id.is_none() {
-            return Err(ApiError::new(400, "Missing x-workspace-id"));
-        }
-        let is_proxy_shape = val.get("scope").map(|v| !v.is_null()).unwrap_or(false)
-            || val.get("user_id").is_some()
-            || val
-                .get("metadata")
-                .and_then(|m| m.get("memory_kind"))
-                .is_none();
-        apply_gateway_scope(&mut val, p, &state, true, is_proxy_shape)?;
-    } else {
-        scope_service_body(&mut val, p, &state, true, false)?;
+) -> Response {
+    match write_impl(&state, &ctx, &raw).await {
+        Ok(resp) => resp,
+        Err(e) => e.into_response(),
     }
-    let req: WriteRequest =
-        serde_json::from_value(val).map_err(|e| ApiError::new(422, format!("{e}")))?;
-    let data = dispatch(&state, "/v1/memory/write", &req)
-        .await
-        .map_err(|e| ApiError::from_backend(&e))?;
-    Ok(Json(success_json(data)))
 }
 
-fn normalize_service_write_metadata(val: &mut Value) {
-    if let Some(obj) = val.as_object_mut() {
-        if !obj.contains_key("scope") || obj.get("scope").map(|v| v.is_null()).unwrap_or(false) {
-            obj.insert("scope".into(), Value::String("project".into()));
-        }
-        let mut meta = obj
-            .get("metadata")
-            .and_then(|m| m.as_object())
+async fn write_impl(state: &AppState, ctx: &Ctx, raw: &[u8]) -> Result<Response, ApiError> {
+    let mut val = parse_body(raw)?;
+    let mut p = ctx.principal.clone();
+    let payload = if ctx.is_service_key {
+        // Validate ORIGINAL body BEFORE any actor/metadata mutation.
+        validate_pydantic_fields(
+            &val,
+            &["tenant_id", "workspace_id", "tier", "scope", "content"],
+            &[
+                ("tenant_id", false),
+                ("workspace_id", false),
+                ("tier", false),
+                ("scope", false),
+                ("content", false),
+                ("target", true),
+                ("conversation_id", true),
+                ("task_id", true),
+                ("actor_user_id", true),
+                ("actor_role", true),
+            ],
+            &["metadata"],
+        )?;
+        scope_service_body(&mut val, &p, state)?;
+        project_service_payload("/v1/memory/write", val)
+    } else {
+        resolve_jwt_workspace_id(&mut val, &mut p, state, false)?;
+        let ws = p.workspace_id.clone().unwrap_or_default();
+        build_gateway_write_payload(&val, &p, &ws, state)?
+    };
+
+    let tier = payload
+        .get("tier")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let scope_str = payload
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let content = payload
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let metadata = payload
+        .get("metadata")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let started = Instant::now();
+    if let Some(GatewayUpstream::Http {
+        base_url,
+        service_key,
+        timeout,
+        ..
+    }) = &state.upstream
+    {
+        let (status, body_val) = forward_upstream_http(
+            state,
+            base_url,
+            service_key.as_ref(),
+            *timeout,
+            axum::http::Method::POST,
+            "/v1/memory/write",
+            Some(payload),
+        )
+        .await?;
+        let written_path = body_val
+            .get("data")
+            .and_then(|d| d.get("path"))
             .cloned()
-            .unwrap_or_default();
-        for f in [
-            "key", "value", "user_id", "state", "subject", "relation", "obj", "ttl_s",
-        ] {
-            if let Some(v) = obj.get(f).filter(|v| !v.is_null()).cloned() {
-                meta.entry(f.to_string()).or_insert(v);
-            }
+            .unwrap_or(Value::Null);
+        if !ctx.is_service_key && status.is_success() {
+            record_gateway_write_observability(
+                state,
+                &p,
+                WriteObsInput {
+                    tier: &tier,
+                    scope: &scope_str,
+                    content: &content,
+                    metadata: &metadata,
+                    written_path: &written_path,
+                    elapsed: started.elapsed(),
+                },
+            )
+            .await;
         }
-        obj.insert("metadata".into(), Value::Object(meta));
+        return Ok(upstream_pair_into_response((status, body_val)));
     }
+
+    let data = local_dispatch(state, "/v1/memory/write", payload).await?;
+    if !ctx.is_service_key {
+        let written_path = data.get("path").cloned().unwrap_or(Value::Null);
+        record_gateway_write_observability(
+            state,
+            &p,
+            WriteObsInput {
+                tier: &tier,
+                scope: &scope_str,
+                content: &content,
+                metadata: &metadata,
+                written_path: &written_path,
+                elapsed: started.elapsed(),
+            },
+        )
+        .await;
+    }
+    Ok(Json(success_json(data)).into_response())
+}
+
+struct WriteObsInput<'a> {
+    tier: &'a str,
+    scope: &'a str,
+    content: &'a str,
+    metadata: &'a Map<String, Value>,
+    written_path: &'a Value,
+    elapsed: Duration,
+}
+
+async fn record_gateway_write_observability(
+    state: &AppState,
+    p: &AuthPrincipal,
+    input: WriteObsInput<'_>,
+) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let WriteObsInput {
+        tier,
+        scope,
+        content,
+        metadata,
+        written_path,
+        elapsed,
+    } = input;
+    let duration_ms = elapsed.as_secs_f64() * 1000.0;
+    let content_sha256 = if content.is_empty() {
+        String::new()
+    } else {
+        hex_sha256(content.as_bytes())
+    };
+    let mut metadata_keys: Vec<String> = metadata.keys().cloned().collect();
+    metadata_keys.sort();
+    let ws = p.workspace_id.as_deref().unwrap_or("");
+    let detail = json!({
+        "tier": tier,
+        "scope": scope,
+        "content_len": content.len(),
+        "content_sha256": content_sha256,
+        "metadata_keys": metadata_keys,
+        "path": written_path.clone(),
+        "duration_ms": (duration_ms * 1000.0).round() / 1000.0,
+    });
+    tracing::info!(
+        tenant_id = %p.tenant_id,
+        workspace_id = %ws,
+        actor = %p.sub,
+        detail = %detail,
+        "memory.write"
+    );
+    amf_metrics::METRICS.inc_counter("memory_write");
+    let ts_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let obs = state.runtime_stores().obs.clone();
+    let _ = obs
+        .record_metric(amf_store::MetricPoint {
+            ts_s,
+            tenant_id: p.tenant_id.clone(),
+            workspace_id: ws.to_string(),
+            name: "memory.write.duration_ms".into(),
+            value: duration_ms,
+            tags: serde_json::Map::from_iter([("tier".into(), json!(tier))]),
+        })
+        .await;
+    let mut detail_obj = detail.as_object().cloned().unwrap_or_default();
+    detail_obj.insert("path".into(), written_path.clone());
+    let _ = obs
+        .record_audit(amf_store::AuditEvent {
+            ts_s,
+            tenant_id: p.tenant_id.clone(),
+            workspace_id: ws.to_string(),
+            actor: p.sub.clone(),
+            action: "memory.write".into(),
+            resource: format!("memory:{tier}"),
+            ok: true,
+            detail: Some(detail_obj),
+        })
+        .await;
 }
 
 async fn search_handler(
     State(state): State<AppState>,
     axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
     raw: axum::body::Bytes,
-) -> Result<Json<Value>, ApiError> {
-    let mut val = parse_body(&raw)?;
-    let p = &ctx.principal;
-    if !ctx.is_service_key {
-        if p.workspace_id.is_none() {
-            return Err(ApiError::new(400, "Missing x-workspace-id"));
+) -> Response {
+    let res: Result<Response, ApiError> = async {
+        let mut val = parse_body(raw)?;
+        if ctx.is_service_key {
+            validate_pydantic_fields(
+                &val,
+                &["tenant_id", "workspace_id", "query"],
+                &[
+                    ("tenant_id", false),
+                    ("workspace_id", false),
+                    ("query", false),
+                    ("actor_user_id", true),
+                    ("actor_role", true),
+                ],
+                &[],
+            )?;
+            validate_string_list_fields(
+                &val,
+                &["tiers", "scopes", "memory_kinds", "path_prefixes"],
+            )?;
+            validate_top_k(&mut val, 5)?;
+            scope_service_body(&mut val, &ctx.principal, &state)?;
+            let payload = project_service_payload("/v1/memory/search", val);
+            dispatch_value(&state, "/v1/memory/search", payload).await
+        } else {
+            validate_pydantic_fields(&val, &["query"], &[("query", false)], &[])?;
+            validate_string_list_fields(
+                &val,
+                &["tiers", "scopes", "memory_kinds", "path_prefixes"],
+            )?;
+            validate_top_k(&mut val, 20)?;
+            let mut p = ctx.principal.clone();
+            resolve_jwt_workspace_id(&mut val, &mut p, &state, false)?;
+            apply_gateway_scope(&mut val, &p, &state, false)?;
+            dispatch_value(&state, "/v1/memory/search", val).await
         }
-    } else {
-        scope_service_body(&mut val, p, &state, false, true)?;
     }
-    let has_top_k = val
-        .get("top_k")
-        .and_then(|v| v.as_i64())
-        .map(|n| n > 0)
-        .unwrap_or(false);
-    if !has_top_k {
-        val["top_k"] = json!(20);
-    }
-    if !ctx.is_service_key {
-        apply_gateway_scope(&mut val, p, &state, false, true)?;
-    }
-    let req: SearchRequest = parse_with_scope(val)?;
-    let data = dispatch(&state, "/v1/memory/search", &req)
-        .await
-        .map_err(|e| ApiError::from_backend(&e))?;
-    Ok(Json(success_json(data)))
+    .await;
+    res.unwrap_or_else(IntoResponse::into_response)
 }
 
-async fn read_handler(
-    State(state): State<AppState>,
-    axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
-    raw: axum::body::Bytes,
-) -> Result<Json<Value>, ApiError> {
-    let mut val = parse_body(&raw)?;
-    let p = &ctx.principal;
-    if !ctx.is_service_key {
-        if p.workspace_id.is_none() {
-            return Err(ApiError::new(400, "Missing x-workspace-id"));
-        }
-        apply_gateway_scope(&mut val, p, &state, false, false)?;
-    } else {
-        scope_service_body(&mut val, p, &state, false, false)?;
+async fn handle_simple_post(state: &AppState, ctx: &Ctx, raw: &[u8], path: &str) -> Response {
+    match handle_simple_post_inner(state, ctx, raw, path).await {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
     }
-    let req: ReadRequest = parse_with_scope(val)?;
-    let data = dispatch(&state, "/v1/memory/read", &req)
-        .await
-        .map_err(|e| ApiError::from_backend(&e))?;
-    Ok(Json(success_json(data)))
 }
 
-async fn get_handler(
-    State(state): State<AppState>,
-    axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
-    raw: axum::body::Bytes,
-) -> Result<Json<Value>, ApiError> {
-    let mut val = parse_body(&raw)?;
-    let p = &ctx.principal;
-    if !ctx.is_service_key {
-        if p.workspace_id.is_none() {
-            return Err(ApiError::new(400, "Missing x-workspace-id"));
+async fn handle_simple_post_inner(
+    state: &AppState,
+    ctx: &Ctx,
+    raw: &[u8],
+    path: &str,
+) -> Result<Response, ApiError> {
+    let mut val = parse_body(raw)?;
+    if ctx.is_service_key {
+        match path {
+            "/v1/memory/read" => {
+                validate_pydantic_fields(
+                    &val,
+                    &["tenant_id", "workspace_id", "tier"],
+                    &[
+                        ("tenant_id", false),
+                        ("workspace_id", false),
+                        ("tier", false),
+                        ("conversation_id", true),
+                        ("task_id", true),
+                        ("user_id", true),
+                        ("key", true),
+                        ("query", true),
+                        ("actor_user_id", true),
+                        ("actor_role", true),
+                    ],
+                    &[],
+                )?;
+                validate_string_list_fields(&val, &["scopes"])?;
+            }
+            "/v1/memory/get" => {
+                validate_pydantic_fields(
+                    &val,
+                    &["tenant_id", "workspace_id", "path"],
+                    &[
+                        ("tenant_id", false),
+                        ("workspace_id", false),
+                        ("path", false),
+                        ("actor_user_id", true),
+                        ("actor_role", true),
+                    ],
+                    &[],
+                )?;
+            }
+            _ => {
+                validate_pydantic_fields(
+                    &val,
+                    &["tenant_id", "workspace_id"],
+                    &[
+                        ("tenant_id", false),
+                        ("workspace_id", false),
+                        ("actor_user_id", true),
+                        ("actor_role", true),
+                    ],
+                    &[],
+                )?;
+            }
         }
-        apply_gateway_scope(&mut val, p, &state, false, false)?;
-    } else {
-        scope_service_body(&mut val, p, &state, false, false)?;
+        scope_service_body(&mut val, &ctx.principal, state)?;
+        let payload = project_service_payload(path, val);
+        if path == "/v1/memory/delete" {
+            let req: DeleteRequest = serde_json::from_value(payload.clone())
+                .map_err(|e| ApiError::new(422, e.to_string()))?;
+            req.validate_selector()
+                .map_err(|e| ApiError::new(e.status, e.detail))?;
+        }
+        return dispatch_value(state, path, payload).await;
     }
-    let req: GetRequest = parse_with_scope(val)?;
-    let data = dispatch(&state, "/v1/memory/get", &req)
-        .await
-        .map_err(|e| ApiError::from_backend(&e))?;
-    Ok(Json(success_json(data)))
+
+    // JWT gateway proxy requests: tenant/workspace/actor derived server-side.
+    let required_jwt: &[&str] = match path {
+        "/v1/memory/read" => &["tier"],
+        "/v1/memory/get" => &["path"],
+        _ => &[],
+    };
+    validate_pydantic_fields(
+        &val,
+        required_jwt,
+        &[
+            ("tier", false),
+            ("path", false),
+            ("conversation_id", true),
+            ("task_id", true),
+            ("user_id", true),
+            ("key", true),
+            ("query", true),
+        ],
+        &[],
+    )?;
+    validate_string_list_fields(&val, &["scopes"])?;
+    let mut p = ctx.principal.clone();
+    let ws_write = matches!(path, "/v1/memory/index/rebuild" | "/v1/memory/delete");
+    resolve_jwt_workspace_id(&mut val, &mut p, state, ws_write)?;
+    apply_gateway_scope(&mut val, &p, state, false)?;
+    if path == "/v1/memory/delete" {
+        let req: DeleteRequest =
+            serde_json::from_value(val.clone()).map_err(|e| ApiError::new(422, e.to_string()))?;
+        req.validate_selector()
+            .map_err(|e| ApiError::new(e.status, e.detail))?;
+    }
+    dispatch_value(state, path, val).await
 }
 
-async fn delete_handler(
-    State(state): State<AppState>,
-    axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
-    raw: axum::body::Bytes,
-) -> Result<Json<Value>, ApiError> {
-    let mut val = parse_body(&raw)?;
-    let p = &ctx.principal;
-    if !ctx.is_service_key {
-        if p.workspace_id.is_none() {
-            return Err(ApiError::new(400, "Missing x-workspace-id"));
+macro_rules! simple_post_handler {
+    ($name:ident, $path:literal) => {
+        async fn $name(
+            State(state): State<AppState>,
+            axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
+            raw: axum::body::Bytes,
+        ) -> Response {
+            handle_simple_post(&state, &ctx, &raw, $path).await
         }
-        apply_gateway_scope(&mut val, p, &state, false, false)?;
-    } else {
-        scope_service_body(&mut val, p, &state, false, false)?;
-    }
-    let req: DeleteRequest = parse_with_scope(val)?;
-    req.validate_selector()
-        .map_err(|e| ApiError::new(e.status, e.detail))?;
-    let data = dispatch(&state, "/v1/memory/delete", &req)
-        .await
-        .map_err(|e| ApiError::from_backend(&e))?;
-    Ok(Json(success_json(data)))
+    };
 }
 
-async fn stats_handler(
-    State(state): State<AppState>,
-    axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
-    raw: axum::body::Bytes,
-) -> Result<Json<Value>, ApiError> {
-    let mut val = parse_body(&raw)?;
-    let p = &ctx.principal;
-    if !ctx.is_service_key {
-        if p.workspace_id.is_none() {
-            return Err(ApiError::new(400, "Missing x-workspace-id"));
-        }
-        apply_gateway_scope(&mut val, p, &state, false, false)?;
-    } else {
-        scope_service_body(&mut val, p, &state, false, false)?;
-    }
-    let req: StatsRequest = parse_with_scope(val)?;
-    let data = dispatch(&state, "/v1/memory/stats", &req)
-        .await
-        .map_err(|e| ApiError::from_backend(&e))?;
-    Ok(Json(success_json(data)))
-}
-
-async fn rebuild_handler(
-    State(state): State<AppState>,
-    axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
-    raw: axum::body::Bytes,
-) -> Result<Json<Value>, ApiError> {
-    let mut val = parse_body(&raw)?;
-    let p = &ctx.principal;
-    if !ctx.is_service_key {
-        if p.workspace_id.is_none() {
-            return Err(ApiError::new(400, "Missing x-workspace-id"));
-        }
-        apply_gateway_scope(&mut val, p, &state, false, false)?;
-    } else {
-        scope_service_body(&mut val, p, &state, false, false)?;
-    }
-    let req: RebuildRequest = parse_with_scope(val)?;
-    let data = dispatch(&state, "/v1/memory/index/rebuild", &req)
-        .await
-        .map_err(|e| ApiError::from_backend(&e))?;
-    Ok(Json(success_json(data)))
-}
+simple_post_handler!(read_handler, "/v1/memory/read");
+simple_post_handler!(get_handler, "/v1/memory/get");
+simple_post_handler!(delete_handler, "/v1/memory/delete");
+simple_post_handler!(stats_handler, "/v1/memory/stats");
+simple_post_handler!(rebuild_handler, "/v1/memory/index/rebuild");
 
 async fn retrieve_handler(
     State(state): State<AppState>,
     axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
     raw: axum::body::Bytes,
-) -> Result<Json<Value>, ApiError> {
-    let mut val = parse_body(&raw)?;
-    let p = &ctx.principal;
+) -> Response {
+    match retrieve_impl(&state, &ctx, &raw).await {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn retrieve_impl(state: &AppState, ctx: &Ctx, raw: &[u8]) -> Result<Response, ApiError> {
+    let mut val = parse_body(raw)?;
+    let mut p = ctx.principal.clone();
     if !ctx.is_service_key {
-        if p.workspace_id.is_none() {
-            return Err(ApiError::new(400, "Missing x-workspace-id"));
-        }
-        // Restrict per-query user_id to caller for non-admin roles.
+        resolve_jwt_workspace_id(&mut val, &mut p, state, false)?;
         let is_admin = p.role.as_deref() == Some("admin");
         if let Some(arr) = val.get_mut("queries").and_then(|q| q.as_array_mut()) {
             for q in arr.iter_mut() {
                 if let Some(obj) = q.as_object_mut() {
-                    if !is_admin {
-                        let tier = obj.get("tier").and_then(|v| v.as_str()).unwrap_or("");
-                        if matches!(tier, "preferences" | "stm" | "wm") {
-                            obj.insert("user_id".into(), Value::String(p.sub.clone()));
-                        }
+                    if !is_admin && is_private_tier(obj.get("tier")) {
+                        obj.insert("user_id".into(), Value::String(p.sub.clone()));
                     }
                 }
             }
         }
-        apply_gateway_scope(&mut val, p, &state, false, false)?;
+        apply_gateway_scope(&mut val, &p, state, false)?;
     } else {
-        scope_service_body(&mut val, p, &state, false, false)?;
+        scope_service_body(&mut val, &p, state)?;
     }
-    let req: RetrieveRequest = parse_with_scope(val)?;
-    let data = match state.backend.as_backend().retrieve(req).await {
-        Ok(d) => d,
-        Err(e) => return Err(ApiError::from_backend(&e)),
-    };
-    let payload = serde_json::to_value(data)
-        .map_err(|e| ApiError::new(500, format!("serialize retrieve result: {e}")))?;
-    Ok(Json(success_json(payload)))
+    if let Some(q) = val.get("queries").and_then(Value::as_array) {
+        if q.is_empty() || q.len() > 16 {
+            return Err(ApiError::new(
+                422,
+                "queries must contain between 1 and 16 items",
+            ));
+        }
+    }
+    if let Some(tm) = val.get("timeout_ms").and_then(Value::as_u64) {
+        if tm == 0 || tm > 5000 {
+            return Err(ApiError::new(422, "timeout_ms must be between 1 and 5000"));
+        }
+    }
+    dispatch_value(state, "/v1/memory/retrieve", val).await
 }
 
 async fn status_handler(
     State(state): State<AppState>,
     axum::extract::Extension(_ctx): axum::extract::Extension<Ctx>,
-) -> Result<Json<Value>, ApiError> {
+) -> Response {
+    if let Some(GatewayUpstream::Http {
+        base_url,
+        service_key,
+        timeout,
+        ..
+    }) = &state.upstream
+    {
+        return forward_upstream_http(
+            &state,
+            base_url,
+            service_key.as_ref(),
+            *timeout,
+            axum::http::Method::GET,
+            "/v1/memory/status",
+            None,
+        )
+        .await
+        .map(upstream_pair_into_response)
+        .unwrap_or_else(IntoResponse::into_response);
+    }
     let profile = profile_of(&state);
     let caps = common_status_caps(&state);
     let mut data = match &state.backend {
@@ -1134,23 +2159,41 @@ async fn status_handler(
                 &caps,
             ),
         );
+        obj.entry("graph_enabled".to_string()).or_insert_with(|| {
+            Value::String(std::env::var("AGENT_MEMORY_GRAPH_ENABLED").unwrap_or_default())
+        });
     }
-    Ok(Json(success_json(data)))
+    Json(success_json(data)).into_response()
 }
 
 async fn context_handler(
     State(state): State<AppState>,
     axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
+    OriginalUri(uri): OriginalUri,
     raw: axum::body::Bytes,
-) -> Result<Json<Value>, ApiError> {
-    let mut val = parse_body(&raw)?;
-    let p = &ctx.principal;
+) -> Response {
+    match context_impl(&state, &ctx, &raw, uri.path()).await {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn context_impl(
+    state: &AppState,
+    ctx: &Ctx,
+    raw: &[u8],
+    incoming_path: &str,
+) -> Result<Response, ApiError> {
+    let mut val = parse_body(raw)?;
+    let mut p = ctx.principal.clone();
     if !ctx.is_service_key {
-        if p.workspace_id.is_none() {
-            return Err(ApiError::new(400, "Missing x-workspace-id"));
-        }
-        apply_gateway_scope(&mut val, p, &state, false, false)?;
-        let requested_uid = val.get("user_id").and_then(|v| v.as_str()).unwrap_or("");
+        resolve_jwt_workspace_id(&mut val, &mut p, state, false)?;
+        apply_gateway_scope(&mut val, &p, state, false)?;
+        let requested_uid = val
+            .get("user_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
         if !requested_uid.is_empty() && requested_uid != p.sub && p.role.as_deref() != Some("admin")
         {
             return Err(ApiError::new(403, "memory user scope denied"));
@@ -1159,18 +2202,96 @@ async fn context_handler(
             val["user_id"] = Value::String(p.sub.clone());
         }
     } else {
-        scope_service_body(&mut val, p, &state, false, false)?;
+        validate_pydantic_fields(
+            &val,
+            &["tenant_id", "workspace_id", "query"],
+            &[
+                ("query", false),
+                ("user_id", true),
+                ("conversation_id", true),
+                ("task_id", true),
+            ],
+            &[],
+        )?;
+        scope_service_body(&mut val, &p, state)?;
+        // C-05: context.rs STM lane hardcodes `user_id: None` and relies on
+        // `actor_user_id` to resolve the private owner. When a trusted service-key
+        // caller supplies `user_id` without explicit `actor_user_id`, bind the fan-out
+        // actor to `user_id` (preserving any explicit privileged role, else "user")
+        // so that user's preferences and STM are actually retrieved. When neither
+        // actor_user_id nor user_id is given on a non-privileged role, skip private
+        // lanes instead of failing the whole context call with 403.
+        let role_lower = val
+            .get("actor_role")
+            .and_then(Value::as_str)
+            .unwrap_or("user")
+            .trim()
+            .to_ascii_lowercase();
+        let is_privileged_role = matches!(role_lower.as_str(), "admin" | "service" | "system");
+        let actor_present = val
+            .get("actor_user_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        let requested_uid = val
+            .get("user_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if !actor_present {
+            if let Some(uid) = requested_uid {
+                val["actor_user_id"] = Value::String(uid);
+                if !is_privileged_role {
+                    val["actor_role"] = Value::String("user".into());
+                }
+            } else if !is_privileged_role {
+                val["include_stm"] = Value::Bool(false);
+                val["include_preferences"] = Value::Bool(false);
+            }
+        }
     }
-    let req: ContextRequest = parse_with_scope(val)?;
-    let result = if let Some(planner) = &state.context_planner {
-        state
+
+    if let Some(GatewayUpstream::Http {
+        base_url,
+        service_key,
+        timeout,
+        ..
+    }) = &state.upstream
+    {
+        // Preserve incoming path (`/v1/memory/context` vs `/v1/memory/build_context`).
+        let mut forward_body = val.clone();
+        if forward_body.get("query").is_none() {
+            forward_body["query"] = Value::String(String::new());
+        }
+        return forward_upstream_http(
+            state,
+            base_url,
+            service_key.as_ref(),
+            *timeout,
+            axum::http::Method::POST,
+            incoming_path,
+            Some(forward_body),
+        )
+        .await
+        .map(upstream_pair_into_response);
+    }
+
+    let req: ContextRequest =
+        serde_json::from_value(val.clone()).map_err(|e| ApiError::new(422, e.to_string()))?;
+    let result = match &state.context_planner {
+        Some(planner) => state
             .backend
             .build_context_with_planner(req, planner.as_ref())
             .await
-    } else {
-        state.backend.build_context(req).await
-    }
-    .map_err(|e| ApiError::from_backend(&e))?;
+            .map_err(|e| ApiError::from_backend(&e))?,
+        None => state
+            .backend
+            .build_context(req)
+            .await
+            .map_err(|e| ApiError::from_backend(&e))?,
+    };
     amf_metrics::METRICS.inc_counter("build_context_calls");
     Ok(Json(success_json(json!({
         "messages": result.messages,
@@ -1180,7 +2301,8 @@ async fn context_handler(
         "prompt_chars": result.prompt_chars,
         "degraded": result.degraded,
         "state": result.state,
-    }))))
+    })))
+    .into_response())
 }
 
 pub fn normalize_base_url(raw: &str) -> String {

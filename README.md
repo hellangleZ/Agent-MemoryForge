@@ -1067,9 +1067,37 @@ Expect placeholders in example files. Do not accept real credentials in source.
 Backend:
 
 ```bash
+# 1) Original Python codebase tests (run Python source under tests/ — 554 passing here does NOT test Rust binaries):
 python -m pytest tests/unit -q
 python -m pytest tests/integration -q
-python -m pytest -q
+python -m pytest tests -q
+```
+
+Rust binaries and crates (the Rust implementation):
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+# Workspace crates (does NOT include sdk-compat/* which are separate workspaces):
+cargo test --workspace --no-fail-fast
+
+# Standalone SDK / CLI crates under sdk-compat/ (each has its own [workspace] and Cargo.lock,
+# so adding them to root Cargo.toml `members` would cause a nested-workspace error — test explicitly):
+cargo test --manifest-path sdk-compat/amf-sdk/Cargo.toml --locked
+cargo test --manifest-path sdk-compat/amf-task-graph/Cargo.toml --locked
+cargo test --manifest-path sdk-compat/amf-portal-user/Cargo.toml --locked
+
+# Black-box Rust parity tests (spawns compiled Rust binaries, not Python app code):
+cargo build -p amf-server --bin amf -p amf-distill-worker --bin amf-distill-worker
+AMF_BIN="$PWD/target/debug/amf" \
+AMF_AMF_BIN="$PWD/target/debug/amf" \
+AMF_DISTILL_WORKER_BIN="$PWD/target/debug/amf-distill-worker" \
+python -m pytest -c /dev/null -o addopts="" -p no:cacheprovider -m "not live" parity-tests -q
+
+# Or run all gates in one script (adds fmt/clippy + Python original tests in a separate step):
+bash scripts/run_rust_parity_checks.sh
+
+# Python original `MemoryClient` smoke gate against a real spawned Rust `amf` (exits non-zero on any mismatch):
+python sdk-compat/python_client_smoke.py --no-build  # or with default build
 ```
 
 Portal:

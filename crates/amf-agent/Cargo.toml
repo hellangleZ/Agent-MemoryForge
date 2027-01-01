@@ -1,0 +1,28 @@
+[package]
+name = "amf-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+amf-contract = { path = "../amf-contract" }
+amf-distill = { path = "../amf-distill" }
+amf-memory-core = { path = "../amf-memory-core" }
+amf-store = { path = "../amf-store" }
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+futures.workspace = true
+once_cell.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tokio-stream = "0.1"
+tracing.workspace = true
+uuid.workspace = true

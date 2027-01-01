@@ -455,7 +455,11 @@ impl WorkspaceIndex {
                     })
                 })
                 .map_err(|e| e.to_string())?;
-            rows.flatten().collect()
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            out
         };
         let mut inner = self.inner.write();
         for row in rows_data {
@@ -471,19 +475,23 @@ impl WorkspaceIndex {
     }
 
     pub fn upsert_docs(&self, inputs: &[DocInput]) -> Result<(), String> {
+        // Commit to SQLite first; only publish to the in-memory index on success so a
+        // failed SQLite write never leaves memory diverging from persisted state.
+        {
+            let guard = self.sqlite.lock();
+            if let Some(conn) = guard.as_ref() {
+                let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                for input in inputs {
+                    self.upsert_sqlite(&tx, input)?;
+                }
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+        }
         {
             let mut inner = self.inner.write();
             for input in inputs {
                 insert_inner(&mut inner, input.clone());
             }
-        }
-        let guard = self.sqlite.lock();
-        if let Some(conn) = guard.as_ref() {
-            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-            for input in inputs {
-                self.upsert_sqlite(&tx, input)?;
-            }
-            tx.commit().map_err(|e| e.to_string())?;
         }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -512,15 +520,17 @@ impl WorkspaceIndex {
     }
 
     pub fn remove_by_path(&self, path: &str) -> Result<usize, String> {
+        {
+            let guard = self.sqlite.lock();
+            if let Some(conn) = guard.as_ref() {
+                conn.execute("DELETE FROM docs WHERE path = ?1", params![path])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         let removed = {
             let mut inner = self.inner.write();
             remove_path_inner(&mut inner, path)
         };
-        let guard = self.sqlite.lock();
-        if let Some(conn) = guard.as_ref() {
-            conn.execute("DELETE FROM docs WHERE path = ?1", params![path])
-                .map_err(|e| e.to_string())?;
-        }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.memory_gen
@@ -529,15 +539,17 @@ impl WorkspaceIndex {
     }
 
     pub fn delete_doc_key(&self, doc_key: &str) -> Result<bool, String> {
+        {
+            let guard = self.sqlite.lock();
+            if let Some(conn) = guard.as_ref() {
+                conn.execute("DELETE FROM docs WHERE doc_key = ?1", params![doc_key])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         let removed = {
             let mut inner = self.inner.write();
             remove_doc(&mut inner, doc_key).is_some()
         };
-        let guard = self.sqlite.lock();
-        if let Some(conn) = guard.as_ref() {
-            conn.execute("DELETE FROM docs WHERE doc_key = ?1", params![doc_key])
-                .map_err(|e| e.to_string())?;
-        }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.memory_gen
@@ -696,17 +708,19 @@ impl WorkspaceIndex {
 
     pub fn remove_all(&self) -> Result<(), String> {
         {
+            let guard = self.sqlite.lock();
+            if let Some(conn) = guard.as_ref() {
+                conn.execute("DELETE FROM docs", [])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        {
             let mut inner = self.inner.write();
             inner.docs.clear();
             inner.by_path.clear();
             inner.postings.clear();
             inner.tri_postings.clear();
             inner.total_len = 0.0;
-        }
-        let guard = self.sqlite.lock();
-        if let Some(conn) = guard.as_ref() {
-            conn.execute("DELETE FROM docs", [])
-                .map_err(|e| e.to_string())?;
         }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1138,7 +1152,9 @@ fn decode_vector_blob(bytes: &[u8]) -> Option<Vec<f32>> {
     }
     Some(
         bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect(),
     )
@@ -1171,6 +1187,54 @@ pub type SharedIndex = Arc<WorkspaceIndex>;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tier_visible_matches_python_hit_visibility_for_all_viewer_cases() {
+        let owner_meta: Map<String, Value> =
+            serde_json::from_value(json!({"user_id": "alice"})).unwrap();
+        let missing_meta: Map<String, Value> = Map::new();
+        let null_meta: Map<String, Value> =
+            serde_json::from_value(json!({"user_id": null})).unwrap();
+        let empty_meta: Map<String, Value> =
+            serde_json::from_value(json!({"user_id": "  "})).unwrap();
+        let bob_meta: Map<String, Value> =
+            serde_json::from_value(json!({"user_id": "bob"})).unwrap();
+
+        // Case 1: privileged viewer (`None`) sees all tiers including private.
+        for tier in ["preferences", "stm", "wm", "semantic", "graph"] {
+            assert!(tier_visible(tier, &owner_meta, None));
+            assert!(tier_visible(tier, &missing_meta, None));
+            assert!(tier_visible(tier, &null_meta, None));
+        }
+
+        // Case 2: non-privileged viewer `Some(Some("alice"))` sees non-private + own private.
+        let alice_viewer = Some(Some("alice"));
+        assert!(tier_visible("preferences", &owner_meta, alice_viewer));
+        assert!(tier_visible("stm", &owner_meta, alice_viewer));
+        assert!(tier_visible("wm", &owner_meta, alice_viewer));
+        assert!(tier_visible("semantic", &owner_meta, alice_viewer));
+        assert!(!tier_visible("preferences", &bob_meta, alice_viewer));
+        assert!(!tier_visible("stm", &missing_meta, alice_viewer));
+        assert!(!tier_visible("wm", &null_meta, alice_viewer));
+        assert!(!tier_visible("preferences", &empty_meta, alice_viewer));
+
+        // Case 3: anonymous non-privileged `Some(None)` sees non-private only.
+        // Private entries with missing/empty/null user_id must NEVER leak to anonymous viewers.
+        for private in ["preferences", "stm", "wm"] {
+            assert!(!tier_visible(private, &owner_meta, Some(None)));
+            assert!(!tier_visible(private, &missing_meta, Some(None)));
+            assert!(!tier_visible(private, &null_meta, Some(None)));
+            assert!(!tier_visible(private, &empty_meta, Some(None)));
+        }
+        for shared in ["semantic", "graph", "unknown"] {
+            assert!(tier_visible(shared, &owner_meta, Some(None)));
+            assert!(tier_visible(shared, &missing_meta, Some(None)));
+        }
+
+        // Case 2b: empty-string inner owner (`Some(Some(""))`) also hides private.
+        assert!(!tier_visible("preferences", &owner_meta, Some(Some(""))));
+        assert!(tier_visible("semantic", &owner_meta, Some(Some(""))));
+    }
 
     #[test]
     fn entry_format_roundtrip_preserves_metadata_and_lines() {
@@ -1276,5 +1340,67 @@ mod tests {
         );
         assert_eq!(vec_hits[0].entry_id.as_deref(), Some("b"));
         assert!(idx.fts5_match_count("Rust") >= 1);
+    }
+
+    #[test]
+    fn sqlite_failure_does_not_leave_memory_index_ahead_of_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = WorkspaceIndex::open(dir.path()).unwrap();
+        let doc = |k: &str, text: &str| DocInput {
+            doc_key: k.to_string(),
+            path: "memory/d.md".to_string(),
+            line: 1,
+            entry_id: Some(k.to_string()),
+            tier: Some("semantic".into()),
+            scope: Some("project".into()),
+            memory_kind: None,
+            created_at: None,
+            content: text.to_string(),
+            metadata: Map::new(),
+            vector: None,
+        };
+        idx.upsert_docs(&[doc("ok1", "alpha original")]).unwrap();
+        assert_eq!(idx.indexed_count(), 1);
+
+        // Inject a deterministic SQLite failure for doc_key='blocked'.
+        {
+            let conn = rusqlite::Connection::open(idx.sqlite_path()).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_blocked BEFORE INSERT ON docs WHEN NEW.doc_key = 'blocked' BEGIN SELECT RAISE(ABORT, 'simulated sqlite failure'); END;",
+            )
+            .unwrap();
+        }
+
+        let res = idx.upsert_docs(&[
+            doc("ok2", "beta should roll back with batch"),
+            doc("blocked", "gamma blocked by trigger"),
+        ]);
+        assert!(res.is_err(), "SQLite failure must propagate to caller");
+        assert_eq!(
+            idx.indexed_count(),
+            1,
+            "memory must not contain rolled-back rows"
+        );
+        idx.remove_all().unwrap();
+        assert_eq!(
+            idx.indexed_count(),
+            0,
+            "successful remove_all clears memory"
+        );
+
+        // Also remove_all must not clear memory if SQLite DELETE fails.
+        let idx2_dir = tempfile::tempdir().unwrap();
+        let idx2 = WorkspaceIndex::open(idx2_dir.path()).unwrap();
+        idx2.upsert_docs(&[doc("k1", "persisted one")]).unwrap();
+        {
+            let conn = rusqlite::Connection::open(idx2.sqlite_path()).unwrap();
+            conn.execute_batch("CREATE TRIGGER fail_del BEFORE DELETE ON docs BEGIN SELECT RAISE(ABORT, 'no delete'); END;").unwrap();
+        }
+        assert!(idx2.remove_all().is_err());
+        assert_eq!(
+            idx2.indexed_count(),
+            1,
+            "remove_all SQLite failure must not clear memory"
+        );
     }
 }

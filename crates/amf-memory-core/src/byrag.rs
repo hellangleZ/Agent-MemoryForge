@@ -31,14 +31,15 @@ impl ByragHttpBackend {
                 .pool_max_idle_per_host(64)
                 .timeout(Duration::from_secs(5))
                 .connect_timeout(Duration::from_millis(500))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| e.to_string())?,
             base_url,
-            std::env::var("AGENT_MEMORY_BYRAG_SERVICE_KEY")
-                .or_else(|_| std::env::var("AGENT_MEMORY_SERVICE_API_KEY"))
-                .or_else(|_| std::env::var("MEMORY_SERVICE_API_KEY"))
-                .ok()
-                .filter(|s| !s.trim().is_empty()),
+            amf_contract::first_non_empty_env(&[
+                "AGENT_MEMORY_BYRAG_SERVICE_KEY",
+                "AGENT_MEMORY_SERVICE_API_KEY",
+                "MEMORY_SERVICE_API_KEY",
+            ]),
             Duration::from_millis(
                 std::env::var("AGENT_MEMORY_BYRAG_TIMEOUT_MS")
                     .ok()

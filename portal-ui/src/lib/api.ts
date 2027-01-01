@@ -359,7 +359,12 @@ export async function memoryGet(params: {
 
 // Memory APIs
 export async function getMemory(type: string, params: Record<string, unknown>) {
-  return postJson('/v1/memory/retrieve', { memory_type: type, params });
+  const kind = params.kind === 'read' || type === 'read' ? 'read' : 'search';
+  const query: Record<string, unknown> = { ...params, name: type, kind };
+  delete query.tier;
+  return postJson('/v1/memory/retrieve', {
+    queries: [{ tier: type, ...query }],
+  });
 }
 
 export async function getMemoryStats() {
@@ -373,7 +378,7 @@ export async function rebuildMemoryIndex(params?: { memory_url?: string }) {
 }
 
 export async function storeMemory(type: string, params: Record<string, unknown>) {
-  return postJson('/v1/memory/store', { memory_type: type, params });
+  return postJson('/v1/memory/write', { tier: type, ...params });
 }
 
 // Tool & Agent Discovery
@@ -412,7 +417,7 @@ export async function createAgent(agent: {
 }
 
 export async function deleteAgent(agentId: string) {
-  return deleteJson(`/portal/v1/agents/${agentId}`);
+  return deleteJson(`/portal/v1/agents/${encodeURIComponent(agentId)}`);
 }
 
 // ============ Admin Workspace Management APIs ============
@@ -424,24 +429,24 @@ export async function getWorkspaces(): Promise<WorkspacesResponse> {
 
 // GET /portal/v1/workspaces/{id} - 获取工作区详情
 export async function getWorkspaceById(workspaceId: string): Promise<WorkspaceDetail> {
-  return getJson<WorkspaceDetail>(`/portal/v1/workspaces/${workspaceId}`, getHeaders());
+  return getJson<WorkspaceDetail>(`/portal/v1/workspaces/${encodeURIComponent(workspaceId)}`, getHeaders());
 }
 
 // DELETE /portal/v1/workspaces/{id} - 删除工作区
 export async function deleteWorkspace(workspaceId: string): Promise<{ success: boolean }> {
-  return deleteJson<{ success: boolean }>(`/portal/v1/workspaces/${workspaceId}`, getHeaders());
+  return deleteJson<{ success: boolean }>(`/portal/v1/workspaces/${encodeURIComponent(workspaceId)}`, getHeaders());
 }
 
 export async function getWorkspaceMembers(workspaceId: string): Promise<{ members: WorkspaceMember[] }> {
-  return getJson<{ members: WorkspaceMember[] }>(`/portal/v1/workspaces/${workspaceId}/members`, getHeaders());
+  return getJson<{ members: WorkspaceMember[] }>(`/portal/v1/workspaces/${encodeURIComponent(workspaceId)}/members`, getHeaders());
 }
 
 export async function addWorkspaceMember(workspaceId: string, member: { user_id: string; role: string }) {
-  return postJson(`/portal/v1/workspaces/${workspaceId}/members`, member);
+  return postJson(`/portal/v1/workspaces/${encodeURIComponent(workspaceId)}/members`, member);
 }
 
 export async function deleteWorkspaceMember(workspaceId: string, userId: string) {
-  return deleteJson(`/portal/v1/workspaces/${workspaceId}/members/${userId}`, getHeaders());
+  return deleteJson(`/portal/v1/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(userId)}`, getHeaders());
 }
 
 // ============ Admin Runs APIs ============
@@ -453,13 +458,22 @@ export async function getRuns(params?: {
   agent?: string;
   status?: string;
 }): Promise<RunsResponse> {
-  const query = params ? '?' + new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])).toString() : '';
+  const search = new URLSearchParams();
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null) {
+        search.set(k, String(v));
+      }
+    }
+  }
+  const qs = search.toString();
+  const query = qs ? `?${qs}` : '';
   return getJson<RunsResponse>(`/v1/runs${query}`, getHeaders());
 }
 
 // GET /v1/runs/{trace_id} - 获取运行详情
 export async function getRunByTraceId(traceId: string): Promise<RunDetail> {
-  return getJson<RunDetail>(`/v1/runs/${traceId}`, getHeaders());
+  return getJson<RunDetail>(`/v1/runs/${encodeURIComponent(traceId)}`, getHeaders());
 }
 
 // ============ Admin User Management APIs ============

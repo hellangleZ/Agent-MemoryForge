@@ -844,6 +844,13 @@ async fn stdio_memory_delete_entry_id_only_against_simple_gateway() {
         request_timeout: Duration::from_secs(5),
         max_body_bytes: 4 * 1024 * 1024,
         max_concurrency: 16,
+        gateway_parity: amf_api::GatewayParityConfig {
+            enable_portal: false,
+            enable_chat: false,
+            enable_full_chain: false,
+            enable_portal_shell: false,
+            runtime_dir: None,
+        },
     };
     let state =
         amf_api::AppState::new(amf_memory_core::MemoryBackendHandle::Local(backend), config);

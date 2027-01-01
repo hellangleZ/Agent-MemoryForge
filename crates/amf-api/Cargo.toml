@@ -5,10 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+amf-agent = { path = "../amf-agent" }
+amf-chat-http = { path = "../amf-chat-http" }
 amf-clients = { path = "../amf-clients" }
 amf-contract = { path = "../amf-contract" }
+amf-distill = { path = "../amf-distill" }
+amf-fullchain = { path = "../amf-fullchain" }
 amf-memory-core = { path = "../amf-memory-core" }
 amf-metrics = { path = "../amf-metrics" }
+amf-ops = { path = "../amf-ops" }
+amf-portal = { path = "../amf-portal" }
+amf-store = { path = "../amf-store" }
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
