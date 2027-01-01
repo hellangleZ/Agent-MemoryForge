@@ -4,6 +4,7 @@ use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::error::{StoreError, StoreResult};
 
@@ -206,7 +207,7 @@ pub fn estimate_tokens_value(messages: &[serde_json::Value]) -> i64 {
 }
 
 pub struct SqliteUsageStore {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
 }
 
 impl SqliteUsageStore {
@@ -252,7 +253,7 @@ impl SqliteUsageStore {
             "#,
         )?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
         })
     }
 
@@ -270,6 +271,20 @@ fn quota_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QuotaRecord> {
         enabled: row.get::<_, i64>(4)? != 0,
         updated_at: row.get(5)?,
     })
+}
+
+async fn run_sqlite<T, F>(conn: &Arc<Mutex<Connection>>, f: F) -> StoreResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
+{
+    let conn = Arc::clone(conn);
+    tokio::task::spawn_blocking(move || {
+        let guard = conn.lock();
+        f(&guard)
+    })
+    .await
+    .map_err(|e| StoreError::Backend(format!("usage sqlite task join failed: {e}")))?
 }
 
 #[async_trait]
@@ -310,26 +325,30 @@ impl UsageStore for SqliteUsageStore {
             },
             trace_id: trace_id.map(str::to_string),
         };
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO usage_events(id, ts_s, month, tenant_id, workspace_id, user_id, agent_id, model, input_tokens, output_tokens, total_tokens, status, trace_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![
-                event.id,
-                event.ts_s,
-                event.month,
-                event.tenant_id,
-                event.workspace_id,
-                event.user_id,
-                event.agent_id,
-                event.model,
-                event.input_tokens,
-                event.output_tokens,
-                event.total_tokens,
-                event.status,
-                event.trace_id
-            ],
-        )?;
-        Ok(event)
+        let conn = self.conn.clone();
+        let ev = event.clone();
+        run_sqlite(&conn, move |c| {
+            c.execute(
+                "INSERT INTO usage_events(id, ts_s, month, tenant_id, workspace_id, user_id, agent_id, model, input_tokens, output_tokens, total_tokens, status, trace_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![
+                    ev.id,
+                    ev.ts_s,
+                    ev.month,
+                    ev.tenant_id,
+                    ev.workspace_id,
+                    ev.user_id,
+                    ev.agent_id,
+                    ev.model,
+                    ev.input_tokens,
+                    ev.output_tokens,
+                    ev.total_tokens,
+                    ev.status,
+                    ev.trace_id
+                ],
+            )?;
+            Ok(event)
+        })
+        .await
     }
 
     async fn set_quota(
@@ -348,19 +367,23 @@ impl UsageStore for SqliteUsageStore {
             enabled,
             updated_at: chrono::Utc::now().timestamp(),
         };
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO usage_quotas(tenant_id, workspace_id, user_id, monthly_token_quota, enabled, updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(tenant_id, workspace_id, user_id) DO UPDATE SET monthly_token_quota=excluded.monthly_token_quota, enabled=excluded.enabled, updated_at=excluded.updated_at",
-            params![
-                rec.tenant_id,
-                rec.workspace_id,
-                rec.user_id,
-                rec.monthly_token_quota,
-                if rec.enabled { 1 } else { 0 },
-                rec.updated_at
-            ],
-        )?;
-        Ok(rec)
+        let conn = self.conn.clone();
+        let rec_db = rec.clone();
+        run_sqlite(&conn, move |c| {
+            c.execute(
+                "INSERT INTO usage_quotas(tenant_id, workspace_id, user_id, monthly_token_quota, enabled, updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(tenant_id, workspace_id, user_id) DO UPDATE SET monthly_token_quota=excluded.monthly_token_quota, enabled=excluded.enabled, updated_at=excluded.updated_at",
+                params![
+                    rec_db.tenant_id,
+                    rec_db.workspace_id,
+                    rec_db.user_id,
+                    rec_db.monthly_token_quota,
+                    if rec_db.enabled { 1 } else { 0 },
+                    rec_db.updated_at
+                ],
+            )?;
+            Ok(rec)
+        })
+        .await
     }
 
     async fn get_quota(
@@ -369,14 +392,20 @@ impl UsageStore for SqliteUsageStore {
         workspace_id: &str,
         user_id: &str,
     ) -> StoreResult<Option<QuotaRecord>> {
-        let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT tenant_id, workspace_id, user_id, monthly_token_quota, enabled, updated_at FROM usage_quotas WHERE tenant_id=? AND workspace_id=? AND user_id=?",
-            params![tenant_id, workspace_id, user_id],
-            quota_from_row,
-        )
-        .optional()
-        .map_err(StoreError::from)
+        let conn = self.conn.clone();
+        let t = tenant_id.to_string();
+        let w = workspace_id.to_string();
+        let u = user_id.to_string();
+        run_sqlite(&conn, move |c| {
+            c.query_row(
+                "SELECT tenant_id, workspace_id, user_id, monthly_token_quota, enabled, updated_at FROM usage_quotas WHERE tenant_id=? AND workspace_id=? AND user_id=?",
+                params![t, w, u],
+                quota_from_row,
+            )
+            .optional()
+            .map_err(StoreError::from)
+        })
+        .await
     }
 
     async fn list_quotas(
@@ -388,7 +417,8 @@ impl UsageStore for SqliteUsageStore {
         let mut sql = String::from(
             "SELECT tenant_id, workspace_id, user_id, monthly_token_quota, enabled, updated_at FROM usage_quotas WHERE tenant_id=?",
         );
-        let mut args: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(tenant_id.to_string())];
+        let mut args: Vec<Box<dyn rusqlite::types::ToSql + Send>> =
+            vec![Box::new(tenant_id.to_string())];
         if let Some(w) = workspace_id.filter(|s| !s.is_empty()) {
             sql.push_str(" AND workspace_id=?");
             args.push(Box::new(w.to_string()));
@@ -398,23 +428,31 @@ impl UsageStore for SqliteUsageStore {
             args.push(Box::new(u.to_string()));
         }
         sql.push_str(" ORDER BY workspace_id ASC, user_id ASC");
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(&sql)?;
-        let refs: Vec<&dyn rusqlite::types::ToSql> = args
-            .iter()
-            .map(|b| b.as_ref() as &dyn rusqlite::types::ToSql)
-            .collect();
-        let rows = stmt.query_map(refs.as_slice(), quota_from_row)?;
-        Ok(rows.filter_map(Result::ok).collect())
+        let conn = self.conn.clone();
+        run_sqlite(&conn, move |c| {
+            let mut stmt = c.prepare(&sql)?;
+            let refs: Vec<&dyn rusqlite::types::ToSql> = args
+                .iter()
+                .map(|b| b.as_ref() as &dyn rusqlite::types::ToSql)
+                .collect();
+            let rows = stmt.query_map(refs.as_slice(), quota_from_row)?;
+            Ok(rows.filter_map(Result::ok).collect())
+        })
+        .await
     }
 
     async fn delete_quotas_for_user(&self, tenant_id: &str, user_id: &str) -> StoreResult<u64> {
-        let conn = self.conn.lock();
-        let n = conn.execute(
-            "DELETE FROM usage_quotas WHERE tenant_id=? AND user_id=?",
-            params![tenant_id, user_id],
-        )?;
-        Ok(n as u64)
+        let conn = self.conn.clone();
+        let t = tenant_id.to_string();
+        let u = user_id.to_string();
+        run_sqlite(&conn, move |c| {
+            let n = c.execute(
+                "DELETE FROM usage_quotas WHERE tenant_id=? AND user_id=?",
+                params![t, u],
+            )?;
+            Ok(n as u64)
+        })
+        .await
     }
 
     async fn get_month_usage(
@@ -425,13 +463,19 @@ impl UsageStore for SqliteUsageStore {
         month: Option<&str>,
     ) -> StoreResult<i64> {
         let m = normalize_month(month)?;
-        let conn = self.conn.lock();
-        let total: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(total_tokens), 0) FROM usage_events WHERE tenant_id=? AND workspace_id=? AND user_id=? AND month=?",
-            params![tenant_id, workspace_id, user_id, m],
-            |r| r.get(0),
-        )?;
-        Ok(total)
+        let conn = self.conn.clone();
+        let t = tenant_id.to_string();
+        let w = workspace_id.to_string();
+        let u = user_id.to_string();
+        run_sqlite(&conn, move |c| {
+            let total: i64 = c.query_row(
+                "SELECT COALESCE(SUM(total_tokens), 0) FROM usage_events WHERE tenant_id=? AND workspace_id=? AND user_id=? AND month=?",
+                params![t, w, u, m],
+                |r| r.get(0),
+            )?;
+            Ok(total)
+        })
+        .await
     }
 
     async fn check_quota(
@@ -443,34 +487,65 @@ impl UsageStore for SqliteUsageStore {
         month: Option<&str>,
     ) -> StoreResult<QuotaDecision> {
         let m = normalize_month(month)?;
-        let quota = self.get_quota(tenant_id, workspace_id, user_id).await?;
-        let used = self
-            .get_month_usage(tenant_id, workspace_id, user_id, Some(&m))
-            .await?;
+        let conn = self.conn.clone();
+        let t = tenant_id.to_string();
+        let w = workspace_id.to_string();
+        let u = user_id.to_string();
+        let m_for_db = m.clone();
+        // Single SQL statement (one SQLite snapshot) executed while holding the store's
+        // connection mutex inside `spawn_blocking`:
+        // - `quota` and `used` always come from the same consistent database snapshot
+        // - concurrent `check_quota` / `record_usage` calls on this store cannot interleave
+        //   between the quota read and the usage sum
+        // - side-effect free: no phantom usage rows are inserted (`record_usage` remains
+        //   the sole writer of consumption)
+        // - no lock is ever held across an `.await` point
+        let (quota, used): (Option<(i64, bool)>, i64) = run_sqlite(&conn, move |c| {
+            c.query_row(
+                "SELECT q.monthly_token_quota, q.enabled, \
+                        COALESCE((SELECT SUM(e.total_tokens) FROM usage_events e \
+                                  WHERE e.tenant_id=?1 AND e.workspace_id=?2 AND e.user_id=?3 AND e.month=?4), 0) AS used_tokens \
+                 FROM (SELECT 1) AS anchor \
+                 LEFT JOIN usage_quotas q ON q.tenant_id=?1 AND q.workspace_id=?2 AND q.user_id=?3",
+                params![t, w, u, m_for_db],
+                |row| {
+                    let quota_limit: Option<i64> = row.get(0)?;
+                    let enabled: Option<i64> = row.get(1)?;
+                    let used_tokens: i64 = row.get(2)?;
+                    let q = match (quota_limit, enabled) {
+                        (Some(limit), Some(flag)) => Some((limit, flag != 0)),
+                        _ => None,
+                    };
+                    Ok((q, used_tokens))
+                },
+            )
+            .map_err(StoreError::from)
+        })
+        .await?;
         let estimate = estimated_tokens.max(0);
         let quota = match quota {
-            Some(q) if q.enabled => q,
+            Some((limit, true)) => limit,
             other => {
                 return Ok(QuotaDecision {
                     allowed: true,
                     blocked: false,
                     used_tokens: used,
                     estimated_tokens: estimate,
-                    monthly_token_quota: other.map(|q| q.monthly_token_quota),
+                    monthly_token_quota: other.map(|(limit, _)| limit),
                     remaining_tokens: None,
                     quota_enabled: false,
                     month: m,
                 })
             }
         };
-        let remaining = (quota.monthly_token_quota - used).max(0);
-        let blocked = used >= quota.monthly_token_quota || estimate > remaining;
+        let remaining = (quota - used).max(0);
+        let blocked = used >= quota || estimate > remaining;
         Ok(QuotaDecision {
             allowed: !blocked,
             blocked,
             used_tokens: used,
             estimated_tokens: estimate,
-            monthly_token_quota: Some(quota.monthly_token_quota),
+            monthly_token_quota: Some(quota),
             remaining_tokens: Some(remaining),
             quota_enabled: true,
             month: m,
@@ -479,43 +554,46 @@ impl UsageStore for SqliteUsageStore {
 
     async fn list_usage_summary(&self, query: &UsageQuery) -> StoreResult<Vec<UsageSummary>> {
         let m = normalize_month(query.month.as_deref())?;
-        let mut by_key: std::collections::BTreeMap<(String, String), (i64, i64, i64, i64)> =
-            std::collections::BTreeMap::new();
-        {
-            let mut sql = String::from(
+        let mut sql = String::from(
                 "SELECT workspace_id, user_id, COUNT(*) AS request_count, COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(total_tokens), 0) FROM usage_events WHERE tenant_id=? AND month=?",
             );
-            let mut args: Vec<Box<dyn rusqlite::types::ToSql + Send>> =
-                vec![Box::new(query.tenant_id.clone()), Box::new(m.clone())];
-            if let Some(w) = query.workspace_id.as_deref().filter(|s| !s.is_empty()) {
-                sql.push_str(" AND workspace_id=?");
-                args.push(Box::new(w.to_string()));
-            }
-            if let Some(u) = query.user_id.as_deref().filter(|s| !s.is_empty()) {
-                sql.push_str(" AND user_id=?");
-                args.push(Box::new(u.to_string()));
-            }
-            sql.push_str(" GROUP BY tenant_id, workspace_id, user_id, month");
-            let conn = self.conn.lock();
-            let mut stmt = conn.prepare(&sql)?;
-            let refs: Vec<&dyn rusqlite::types::ToSql> = args
-                .iter()
-                .map(|b| b.as_ref() as &dyn rusqlite::types::ToSql)
-                .collect();
-            let mapped = stmt.query_map(refs.as_slice(), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            })?;
-            for row in mapped.flatten() {
-                by_key.insert((row.0.clone(), row.1.clone()), (row.2, row.3, row.4, row.5));
-            }
+        let mut args: Vec<Box<dyn rusqlite::types::ToSql + Send>> =
+            vec![Box::new(query.tenant_id.clone()), Box::new(m.clone())];
+        if let Some(w) = query.workspace_id.as_deref().filter(|s| !s.is_empty()) {
+            sql.push_str(" AND workspace_id=?");
+            args.push(Box::new(w.to_string()));
         }
+        if let Some(u) = query.user_id.as_deref().filter(|s| !s.is_empty()) {
+            sql.push_str(" AND user_id=?");
+            args.push(Box::new(u.to_string()));
+        }
+        sql.push_str(" GROUP BY tenant_id, workspace_id, user_id, month");
+        let conn = self.conn.clone();
+        let mut by_key: std::collections::BTreeMap<(String, String), (i64, i64, i64, i64)> =
+            run_sqlite(&conn, move |c| {
+                let mut by_key: std::collections::BTreeMap<(String, String), (i64, i64, i64, i64)> =
+                    std::collections::BTreeMap::new();
+                let mut stmt = c.prepare(&sql)?;
+                let refs: Vec<&dyn rusqlite::types::ToSql> = args
+                    .iter()
+                    .map(|b| b.as_ref() as &dyn rusqlite::types::ToSql)
+                    .collect();
+                let mapped = stmt.query_map(refs.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })?;
+                for row in mapped.flatten() {
+                    by_key.insert((row.0.clone(), row.1.clone()), (row.2, row.3, row.4, row.5));
+                }
+                Ok(by_key)
+            })
+            .await?;
         // Python includes configured quotas even when no usage was recorded in the month.
         let quotas = self
             .list_quotas(

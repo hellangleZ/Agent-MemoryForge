@@ -13,32 +13,52 @@ pub struct QdrantClient {
     pub base_url: String,
     pub collection: String,
     api_key: Option<String>,
+    base_path: String,
 }
 
 impl QdrantClient {
+    /// Build a client from environment variables.
+    ///
+    /// `QDRANT_BASE_URL` (preferred) or `QDRANT_URL` is used verbatim as the REST root
+    /// (`{base}/collections/<collection>/...`), so a standard Qdrant at
+    /// `http://127.0.0.1:6333` works out of the box. If your deployment sits behind an
+    /// `/qdrant` reverse-proxy prefix, include `/qdrant` in `QDRANT_BASE_URL` or set
+    /// `QDRANT_USE_PROXY_SUBPATH=1`.
     pub fn from_env(client: Client) -> Self {
-        let base = std::env::var("QDRANT_BASE_URL")
-            .or_else(|_| std::env::var("QDRANT_URL"))
-            .unwrap_or_else(|_| "http://127.0.0.1:6333".into());
+        let base = non_empty_env("QDRANT_BASE_URL")
+            .or_else(|| non_empty_env("QDRANT_URL"))
+            .unwrap_or_else(|| "http://127.0.0.1:6333".into());
+        let proxy_subpath = std::env::var("QDRANT_USE_PROXY_SUBPATH")
+            .ok()
+            .map(|v| {
+                let v = v.trim();
+                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+            })
+            .unwrap_or(false);
         Self {
             client,
             base_url: base.trim_end_matches('/').to_string(),
-            collection: std::env::var("QDRANT_COLLECTION")
-                .unwrap_or_else(|_| "byrag_amf_memory".into()),
-            api_key: std::env::var("QDRANT_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty()),
+            collection: non_empty_env("QDRANT_COLLECTION")
+                .unwrap_or_else(|| "byrag_amf_memory".into()),
+            api_key: non_empty_env("QDRANT_API_KEY"),
+            base_path: if proxy_subpath {
+                "/qdrant".into()
+            } else {
+                String::new()
+            },
         }
     }
 
     fn url(&self, path: &str) -> String {
-        let b = &self.base_url;
-        let b = if b.ends_with("/qdrant") {
-            b.clone()
+        let b = self.base_url.trim_end_matches('/');
+        let prefix = self.base_path.trim_end_matches('/');
+        // Avoid double-appending when `base_url` itself already ends with `/qdrant`.
+        let effective = if prefix.is_empty() || b.ends_with(prefix) {
+            b.to_string()
         } else {
-            format!("{b}/qdrant")
+            format!("{b}{prefix}")
         };
-        format!("{b}/collections/{}{}", self.collection, path)
+        format!("{effective}/collections/{}{}", self.collection, path)
     }
 
     fn req(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
@@ -119,10 +139,35 @@ impl QdrantClient {
         }
         Ok(())
     }
-}
 
-impl QdrantClient {
+    /// Construct a client for the legacy A102 gateway layout: appends `/qdrant` to a
+    /// bare origin (kept for backwards compatibility with existing `with_url` callers
+    /// and A102 proxy mocks). Use [`QdrantClient::with_base_url`] or
+    /// [`QdrantClient::from_env`] for standard Qdrant REST paths (`/collections/...`).
     pub fn with_url(
+        client: Client,
+        base_url: String,
+        collection: String,
+        api_key: Option<String>,
+    ) -> Self {
+        let clean_base = base_url.trim_end_matches('/').to_string();
+        let base_path = if clean_base.ends_with("/qdrant") {
+            String::new()
+        } else {
+            "/qdrant".to_string()
+        };
+        Self {
+            client,
+            base_url: clean_base,
+            collection,
+            api_key,
+            base_path,
+        }
+    }
+
+    /// Construct a client using standard Qdrant REST paths (`{base_url}/collections/...`)
+    /// without any `/qdrant` reverse-proxy prefix.
+    pub fn with_base_url(
         client: Client,
         base_url: String,
         collection: String,
@@ -133,6 +178,25 @@ impl QdrantClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             collection,
             api_key,
+            base_path: String::new(),
         }
     }
+
+    /// Override the reverse-proxy path prefix (e.g. `"/qdrant"` or `""`).
+    pub fn with_base_path(mut self, subpath: &str) -> Self {
+        let trimmed = subpath.trim();
+        self.base_path = if trimmed.is_empty() || trimmed == "/" {
+            String::new()
+        } else {
+            format!("/{}", trimmed.trim_matches('/'))
+        };
+        self
+    }
+}
+
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
