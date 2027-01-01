@@ -843,7 +843,10 @@ def test_rust_worker_writes_all_four_tiers_to_original_python_memory_service(tmp
     import os
     import sys as _sys
 
-    src_root = os.environ.get("AMF_PYTHON_SRC_ROOT", "/tmp/amf-src-d5519-0")
+    default_src_root = str(Path(__file__).resolve().parents[1])
+    src_root = os.environ.get("AMF_PYTHON_SRC_ROOT") or (
+        default_src_root if (Path(default_src_root) / "agent_memory_service" / "app.py").is_file() else "/tmp/amf-src-d5519-0"
+    )
     if not (Path(src_root) / "agent_memory_service" / "app.py").is_file():
         pytest.skip(f"original Python source not found at {src_root}")
     py_exe = os.environ.get("AMF_PYTHON_EXE", _sys.executable)

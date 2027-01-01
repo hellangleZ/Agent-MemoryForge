@@ -13,7 +13,24 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
-const PYTHON_BIN: &str = "/Users/chilikevin/miniconda3/bin/python";
+fn python_bin() -> String {
+    if let Ok(p) = std::env::var("PYTHON_BIN") {
+        if !p.trim().is_empty() {
+            return p;
+        }
+    }
+    ["python3", "python"]
+        .into_iter()
+        .find(|c| {
+            Command::new(c)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        })
+        .unwrap_or("python3")
+        .to_string()
+}
 const CRATE_DIR: &str = env!("CARGO_MANIFEST_DIR");
 
 fn repo_root() -> PathBuf {
@@ -51,10 +68,7 @@ fn run_bin(
 }
 
 fn verify_via_python(db_path: &FsPath, username: &str, password: &str) -> Value {
-    assert!(
-        FsPath::new(PYTHON_BIN).exists(),
-        "expected Python 3.12 interpreter at {PYTHON_BIN}"
-    );
+    let py_bin = python_bin();
     let code = r#"
 import importlib.util, json, sys
 from pathlib import Path
@@ -76,9 +90,10 @@ if rec is not None:
 print(json.dumps(out))
 "#;
     let auth_file = repo_root().join("agent_runtime/product/auth_store.py");
-    let out = Command::new(PYTHON_BIN)
+    let out = Command::new(&py_bin)
         .arg("-c")
         .arg(code)
+        .env("PYTHONPATH", repo_root())
         .arg(&auth_file)
         .arg(db_path)
         .arg(username)
@@ -300,9 +315,10 @@ store = mod.SQLiteAuthStore(db_path=sys.argv[2])
 store.create_user(username="pyuser", password="pypassword123", tenant_id="t_py", role="user")
 "#;
     let auth_file = repo_root().join("agent_runtime/product/auth_store.py");
-    let st = Command::new(PYTHON_BIN)
+    let st = Command::new(python_bin())
         .arg("-c")
         .arg(code)
+        .env("PYTHONPATH", repo_root())
         .arg(&auth_file)
         .arg(&db)
         .status()
