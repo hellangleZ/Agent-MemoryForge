@@ -50,11 +50,10 @@ test.describe('Workspace Home', () => {
         contentType: 'application/json',
         body: JSON.stringify({
           data: {
-            preferences: { count: 1, size_bytes: 1 },
-            semantic: { count: 1, size_bytes: 1 },
             stm: { count: 1, size_bytes: 1 },
-            ltm: { count: 2, size_bytes: 2 },
-            entries: 3,
+            wm: { count: 1, size_bytes: 1 },
+            ltm: { count: 1, size_bytes: 1 },
+            knowledge_graph: { nodes: 0, edges: 0, size_bytes: 0 },
             file_first: { index: { stale: false, mtime_s: 1700000000 } },
           },
         }),

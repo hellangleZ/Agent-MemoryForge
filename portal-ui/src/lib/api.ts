@@ -703,13 +703,10 @@ export interface MemorySearchResult {
 }
 
 export interface MemoryStats {
-  // Three canonical memory tiers only (preferences, semantic, stm).
-  // `ltm` is the preferences + semantic rollup; legacy `wm` / `knowledge_graph` are gone.
-  preferences: { count: number; size_bytes: number };
-  semantic: { count: number; size_bytes: number };
   stm: { count: number; size_bytes: number };
+  wm: { count: number; size_bytes: number };
   ltm: { count: number; size_bytes: number };
-  entries?: number;
+  knowledge_graph: { nodes: number; edges: number; size_bytes: number };
   file_first?: {
     index?: {
       mtime_s?: number;

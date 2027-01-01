@@ -37,11 +37,10 @@ test.describe('Memory', () => {
         contentType: 'application/json',
         body: JSON.stringify({
           data: {
-            preferences: { count: 5, size_bytes: 2048 },
-            semantic: { count: 1200, size_bytes: 1048576 },
             stm: { count: 150, size_bytes: 51200 },
-            ltm: { count: 1205, size_bytes: 1050624 },
-            entries: 1355,
+            wm: { count: 5, size_bytes: 2048 },
+            ltm: { count: 1200, size_bytes: 1048576 },
+            knowledge_graph: { nodes: 250, edges: 500, size_bytes: 524288 },
             file_first: { index: { stale: false, mtime_s: 1700000000 } },
           },
         }),
@@ -73,7 +72,7 @@ test.describe('Memory', () => {
 
     // Look for memory stat cards or displays
     const statElements = page.locator(
-      'text=/Short-?term|Preferences|Long-?term|Semantic/i'
+      'text=/Short-?term|Working|Long-?term|Knowledge/i'
     );
 
     const count = await statElements.count();
@@ -112,7 +111,7 @@ test.describe('Memory', () => {
   });
 
 
-  test('uses semantic tier when searching semantic memory', async ({ page }) => {
+  test('uses graph tier when searching knowledge graph', async ({ page }) => {
     let searchPayload: any = null;
 
     await page.route('**/v1/memory/search', async (route) => {
@@ -125,10 +124,10 @@ test.describe('Memory', () => {
           data: {
             hits: [
               {
-                entry_id: 'semantic_1',
-                tier: 'semantic',
-                snippet: 'semantic hit',
-                metadata: { memory_kind: 'semantic_fact' },
+                entry_id: 'graph_1',
+                tier: 'graph',
+                snippet: 'graph hit',
+                metadata: { memory_kind: 'kg_relation' },
               },
             ],
           },
@@ -138,21 +137,11 @@ test.describe('Memory', () => {
 
     await page.goto('/admin/memory');
     await page.getByPlaceholder('Search memories...').fill('FAKE_MEMORY_BULK_ZBY_20260613');
-    await page.getByLabel('Memory tier').selectOption('semantic');
+    await page.getByLabel('Memory tier').selectOption('kg');
     await page.getByRole('button', { name: /^Search$/i }).click();
 
-    await expect.poll(() => searchPayload?.tiers).toEqual(['semantic']);
-    await expect(page.locator('text=/semantic hit/i')).toBeVisible();
-  });
-
-  test('memory tier dropdown only offers the three canonical tiers (preferences, semantic, stm)', async ({ page }) => {
-    await page.goto('/admin/memory');
-    const options = await page.getByLabel('Memory tier').locator('option').evaluateAll(
-      (nodes) => nodes.map((n) => (n as HTMLOptionElement).value)
-    );
-    expect(options).not.toContain('wm');
-    expect(options).not.toContain('kg');
-    expect(options).toEqual(expect.arrayContaining(['preferences', 'semantic', 'stm']));
+    await expect.poll(() => searchPayload?.tiers).toEqual(['graph']);
+    await expect(page.locator('text=/graph hit/i')).toBeVisible();
   });
 
 });
