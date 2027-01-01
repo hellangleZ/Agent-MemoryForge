@@ -163,6 +163,9 @@ pub struct WriteRequest {
     pub actor_user_id: Option<String>,
     #[serde(default)]
     pub actor_role: Option<String>,
+    /// Catch-all for additional JSON keys (preserved verbatim on outbound serialization).
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +201,9 @@ pub struct SearchRequest {
     pub actor_user_id: Option<String>,
     #[serde(default)]
     pub actor_role: Option<String>,
+    /// Catch-all for additional JSON keys (preserved verbatim on outbound serialization).
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -255,6 +261,9 @@ pub struct ReadRequest {
     pub actor_user_id: Option<String>,
     #[serde(default)]
     pub actor_role: Option<String>,
+    /// Catch-all for additional JSON keys (preserved verbatim on outbound serialization).
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -385,6 +394,9 @@ pub struct ContextRequest {
     pub actor_user_id: Option<String>,
     #[serde(default)]
     pub actor_role: Option<String>,
+    /// Catch-all for additional JSON keys (preserved verbatim on outbound serialization).
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
 
@@ -406,6 +418,7 @@ impl Default for SearchRequest {
             relation: None,
             actor_user_id: None,
             actor_role: None,
+            extra: Map::new(),
         }
     }
 }
@@ -430,6 +443,7 @@ impl Default for ReadRequest {
             include_superseded: false,
             actor_user_id: None,
             actor_role: None,
+            extra: Map::new(),
         }
     }
 }
@@ -464,6 +478,7 @@ impl Default for ContextRequest {
             include_superseded: false,
             actor_user_id: None,
             actor_role: None,
+            extra: Map::new(),
         }
     }
 }
