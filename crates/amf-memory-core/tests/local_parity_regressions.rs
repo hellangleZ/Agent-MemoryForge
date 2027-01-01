@@ -699,7 +699,7 @@ async fn preference_metadata_canonical_keys_and_stm_summary_truthiness() {
         .write(write_req(
             "preferences",
             "",
-            json!({"key":"meta_k","value":"v","confidence":0.5,"source":"caller","ttl_s":0}),
+            json!({"key":"meta_k","value":"v","confidence":0.5,"source":"caller"}),
         ))
         .await
         .unwrap();
@@ -741,9 +741,9 @@ async fn preference_metadata_canonical_keys_and_stm_summary_truthiness() {
     assert_eq!(meta["value"], json!("v"));
     assert_eq!(meta["confidence"], json!(0.5));
     assert_eq!(meta["user_id"], json!("alice"));
-    // ttl_s <= 0 on supported tiers is salvaged (ignored) and no expiry is derived.
+    // Clean write without ttl_s: no expiry derived and format_repaired is false.
     assert!(meta["expires_at"].is_null());
-    assert_eq!(meta["format_repaired"], json!(true), "ttl_s=0 must be repaired with a note");
+    assert_eq!(meta["format_repaired"], json!(false));
 
     for (content, summary) in [
         ("plain1", Value::Null),
@@ -811,7 +811,7 @@ async fn removed_wm_graph_tiers_are_rejected_and_ttl_zero_salvaged() {
     assert!(st.get("knowledge_graph").is_none());
     assert!(st.get("graph_enabled").is_none());
 
-    // ttl_s <= 0 on supported tiers is tolerated (salvaged, not an error).
+    // ttl_s <= 0 on supported tiers returns 422 (identical to BY_RAG positive_ttl parity).
     for (tier, meta) in [
         ("preferences", json!({"key": "p_ttl0", "value": "v", "ttl_s": 0})),
         ("semantic", json!({"ttl_s": -3})),
@@ -820,49 +820,34 @@ async fn removed_wm_graph_tiers_are_rejected_and_ttl_zero_salvaged() {
             json!({"conversation_id": "c_ttl0", "ttl_s": -1, "summary": "stm zero ttl"}),
         ),
     ] {
-        let out = b
+        let err = b
             .write(write_req(tier, if tier == "preferences" { "" } else { "zero ttl fact" }, meta))
             .await
-            .unwrap_or_else(|e| panic!("{tier} ttl<=0 should be salvaged: {e:?}"));
-        assert!(out["data"].is_object(), "{tier}: {out}");
-        assert!(out["data"]["expires_at"].is_null(), "{tier}: no expiry derived: {out}");
+            .expect_err("non-positive ttl_s must return 422");
+        assert_eq!(err.status, 422, "{tier}: {err:?}");
     }
-
-    // Explicit expires_at_s in the past is accepted on write and immediately filtered out.
-    let sem = b
+    // Explicit expires_at in the past IS allowed on write and immediately filtered out on read/search.
+    let out = b
         .write(write_req(
             "semantic",
-            "past_expiry_token fact",
-            json!({"expires_at_s": 1.0}),
+            "past_expiry_zero_ttl explicit past expiry",
+            json!({"expires_at": "2020-01-01T00:00:00Z", "ttl_s": 60}),
         ))
         .await
         .unwrap();
-    assert_eq!(sem["data"]["expires_at"], json!("1970-01-01T00:00:01Z"));
-    assert!(
-        b.search(search_req("past_expiry_token"))
-            .await
-            .unwrap()["hits"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "past-expired semantic must be filtered from search"
-    );
-    let g = b
-        .get(amf_contract::GetRequest {
+    assert!(out["data"]["expires_at"].is_string(), "{out}");
+    let s_past = b
+        .search(SearchRequest {
             tenant_id: "t".into(),
             workspace_id: "w".into(),
-            path: sem["path"].as_str().unwrap().into(),
-            start_line: None,
-            max_lines: None,
-            actor_user_id: Some("svc".into()),
-            actor_role: Some("service".into()),
+            query: "past_expiry_zero_ttl".into(),
+            top_k: 5,
+            tiers: Some(vec!["semantic".into()]),
+            ..Default::default()
         })
         .await
         .unwrap();
-    assert!(g["content"]
-        .as_str()
-        .unwrap()
-        .contains("past_expiry_token"));
+    assert!(s_past["hits"].as_array().unwrap().is_empty(), "past expires_at must be filtered from search: {s_past}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -928,39 +913,27 @@ async fn ttl_metadata_salvage_on_canonical_tiers() {
     .into_iter()
     .enumerate()
     {
-        let out = b
-            .write(write_req(
-                "semantic",
-                &format!("salvaged_ttl_token_{idx} info"),
-                json!({"ttl_s": bad_ttl}),
-            ))
-            .await
-            .unwrap_or_else(|e| panic!("ttl {bad_ttl} should be salvaged, got {e:?}"));
-        assert!(out["data"]["expires_at"].is_null(), "ttl {bad_ttl}: {out}");
-        if bad_ttl != Value::Null {
-            let got = b
-                .get(amf_contract::GetRequest {
-                    tenant_id: "t".into(),
-                    workspace_id: "w".into(),
-                    path: out["path"].as_str().unwrap().into(),
-                    start_line: None,
-                    max_lines: None,
-                    actor_user_id: Some("svc".into()),
-                    actor_role: Some("service".into()),
-                })
+            let _ = idx;
+        if bad_ttl == Value::Null {
+            let out = b
+                .write(write_req(
+                    "semantic",
+                    &format!("salvaged_ttl_token_{idx} info"),
+                    json!({"ttl_s": bad_ttl}),
+                ))
                 .await
-                .unwrap();
-            let text = got["content"].as_str().unwrap();
-            let last_line = text
-                .lines()
-                .filter(|l| l.starts_with("<!-- am:entry "))
-                .last()
-                .unwrap();
-            let meta: Value =
-                serde_json::from_str(&last_line["<!-- am:entry ".len()..last_line.len() - 4])
-                    .unwrap();
-            assert_eq!(meta["format_repaired"], json!(true), "ttl {bad_ttl}: {meta}");
-            assert!(meta.get("ttl_s").is_none(), "ttl {bad_ttl} must be dropped: {meta}");
+                .expect("null ttl_s means no expiry");
+            assert!(out["data"]["expires_at"].is_null(), "null ttl_s: {out}");
+        } else {
+            let err = b
+                .write(write_req(
+                    "semantic",
+                    &format!("rejected_ttl_token_{idx} info"),
+                    json!({"ttl_s": bad_ttl}),
+                ))
+                .await
+                .expect_err("non-positive or non-integer ttl_s must return 422");
+            assert_eq!(err.status, 422, "ttl {bad_ttl}: {err:?}");
         }
     }
 }

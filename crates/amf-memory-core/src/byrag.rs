@@ -677,6 +677,8 @@ fn build_write_body(req: &WriteRequest, norm: &NormalizedWrite) -> Value {
     ] {
         if let Some(val) = v {
             body.insert(field.into(), val.clone());
+        } else if let Some(val) = norm.data.get(field).filter(|x| !x.is_null()) {
+            body.insert(field.into(), val.clone());
         }
     }
     if let Some(sup) = &req.supersedes {

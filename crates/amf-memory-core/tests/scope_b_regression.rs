@@ -866,7 +866,7 @@ async fn legacy_stm_paths_read_back_canonical_and_removed_wm_graph_hidden() {
         "<!-- am:entry {\"id\":\"g_legacy_a\",\"tier\":\"graph\"} -->\nlegacy graph secret triple\n",
     )
     .unwrap();
-    backend.rebuild_index("t", "w").await.unwrap();
+    // Index search auto-reconciles stale workspace files; no explicit env-gated rebuild needed.
 
     // Alice reads her legacy STM via fallback path -> canonical 15-key item with summary from final_answer.
     let stm = backend
