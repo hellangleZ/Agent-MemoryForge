@@ -1,0 +1,31 @@
+[package]
+name = "amf-task-graph"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+description = "Rust parity binary for scripts/run_task_graph.py (dynamic TaskGraph orchestration)."
+
+# Standalone workspace so root Cargo.toml / Cargo.lock remain untouched.
+[workspace]
+resolver = "2"
+
+[dependencies]
+amf-agent = { path = "../../crates/amf-agent" }
+amf-contract = { path = "../../crates/amf-contract" }
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros"] }
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+amf-memory-core = { path = "../../crates/amf-memory-core" }
+tempfile = "3"

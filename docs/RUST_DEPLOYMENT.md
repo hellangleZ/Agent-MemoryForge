@@ -281,3 +281,86 @@ Matches Python `agent_runtime/product/full_chain_manager.py` and `core_routes.py
   Integration note: making `/readyz` public with Python gateway dependency details is tracked by the coordinator in `amf-api`.
 - Logs from spawned full-chain children go to `logs/full_chain/t_<tenant>__ws_<ws>/<service>.log` (appended, closed
   in the parent immediately after spawn so fds do not leak). Container stdout/stderr is JSON-formatted via `tracing-subscriber`.
+
+## Standalone CLI Tools: `amf-task-graph` and `amf-portal-user`
+
+Both tools are standalone Cargo workspaces under `sdk-compat/` (no changes to root `Cargo.toml`/`Cargo.lock`).
+They are separate binaries from `amf` and can be built once and run from scripts or containers.
+
+### Building
+
+```bash
+cargo build --release --manifest-path sdk-compat/amf-task-graph/Cargo.toml
+cargo build --release --manifest-path sdk-compat/amf-portal-user/Cargo.toml
+# Binaries:
+#   sdk-compat/amf-task-graph/target/release/amf-task-graph
+#   sdk-compat/amf-portal-user/target/release/amf-portal-user
+```
+
+### Provisioning Portal Users (`amf-portal-user`)
+
+Direct SQLite mode (default) writes to the exact same `portal_users` SQLite database used by both Python
+`agent_runtime/product/auth_store.py` (`SQLiteAuthStore`) and Rust `amf_store::SqliteAuthStore`. A user created by
+this CLI authenticates immediately on both Python and Rust gateways (verify `portal_users` is on a shared
+persistent volume and `REDIS_URL` auth mirroring is consistent if Redis auth mirroring is enabled).
+
+```bash
+# Password piped via stdin (recommended for automation; avoids shell history):
+printf '%s\n' "$ADMIN_PASSWORD" | ./sdk-compat/amf-portal-user/target/release/amf-portal-user \
+  --username admin \
+  --tenant-id admin \
+  --role admin \
+  --db-path /data/.runtime/portal_auth.db \
+  --password-stdin
+
+# Or rely on PORTAL_AUTH_DB (matches Python scripts/create_portal_user.py):
+export PORTAL_AUTH_DB=/data/.runtime/portal_auth.db
+printf '%s\n' "$ADMIN_PASSWORD" | ./sdk-compat/amf-portal-user/target/release/amf-portal-user \
+  --username employee --tenant-id tenant_acme --role user --password-stdin
+
+# Rotate an existing user's tenant, role, and password (preserves created_at):
+printf '%s\n' "$NEW_PASSWORD" | ./sdk-compat/amf-portal-user/target/release/amf-portal-user \
+  --username employee --tenant-id tenant_acme --role admin \
+  --replace-password --password-stdin
+```
+
+- Default DB path: `$PORTAL_AUTH_DB` when set; otherwise `<repo_root>/.runtime/portal_auth.db` (same default as
+  `scripts/create_portal_user.py`). Pass `--db-path` explicitly when deploying outside the checkout.
+- Passwords must be **at least 8 characters**. Omitting `--password-stdin` and `--password` prompts interactively
+  (`Password: ` / `Confirm password: `) without echoing on TTYs.
+- Optional `--url <gateway_url>` mode uses the admin HTTP API (`/portal/v1/admin/users*`) instead of direct SQLite;
+  supply `--token` (or `PORTAL_ACCESS_TOKEN`) or `--admin-username` / `--admin-password` (or env equivalents).
+- Exit codes: `0` on success, `1` on validation/duplicate/store errors (message prefixed with
+  `create_portal_user failed:` on stderr), `2` on invalid CLI flags.
+
+### Running TaskGraph Orchestration (`amf-task-graph`)
+
+Requires an OpenAI-compatible LLM endpoint (A102, vLLM, OpenAI, or Azure OpenAI) and a reachable memory service
+or unified Rust gateway exposing `/v1/memory/write`.
+
+```bash
+export OPENAI_BASE_URL="https://<a102-or-openai-compatible-endpoint>/v1"
+export OPENAI_API_KEY="<llm-api-key>"
+export OPENAI_MODEL="<model-name>"
+# Optional if provider only supports chat completions (otherwise default auto tries Responses first):
+export OPENAI_API_STYLE="chat"
+
+export MEMORY_SERVICE_API_KEY="<memory-service-key>"
+
+./sdk-compat/amf-task-graph/target/release/amf-task-graph \
+  --message "Design and review a cache invalidation fix" \
+  --memory-url "http://127.0.0.1:8001" \
+  --tenant-id "t_default" \
+  --workspace-id "ws_default" \
+  --isolation "per_role"
+```
+
+- `--isolation shared` (default) writes task artifacts to `--workspace-id`; `--isolation per_role` writes them to
+  `<workspace_id>__role__<agent_id>` while task-list snapshots stay in `<workspace_id>`.
+- `--no-artifacts` disables all memory persistence (zero `/v1/memory/write` requests) and still returns the complete
+  final result, artifacts (with `entry_id`/`path`/`citation` as `null`), steps, and trace JSON on stdout.
+- `--planner-md` defaults to `workflows/AUTO_TASK_GRAPH.md`. Run from the repository root to use the repo's file;
+  if the default relative path is missing, built-in default coordinator instructions are used automatically.
+  Pass an explicit `--planner-md /path/to/instructions.md` to customize coordinator instructions.
+- Stdout is the orchestration result JSON (`run_id`, `goal`, `final`, `artifacts`, `steps`, `orchestration_trace`),
+  suitable for piping to `jq`. Exit code is non-zero on planner, validation, LLM, or task execution failure.

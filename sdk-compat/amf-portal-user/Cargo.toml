@@ -1,0 +1,26 @@
+[package]
+name = "amf-portal-user"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+description = "Rust parity binary for scripts/create_portal_user.py (local Portal auth SQLite user provisioning)."
+
+# Standalone workspace so root Cargo.toml / Cargo.lock remain untouched.
+[workspace]
+resolver = "2"
+
+[dependencies]
+amf-store = { path = "../../crates/amf-store" }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+axum = { version = "0.8", features = ["macros"] }
+tempfile = "3"

@@ -4105,3 +4105,125 @@ Black-box `parity-tests` (from coordinator commit `610872e`, copied for local ru
    `/v1/memory/store` (unused by pages)). Zero dependencies reinstalled.
 10. **`Cargo.toml` and `Cargo.lock` left untouched**: Worker D added no new external crate dependencies so root
     `Cargo.lock` and root `Cargo.toml` remain byte-identical to `9753110` (after cherry-picking coordinator scaffold commits).
+
+## Standalone CLI Entrypoints (`sdk-compat/*` — parity with `9496a68` `scripts/`)
+
+Two original Python `scripts/` entrypoints are implemented as standalone Rust Cargo projects under `sdk-compat/`.
+Each has its own `[workspace]` table and its own `Cargo.lock`, so the repository root `Cargo.toml` and `Cargo.lock`
+are completely untouched. Build artifacts (`target/`) are ignored by the existing `sdk-compat/.gitignore`.
+
+### `sdk-compat/amf-task-graph` (binary `amf-task-graph`)
+
+Parity with `git show 9496a68:scripts/run_task_graph.py` and `agent_memory_framework/orchestrator.py` +
+`multi_agent.py` + `task_graph.py`:
+
+- **CLI flags**:
+  - `--message` (**required**)
+  - `--memory-url` (default `http://127.0.0.1:8001`)
+  - `--tenant-id` (default `t_default`)
+  - `--workspace-id` (default `ws_default`)
+  - `--isolation` (choices `shared` or `per_role`, default `shared`)
+  - `--no-artifacts` (boolean flag, default off)
+  - `--planner-md` (default `workflows/AUTO_TASK_GRAPH.md`)
+- **Team agents**: `build_team_agents` constructs the exact 7 role-agent instances from Python
+  `agent_factories` (`planner`, `researcher_1`, `researcher_2`, `implementer`, `reviewer`, `tester`, `synthesizer`),
+  each using Python `CodeAssistantAgent`'s exact system prompt (`"You are a helpful code assistant. Be concise,
+  propose safe changes, and ask clarifying questions when needed."`), per-agent conversation history, and temperature `0.2`.
+- **LLM provider resolution**: uses `amf_agent::OpenAICompatLlmClient` (reused via path dependency on `amf-agent`).
+  Honors Python `resolve_llm_provider` precedence (`LLM_PROVIDER` explicit selection, otherwise `AZURE_OPENAI_*`
+  when both endpoint and key are set, otherwise OpenAI-like `OPENAI_API_KEY`), supports `OPENAI_BASE_URL` /
+  `OPENAI_API_KEY` / `OPENAI_MODEL` plus `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` / `LLM_API_STYLE` aliases,
+  and `OPENAI_API_STYLE` (`auto` / `responses` / `chat`). LLM HTTP or provider errors fail fast (no replan on LLM
+  transport errors, matching Python `LLMClientError` not being caught by `TaskGraphOrchestrator.run`).
+- **Planner and replan semantics**: `LLMTaskGraphPlanner` sends `[system: <planner-md text>, user: <message>]`
+  and extracts JSON with Python's exact `_extract_json_object` rules (bare `{...}`, fenced ```` ```json {...} ``` ````,
+  or first `{` to last `}`). Non-object JSON (e.g. `[1,2,3]`) or parse failures raise `TaskGraphPlanError` and do
+  **not** replan. Validation errors (via `amf_agent::task_graph::validate_task_graph` with Python's allowed roles
+  and max_tasks=12 / max_parallel=6) and execution errors (`unknown agent_id`, `deadlock`, etc.) trigger at most
+  `max_replans = 1` replan with Python's exact replan prompt (`Planner error:\n{error}\n\nReturn a corrected TaskGraph JSON only.`).
+  Reuses `amf_agent::task_graph::TaskGraphOrchestrator` for DAG execution (deterministic batching by
+  `(parallel_group, id)`, parallel subagent execution, upstream artifact inlining via `inputs.artifacts_from`,
+  `final` fallback to `synthesize` role then last task id).
+- **Artifact persistence & memory HTTP writes**:
+  - `HttpMemoryBackend` posts directly to `<memory-url>/v1/memory/write` with
+    `x-agent-memory-service-key` (from `MEMORY_SERVICE_API_KEY` or `AGENT_MEMORY_SERVICE_API_KEY`),
+    optional `AGENT_MEMORY_GATEWAY_ACCESS_TOKEN` bearer header, `x-workspace-id`, and `status == "success"` check,
+    so it works with both Python and Rust memory services and gateways.
+  - `isolation=per_role` writes task artifacts to `<base_ws>__role__<agent_id>` (stripping any pre-existing
+    `__role__...` suffix from base workspace id first) while snapshots stay in the base workspace.
+  - Artifact metadata matches Python (`kind: "task_artifact"`, `run_id`, `task_id`, `role`, `agent_id`,
+    `depends_on`, `artifact_name`, plus `user_id` in metadata), and snapshot metadata uses `kind: "task_run_snapshot"`.
+  - **Intentional parity adjustments for functional reliability**:
+    1. Per owner/task requirement, `--no-artifacts` suppresses **all** memory writes, including tracking snapshots
+       (in upstream Python `--no-artifacts` left `tracking_enabled=True`, which still wrote snapshots). Normal
+       runs (`--no-artifacts` off) keep `tracking_enabled=True` and persist snapshots just like Python.
+    2. Python's `orchestrator.py` passes `target="wm"` unconditionally, which causes Python and Rust memory
+       services to reject `semantic` (`must use target 'daily'`) and `graph` (`must use target 'graph'`) artifact
+       tiers. This CLI maps each tier to its canonical target (`wm` -> `wm`, `semantic` -> `daily`,
+       `graph` -> `graph`, etc.) and derives `subject`/`relation`/`obj` for `graph` tier writes when the DAG
+       artifact spec omits them, so `wm`, `semantic`, and `graph` artifact persistence all succeed against real
+       storage backends.
+- **`--planner-md` behavior**: reads and uses the file contents verbatim when present. When the default
+  `workflows/AUTO_TASK_GRAPH.md` is absent (for example when running an installed binary outside a repo checkout),
+  it falls back to embedded default coordinator instructions (exact contents of `workflows/AUTO_TASK_GRAPH.md`
+  at `9496a68`). A non-default explicitly supplied missing `--planner-md` path fails non-zero with a clear error
+  (matching Python's `FileNotFoundError` exit).
+- **Stdout JSON**: pretty-printed JSON (2-space indent, non-ASCII unescaped) matching Python's `result.as_dict()`
+  keys: `run_id`, `goal`, `final`, `artifacts` (sorted by `task_id`, each with `task_id`, `name`, `role`,
+  `agent_id`, `entry_id`, `path`, `line_start`, `citation`, `content`), `steps` (execution order with `task_id`,
+  `role`, `agent_id`, `depends_on`, `parallel_group`, `duration_s`, `artifact`), and `orchestration_trace`
+  (`trace_id`, `isolation_mode`, `artifacts_enabled`, `tracking_enabled`, `task_list_snapshots`, `tasks`, `duration_s`).
+  Exit code `0` on success, non-zero on failure.
+
+### `sdk-compat/amf-portal-user` (binary `amf-portal-user`)
+
+Parity with `git show 9496a68:scripts/create_portal_user.py` and `agent_runtime/product/auth_store.py`:
+
+- **CLI flags**:
+  - `--username` (**required**)
+  - `--tenant-id` (default `admin`)
+  - `--role` (choices `admin` or `user`, default `admin`)
+  - `--db-path` (default: `$PORTAL_AUTH_DB` if set, else `<repo_root>/.runtime/portal_auth.db`, matching Python's
+    `REPO_ROOT / ".runtime" / "portal_auth.db"`)
+  - `--password-stdin` (reads one password line from stdin and strips trailing `\n`)
+  - `--replace-password` (with visible alias `--update`)
+  - Additional non-interactive convenience flags: `--password`, and `--url` mode flags (`--url`, `--token`
+    [or `PORTAL_ACCESS_TOKEN`], `--admin-username` [or `PORTAL_ADMIN_USERNAME`], `--admin-password` [or `PORTAL_ADMIN_PASSWORD`]).
+- **Password handling**: interactive mode prompts `Password: ` and `Confirm password: ` with terminal echo disabled
+  on Unix TTYs (and stdin fallback for piped input, matching Python `getpass`); mismatched confirmation fails with
+  `passwords do not match`. Minimum password length is **8 characters** (Python character count), enforced in both
+  stdin, flag, and interactive modes.
+- **Validation & normalization**: strips `username`, `tenant_id`, and lowercases/strips `role` for storage and
+  validation (so whitespace-only username/tenant or invalid roles error with exact Python messages). Argparse-like
+  `--role` still restricts CLI flag values to `admin` or `user` (exit code `2` on invalid CLI argument, matching Python).
+- **Direct SQLite compatibility**: writes to table `portal_users(username, password_hash, tenant_id, role, created_at)`
+  and creates/migrates `portal_users` (including legacy missing `role` column + admin tenant backfill),
+  `portal_refresh_tokens` (including legacy missing `expires_at` column migration), and
+  `portal_refresh_families`, with `PRAGMA journal_mode=WAL` and `PRAGMA synchronous=NORMAL` — byte-compatible with
+  Python `SQLiteAuthStore` and Rust `amf_store::SqliteAuthStore`.
+  Passwords are hashed via `amf_store::hash_password`: `pbkdf2_sha256$150000$<b64url_no_pad(salt16)>$<b64url_no_pad(dk32)>`,
+  which Python `verify_password` and Rust `amf_store::verify_password` both accept and verify immediately.
+- **Duplicate & update behavior**:
+  - New user -> inserts with `created_at = int(time.time())` and normalized role (`normalize_user_role`), returns `created`.
+  - Existing user without `--replace-password` -> exits `1` with stderr
+    `create_portal_user failed: user '<username>' already exists; pass --replace-password to update it`.
+  - Existing user with `--replace-password` -> updates `tenant_id` and normalized `role` then `password_hash`,
+    preserving `created_at`, returns `updated`.
+- **Stdout, stderr, and exit codes**:
+  - Success (exit `0`): `Portal user '<raw_username>' <created|updated> (tenant_id='<raw_tenant_id>', role='<raw_role>', db=<path>)`
+    where `<raw_username>`/`tenant_id`/`role` use Python `repr` formatting of the original un-stripped CLI arguments
+    (matching the original script) and `<path>` uses Python `str(Path(...))` normalization.
+  - Failure (exit `1`): `create_portal_user failed: <message>` on stderr, empty stdout.
+  - Argument parsing errors (missing `--username`, invalid `--role`, conflicting `--password` and `--password-stdin`): exit `2`.
+- **`--url` mode**: when `--url <base_url>` is supplied, provisions through the Portal admin REST endpoints
+  (`POST /portal/v1/login` if token not supplied, `POST /portal/v1/admin/users`,
+  `PATCH /portal/v1/admin/users/{username}` + `POST /portal/v1/admin/users/{username}/password` when replacing).
+
+### Verification Commands
+
+```bash
+cargo test --manifest-path sdk-compat/amf-task-graph/Cargo.toml
+cargo clippy --manifest-path sdk-compat/amf-task-graph/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path sdk-compat/amf-portal-user/Cargo.toml
+cargo clippy --manifest-path sdk-compat/amf-portal-user/Cargo.toml --all-targets -- -D warnings
+```
