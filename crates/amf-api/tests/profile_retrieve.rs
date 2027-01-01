@@ -537,3 +537,90 @@ async fn byrag_401_and_403_propagate_not_fail_open_in_context_and_search() {
         assert_eq!(ctx.status(), code);
     }
 }
+
+#[tokio::test]
+async fn health_reports_fanout_200_when_bulk_retrieve_disabled_by_operator() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Mock upstream whose /v1/memory/status health can be toggled.
+    let upstream_ok = Arc::new(AtomicBool::new(true));
+    let flag = upstream_ok.clone();
+    let upstream_app = Router::new().route(
+        "/v1/memory/status",
+        axum::routing::get(move || {
+            let ok = flag.load(Ordering::SeqCst);
+            async move {
+                if ok {
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({"status": "ok"})),
+                    )
+                } else {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({"status": "down"})),
+                    )
+                }
+            }
+        }),
+    );
+    let upstream_url = serve(upstream_app).await;
+
+    // Operator explicitly opted out of bulk retrieve (fan-out mode).
+    let b = Arc::new(
+        amf_memory_core::ByragHttpBackend::new(
+            reqwest::Client::new(),
+            upstream_url.clone(),
+            None,
+            Duration::from_millis(400),
+            0,
+            true,
+            true,
+        )
+        .unwrap()
+        .with_retrieve_enabled(false),
+    );
+    b.probe_startup().await;
+
+    let serve_url = serve(build_router(AppState::new(
+        MemoryBackendHandle::Byrag(b.clone()),
+        base_config(),
+    )))
+    .await;
+    let c = reqwest::Client::new();
+
+    // 1) Upstream healthy + bulk disabled by operator -> /health MUST be 200, not 503.
+    let r1 = c
+        .get(format!("{serve_url}/health"))
+        .header("x-agent-memory-service-key", SERVICE_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r1.status(),
+        StatusCode::OK,
+        "operator fan-out opt-out must be healthy"
+    );
+    let h1: Value = r1.json().await.unwrap();
+    assert_eq!(h1["ok"], true);
+    assert_eq!(h1["degraded"], false);
+    assert_eq!(h1["status"], "healthy");
+    assert_eq!(h1["retrieve"], "fanout");
+    assert_eq!(h1["checks"]["store"], true);
+    assert_eq!(h1["checks"]["retrieve"], true);
+    assert_eq!(h1["upstream_ok"], true);
+
+    // 2) Upstream genuinely unreachable while bulk disabled -> /health MUST be 503.
+    upstream_ok.store(false, Ordering::SeqCst);
+    let r2 = c
+        .get(format!("{serve_url}/health"))
+        .header("x-agent-memory-service-key", SERVICE_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let h2: Value = r2.json().await.unwrap();
+    assert_eq!(h2["ok"], false);
+    assert_eq!(h2["degraded"], true);
+    assert_eq!(h2["upstream_ok"], false);
+}

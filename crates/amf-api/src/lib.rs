@@ -433,33 +433,62 @@ fn common_status_caps(state: &AppState) -> Value {
 async fn health_handler(State(state): State<AppState>) -> Response {
     let caps = common_status_caps(&state);
     let profile = profile_of(&state);
-    let (byrag_unreachable, byrag_retrieve_unsupported) = match &state.backend {
+    let (byrag_unreachable, byrag_retrieve_unsupported, bulk_config_enabled) = match &state.backend
+    {
         MemoryBackendHandle::Byrag(b) => {
             let upstream_ok = b.upstream_healthy(Duration::from_millis(500)).await;
             let bulk_ok = b.retrieve_bulk_supported();
-            (!upstream_ok, !bulk_ok)
+            let bulk_cfg = b.retrieve_bulk_config_enabled();
+            // Intentional operator opt-out of bulk retrieve (fan-out mode) is healthy,
+            // not upstream degradation.
+            let retrieve_unhealthy = if !bulk_cfg { !upstream_ok } else { !bulk_ok };
+            (!upstream_ok, retrieve_unhealthy, bulk_cfg)
         }
-        MemoryBackendHandle::Local(_) => (false, false),
+        MemoryBackendHandle::Local(_) => (false, false, false),
     };
     let byrag_degraded = byrag_unreachable || byrag_retrieve_unsupported;
+    let retrieve_label = if byrag_retrieve_unsupported || (profile == "byrag" && byrag_unreachable)
+    {
+        "degraded"
+    } else if profile == "byrag" && !bulk_config_enabled {
+        "fanout"
+    } else {
+        "ok"
+    };
     let backend_name = match &state.backend {
         MemoryBackendHandle::Local(_) => "file_first",
         MemoryBackendHandle::Byrag(_) => "byrag_http",
     };
     let mut body = json!({
         "ok": !byrag_degraded,
-        "status": if byrag_unreachable { "degraded" } else { "healthy" },
+        "status": if byrag_degraded { "degraded" } else { "healthy" },
         "message": if byrag_unreachable { "BY_RAG upstream is degraded or unreachable" } else { "Memory service is running" },
         "mode": profile,
         "profile": profile,
         "backend": backend_name,
         "store": if profile == "simple" { "ok" } else if byrag_unreachable { "degraded" } else { "ok" },
-        "retrieve": if byrag_degraded { "degraded" } else { "ok" },
+        "retrieve": retrieve_label,
         "degraded": byrag_degraded,
         "upstream_ok": if profile == "byrag" { json!(!byrag_unreachable) } else { Value::Null },
         "storage_profile_dual_configured": dual_profile_configured(),
         "checks": health_checks(&state, byrag_unreachable, byrag_degraded, &caps)
     });
+    if profile == "byrag" {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(
+                "bulk_retrieve".into(),
+                json!(profile == "byrag" && bulk_config_enabled && !byrag_retrieve_unsupported),
+            );
+            obj.insert(
+                "retrieve_mode".into(),
+                json!(if !bulk_config_enabled {
+                    "fanout"
+                } else {
+                    "batch_or_fanout"
+                }),
+            );
+        }
+    }
     if let Some(obj) = body.as_object_mut() {
         for k in ["vector_enabled", "decision", "decision_model"] {
             obj.insert(k.to_string(), caps[k].clone());

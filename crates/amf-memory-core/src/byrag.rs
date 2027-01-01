@@ -101,6 +101,13 @@ impl ByragHttpBackend {
         self.retrieve_enabled()
     }
 
+    /// Whether bulk `/v1/memory/retrieve` is enabled by operator configuration.
+    /// False when the operator intentionally disabled bulk retrieve to use fan-out,
+    /// as opposed to `retrieve_bulk_supported()` which is also false for upstream fallback.
+    pub fn retrieve_bulk_config_enabled(&self) -> bool {
+        self.retrieve_enabled
+    }
+
     pub fn is_upstream_degraded(&self) -> bool {
         self.upstream_degraded.load(Ordering::Relaxed)
     }
