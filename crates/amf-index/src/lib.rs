@@ -455,7 +455,11 @@ impl WorkspaceIndex {
                     })
                 })
                 .map_err(|e| e.to_string())?;
-            rows.flatten().collect()
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            out
         };
         let mut inner = self.inner.write();
         for row in rows_data {
@@ -471,19 +475,23 @@ impl WorkspaceIndex {
     }
 
     pub fn upsert_docs(&self, inputs: &[DocInput]) -> Result<(), String> {
+        // Commit to SQLite first; only publish to the in-memory index on success so a
+        // failed SQLite write never leaves memory diverging from persisted state.
+        {
+            let guard = self.sqlite.lock();
+            if let Some(conn) = guard.as_ref() {
+                let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                for input in inputs {
+                    self.upsert_sqlite(&tx, input)?;
+                }
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+        }
         {
             let mut inner = self.inner.write();
             for input in inputs {
                 insert_inner(&mut inner, input.clone());
             }
-        }
-        let guard = self.sqlite.lock();
-        if let Some(conn) = guard.as_ref() {
-            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-            for input in inputs {
-                self.upsert_sqlite(&tx, input)?;
-            }
-            tx.commit().map_err(|e| e.to_string())?;
         }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -512,15 +520,17 @@ impl WorkspaceIndex {
     }
 
     pub fn remove_by_path(&self, path: &str) -> Result<usize, String> {
+        {
+            let guard = self.sqlite.lock();
+            if let Some(conn) = guard.as_ref() {
+                conn.execute("DELETE FROM docs WHERE path = ?1", params![path])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         let removed = {
             let mut inner = self.inner.write();
             remove_path_inner(&mut inner, path)
         };
-        let guard = self.sqlite.lock();
-        if let Some(conn) = guard.as_ref() {
-            conn.execute("DELETE FROM docs WHERE path = ?1", params![path])
-                .map_err(|e| e.to_string())?;
-        }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.memory_gen
@@ -529,15 +539,17 @@ impl WorkspaceIndex {
     }
 
     pub fn delete_doc_key(&self, doc_key: &str) -> Result<bool, String> {
+        {
+            let guard = self.sqlite.lock();
+            if let Some(conn) = guard.as_ref() {
+                conn.execute("DELETE FROM docs WHERE doc_key = ?1", params![doc_key])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         let removed = {
             let mut inner = self.inner.write();
             remove_doc(&mut inner, doc_key).is_some()
         };
-        let guard = self.sqlite.lock();
-        if let Some(conn) = guard.as_ref() {
-            conn.execute("DELETE FROM docs WHERE doc_key = ?1", params![doc_key])
-                .map_err(|e| e.to_string())?;
-        }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.memory_gen
@@ -696,17 +708,19 @@ impl WorkspaceIndex {
 
     pub fn remove_all(&self) -> Result<(), String> {
         {
+            let guard = self.sqlite.lock();
+            if let Some(conn) = guard.as_ref() {
+                conn.execute("DELETE FROM docs", [])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        {
             let mut inner = self.inner.write();
             inner.docs.clear();
             inner.by_path.clear();
             inner.postings.clear();
             inner.tri_postings.clear();
             inner.total_len = 0.0;
-        }
-        let guard = self.sqlite.lock();
-        if let Some(conn) = guard.as_ref() {
-            conn.execute("DELETE FROM docs", [])
-                .map_err(|e| e.to_string())?;
         }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1324,5 +1338,67 @@ mod tests {
         );
         assert_eq!(vec_hits[0].entry_id.as_deref(), Some("b"));
         assert!(idx.fts5_match_count("Rust") >= 1);
+    }
+
+    #[test]
+    fn sqlite_failure_does_not_leave_memory_index_ahead_of_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = WorkspaceIndex::open(dir.path()).unwrap();
+        let doc = |k: &str, text: &str| DocInput {
+            doc_key: k.to_string(),
+            path: "memory/d.md".to_string(),
+            line: 1,
+            entry_id: Some(k.to_string()),
+            tier: Some("semantic".into()),
+            scope: Some("project".into()),
+            memory_kind: None,
+            created_at: None,
+            content: text.to_string(),
+            metadata: Map::new(),
+            vector: None,
+        };
+        idx.upsert_docs(&[doc("ok1", "alpha original")]).unwrap();
+        assert_eq!(idx.indexed_count(), 1);
+
+        // Inject a deterministic SQLite failure for doc_key='blocked'.
+        {
+            let conn = rusqlite::Connection::open(idx.sqlite_path()).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_blocked BEFORE INSERT ON docs WHEN NEW.doc_key = 'blocked' BEGIN SELECT RAISE(ABORT, 'simulated sqlite failure'); END;",
+            )
+            .unwrap();
+        }
+
+        let res = idx.upsert_docs(&[
+            doc("ok2", "beta should roll back with batch"),
+            doc("blocked", "gamma blocked by trigger"),
+        ]);
+        assert!(res.is_err(), "SQLite failure must propagate to caller");
+        assert_eq!(
+            idx.indexed_count(),
+            1,
+            "memory must not contain rolled-back rows"
+        );
+        idx.remove_all().unwrap();
+        assert_eq!(
+            idx.indexed_count(),
+            0,
+            "successful remove_all clears memory"
+        );
+
+        // Also remove_all must not clear memory if SQLite DELETE fails.
+        let idx2_dir = tempfile::tempdir().unwrap();
+        let idx2 = WorkspaceIndex::open(idx2_dir.path()).unwrap();
+        idx2.upsert_docs(&[doc("k1", "persisted one")]).unwrap();
+        {
+            let conn = rusqlite::Connection::open(idx2.sqlite_path()).unwrap();
+            conn.execute_batch("CREATE TRIGGER fail_del BEFORE DELETE ON docs BEGIN SELECT RAISE(ABORT, 'no delete'); END;").unwrap();
+        }
+        assert!(idx2.remove_all().is_err());
+        assert_eq!(
+            idx2.indexed_count(),
+            1,
+            "remove_all SQLite failure must not clear memory"
+        );
     }
 }
