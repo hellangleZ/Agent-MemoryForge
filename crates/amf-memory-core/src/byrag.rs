@@ -2,7 +2,7 @@ use crate::canonical::{
     assert_supported_tier, canonical_data_for_item, canonical_target_for_tier,
     is_canonical_tier, item_matches_entity_relation, item_passes_filters, normalize_search_hit,
     normalize_stm_read_list, normalize_write, overfetch_top_k, salvage_entity_relation,
-    validate_search_tiers, NormalizedWrite, TimeFilters, CANONICAL_TIERS,
+    validate_entity_relation_filters, validate_search_tiers, NormalizedWrite, TimeFilters, CANONICAL_TIERS,
 };
 use crate::entry_expired;
 use amf_contract::*;
@@ -609,9 +609,14 @@ fn build_write_body(req: &WriteRequest, norm: &NormalizedWrite) -> Value {
     body.insert("workspace_id".into(), json!(req.workspace_id.trim()));
     body.insert("tier".into(), json!(norm.tier));
     body.insert("scope".into(), json!(norm.scope));
-    body.insert("content".into(), json!(norm.content));
+    // Send raw caller `content` (fallback text) rather than `norm.content` so upstream's
+    // text fallback precedence (`data.text` -> `data` string -> `content` -> `data` stringified)
+    // sees the exact same raw inputs `normalize_write` just validated locally.
+    body.insert("content".into(), json!(req.content));
     if let Some(conv) = &norm.conversation_id {
         body.insert("conversation_id".into(), json!(conv));
+    } else if let Some(c) = &req.conversation_id {
+        body.insert("conversation_id".into(), json!(c));
     }
     if let Some(target) = canonical_target_for_tier(&norm.tier) {
         body.insert("target".into(), json!(target));
@@ -626,10 +631,10 @@ fn build_write_body(req: &WriteRequest, norm: &NormalizedWrite) -> Value {
             }
         }
     }
-    if let Some(key) = &norm.key {
+    if let Some(key) = &req.key {
         body.insert("key".into(), json!(key));
     }
-    if let Some(value) = norm.data.get("value") {
+    if let Some(value) = &req.value {
         body.insert("value".into(), value.clone());
     }
     if let Some(actor) = &req.actor_user_id {
@@ -639,8 +644,15 @@ fn build_write_body(req: &WriteRequest, norm: &NormalizedWrite) -> Value {
         body.insert("actor_role".into(), json!(role));
     }
 
-    body.insert("data".into(), Value::Object(norm.data.clone()));
-    let mut meta = norm.metadata.clone();
+    // Pass caller's RAW `data` (if any) through verbatim so `byrag-mem` applies the
+    // identical tolerant salvage + `format_repaired` audit on identical inputs.
+    if let Some(d) = &req.data {
+        body.insert("data".into(), d.clone());
+    }
+
+    // Open metadata bag (custom business keys + explicit metadata fields) preserved as-is;
+    // only isolate `metadata.id` so callers cannot overwrite another row via `metadata.id`.
+    let mut meta = req.metadata.clone();
     isolate_upstream_entry_id(&mut meta);
     if let Some(task_id) = req.task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         meta.entry("task_id".to_string())
@@ -648,20 +660,22 @@ fn build_write_body(req: &WriteRequest, norm: &NormalizedWrite) -> Value {
     }
     body.insert("metadata".into(), Value::Object(meta));
 
-    for field in [
-        "occurred_at",
-        "occurred_from",
-        "occurred_to",
-        "valid_from",
-        "valid_until",
-        "expires_at",
+    for (field, v) in [
+        ("occurred_at", &req.occurred_at),
+        ("occurred_from", &req.occurred_from),
+        ("occurred_to", &req.occurred_to),
+        ("valid_from", &req.valid_from),
+        ("valid_until", &req.valid_until),
+        ("expires_at", &req.expires_at),
     ] {
-        if let Some(v) = ts_from_data(&norm.data, field) {
-            body.insert(field.into(), v.clone());
+        if let Some(val) = v {
+            body.insert(field.into(), val.clone());
         }
     }
-    if !norm.supersedes.is_empty() {
-        body.insert("supersedes".into(), json!(norm.supersedes));
+    if let Some(sup) = &req.supersedes {
+        if !sup.is_empty() {
+            body.insert("supersedes".into(), json!(sup));
+        }
     }
     if req.auto_supersede == Some(true) {
         body.insert("auto_supersede".into(), json!(true));
@@ -1068,9 +1082,17 @@ impl MemoryBackend for ByragHttpBackend {
         // Explicit `wm`/`graph` tiers -> local 422, never forwarded, never fail-open.
         let tiers = validate_search_tiers(&req.tiers)?;
         let filters = TimeFilters::from_search(&req)?;
-        let (entity, relation) = salvage_entity_relation(&req.entity, &req.relation);
+        let (entity, relation) = validate_entity_relation_filters(&req.entity, &req.relation)?;
         let top_k = req.top_k.max(1) as usize;
         let mut body = build_search_body(&req, &tiers);
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(r) = &relation {
+                obj.insert("relation".into(), json!(r));
+            }
+            if let Some(e) = &entity {
+                obj.insert("entity".into(), json!(e));
+            }
+        }
         encode_request_identities(&mut body);
         match self
             .request_json(Method::POST, "/v1/memory/search", Some(&body), true)

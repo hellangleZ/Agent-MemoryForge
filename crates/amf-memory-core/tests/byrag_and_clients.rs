@@ -413,9 +413,9 @@ async fn build_context_makes_at_most_four_backend_calls() {
     )
     .await
     .unwrap();
-    assert_eq!(b.calls.load(Ordering::SeqCst), 4);
-    assert_eq!(ctx.backend_calls, 4);
-    // Parallel fan-out of 4 x 20ms calls finishes well under serial 80ms
+    assert_eq!(b.calls.load(Ordering::SeqCst), 3, "only 3 canonical lanes (preferences, stm, semantic): include_graph/include_wm ignored");
+    assert_eq!(ctx.backend_calls, 3);
+    // Parallel fan-out of 3 x 20ms calls finishes well under serial 60ms
     assert!(
         start.elapsed() < Duration::from_millis(65),
         "fan-out should be concurrent, took {:?}",

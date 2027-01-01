@@ -361,8 +361,8 @@ async fn write_sends_canonical_data_mirrored_metadata_and_top_level_fields() {
     assert_eq!(body["actor_role"], "service");
     assert!(body.get("task_id").is_none(), "task_id must not be routed top-level");
 
-    // Canonical data (15 keys for semantic).
-    assert_data_keys(&body["data"], &SEMANTIC_DATA_KEYS);
+    // Outbound `data` and `metadata` carry caller RAW inputs so `byrag-mem` computes identical
+    // canonical normalization and `format_repaired` audit as `simple` `normalize_write`.
     assert_eq!(body["data"]["text"], "Postgres is the primary database");
     assert_eq!(body["data"]["category"], "decision");
     assert_eq!(body["data"]["tags"], json!(["db", "postgres"]));
@@ -372,33 +372,18 @@ async fn write_sends_canonical_data_mirrored_metadata_and_top_level_fields() {
         body["data"]["relationship"],
         json!({"subject": "orders", "relation": "depends_on", "object": "postgres"})
     );
-    // `occurred_at` only applies to the stm tier; semantic keeps it null.
-    assert_eq!(body["data"]["occurred_at"], Value::Null);
     assert_eq!(body["data"]["valid_from"], "2026-12-01T00:00:00Z");
     assert_eq!(body["data"]["valid_until"], "2026-12-31T00:00:00Z");
     assert_eq!(body["data"]["supersedes"], json!(["old-entry-1"]));
 
-    // Mirrored metadata.
+    // Entry-id isolation on outbound metadata.id, caller id preserved in client_id; business keys preserved.
     let m = &body["metadata"];
-    assert_eq!(m["text"], "Postgres is the primary database");
-    assert_eq!(m["category"], "decision");
-    assert_eq!(m["relationship"], body["data"]["relationship"]);
-    assert_eq!(m["occurred_at"], Value::Null);
-    assert_eq!(m["valid_from"], "2026-12-01T00:00:00Z");
-    assert_eq!(m["valid_until"], "2026-12-31T00:00:00Z");
-    assert!(m["recorded_at"].is_string());
-    assert!(m["created_at"].is_string());
-    assert!(m.get("format_repaired").is_some());
-    // Caller business metadata preserved.
     assert_eq!(m["business_tag"], "ticket-42");
-    // Entry-id isolation: fresh metadata.id, caller id preserved in client_id.
     let fresh_id = m["id"].as_str().unwrap();
     assert_ne!(fresh_id, "caller-supplied-id");
     assert_eq!(fresh_id.len(), 32, "fresh id is a simple UUID hex");
     assert_eq!(m["client_id"], "caller-supplied-id");
 
-    // Top-level timestamp + supersedes + auto_supersede mirror data (nulls omitted).
-    assert!(body.get("occurred_at").is_none(), "null occurred_at omitted top-level");
     assert_eq!(body["valid_from"], "2026-12-01T00:00:00Z");
     assert_eq!(body["valid_until"], "2026-12-31T00:00:00Z");
     assert_eq!(body["supersedes"], json!(["old-entry-1"]));
@@ -461,11 +446,8 @@ async fn write_preferences_and_stm_send_clean_canonical_shapes() {
     assert_eq!(body["target"], "preferences");
     assert_eq!(body["key"], "page_size");
     assert_eq!(body["user_id"], "alice");
-    assert_data_keys(&body["data"], &PREFERENCES_DATA_KEYS);
-    assert_eq!(body["data"]["value"], json!(15), "native number preserved");
-    assert_eq!(body["data"]["type"], "number");
-    assert_eq!(body["metadata"]["key"], "page_size");
-    assert_eq!(body["metadata"]["value"], json!(15));
+    assert_eq!(body["value"], json!(15), "native number preserved");
+    assert!(body.get("data").is_none(), "caller did not supply data object");
     assert_data_keys(&resp["data"], &PREFERENCES_DATA_KEYS);
     assert_eq!(resp["data"]["value"], json!(15));
     assert_eq!(resp["data"]["entry_id"], "upstream-e1");
@@ -487,15 +469,10 @@ async fn write_preferences_and_stm_send_clean_canonical_shapes() {
     assert_eq!(body["target"], "stm");
     assert_eq!(body["conversation_id"], "conv-1");
     assert_eq!(body["user_id"], "alice");
-    assert_data_keys(&body["data"], &STM_DATA_KEYS);
+    assert_eq!(body["data"]["summary"], "we talked about launch");
     assert_eq!(body["data"]["covers_from_turn"], json!(3));
     assert_eq!(body["data"]["covers_to_turn"], json!(5));
-    assert_eq!(body["metadata"]["summary"], "we talked about launch");
-    assert_eq!(
-        body["metadata"]["stm_summary"]["final_answer"],
-        "we talked about launch"
-    );
-    assert_eq!(body["metadata"]["conversation_id"], "conv-1");
+    assert_eq!(body["conversation_id"], "conv-1");
     assert_data_keys(&resp["data"], &STM_DATA_KEYS);
     assert_eq!(resp["data"]["covers_to_turn"], json!(5));
 }

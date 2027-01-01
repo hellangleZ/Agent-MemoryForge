@@ -182,7 +182,7 @@ pub fn normalize_pref_key(key: &str) -> String {
 pub fn canonicalize_relation(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok("related_to".to_string());
+        return Err("relation must be a non-empty string of at most 64 characters".into());
     }
     if trimmed.chars().count() > 64 {
         return Err("relationship.relation must be at most 64 characters".into());
@@ -253,88 +253,97 @@ pub fn canonicalize_relation(raw: &str) -> Result<String, String> {
 /// - non-null object with valid `subject` + `object`: `relation` defaults to `"related_to"` when blank.
 /// - string value: saved to `relationship_text` by caller, `relationship` -> `null`.
 /// - other non-null invalid values -> `null` with note.
+/// Tolerant `relationship` normalization returning `(canonical_nullable_relationship, optional_raw_text)`.
+/// Matches BY_RAG `byrag_types::salvage_relationship`:
+/// - `null` -> `(null, None)`;
+/// - object with non-blank `subject` and `object` (`obj` alias) -> `{subject, relation, object}` (`relation` defaults
+///   to `"related_to"`, `subject`/`object` truncated to 256 chars);
+/// - string with exactly 3 whitespace-separated tokens `"A rel B"` -> parsed triple; other non-empty strings -> `null`
+///   with `Some(trimmed_string)` for `metadata.relationship_text`;
+/// - other non-null non-object -> `(null, Some(value.to_string()))`.
 pub fn salvage_relationship(v: &Value) -> (Value, Option<String>) {
-    if v.is_null() {
-        return (Value::Null, None);
-    }
-    let Some(obj) = v.as_object() else {
-        return (
-            Value::Null,
-            Some("relationship was not an object; stored as null".to_string()),
-        );
-    };
-    let subject = obj
-        .get("subject")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let rel_raw = obj
-        .get("relation")
-        .or_else(|| obj.get("predicate"))
-        .or_else(|| obj.get("rel"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let object = obj
-        .get("object")
-        .or_else(|| obj.get("obj"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if subject.is_empty() || subject.chars().count() > 256 || object.is_empty() || object.chars().count() > 256 {
-        return (
-            Value::Null,
-            Some("relationship missing subject or object; stored as null".to_string()),
-        );
-    }
-    let mut note = None;
-    let rel = if rel_raw.is_empty() {
-        note = Some("relationship.relation was blank; defaulted to related_to".to_string());
-        "related_to".to_string()
-    } else {
-        canonicalize_relation(rel_raw).unwrap_or_else(|_| "related_to".to_string())
-    };
-    let canonical_obj = json!({"subject": subject, "relation": rel, "object": object});
-    if note.is_none() {
-        let canonical_input = subject.len() <= 256
-            && object.len() <= 256
-            && rel_raw == rel
-            && obj.len() == 3
-            && obj.get("subject").and_then(Value::as_str) == Some(subject)
-            && obj.get("object").and_then(Value::as_str) == Some(object)
-            && obj.get("relation").and_then(Value::as_str) == Some(rel.as_str());
-        if !canonical_input {
-            note = Some("relationship normalized to canonical keys".to_string());
+    let trunc = |s: &str, max: usize| -> String { s.chars().take(max).collect() };
+    match v {
+        Value::Null => (Value::Null, None),
+        Value::Object(obj) => {
+            let get_str = |keys: &[&str]| -> Option<String> {
+                keys.iter()
+                    .find_map(|k| obj.get(*k).and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let subject = get_str(&["subject"]).map(|s| trunc(&s, 256));
+            let object = get_str(&["object", "obj"]).map(|s| trunc(&s, 256));
+            if let (Some(subject), Some(object)) = (subject, object) {
+                let raw_rel = get_str(&["relation", "predicate", "rel"])
+                    .unwrap_or_else(|| "related_to".to_string());
+                let relation =
+                    canonicalize_relation(&raw_rel).unwrap_or_else(|_| "related_to".to_string());
+                return (json!({"subject": subject, "relation": relation, "object": object}), None);
+            }
+            (Value::Null, None)
         }
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return (Value::Null, None);
+            }
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            if parts.len() == 3 {
+                let relation =
+                    canonicalize_relation(parts[1]).unwrap_or_else(|_| "related_to".to_string());
+                return (
+                    json!({"subject": trunc(parts[0], 256), "relation": relation, "object": trunc(parts[2], 256)}),
+                    Some(trimmed.to_string()),
+                );
+            }
+            (Value::Null, Some(trimmed.to_string()))
+        }
+        other => (Value::Null, Some(other.to_string())),
     }
-    (canonical_obj, note)
 }
 
 /// Strict `relationship` shape (used by `validate_data_for_tier` diagnostics).
 pub fn relationship_issues(v: Option<&Value>) -> Option<String> {
-    let Some(val) = v else {
-        return None;
-    };
+    let Some(val) = v else { return None };
     if val.is_null() {
         return None;
     }
     let Some(obj) = val.as_object() else {
-        return Some("relationship must be null or an object".into());
+        return Some("relationship not an object or null".into());
     };
-    let s = obj.get("subject").and_then(Value::as_str).map(str::trim).unwrap_or("");
-    let r = obj.get("relation").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let subj = obj.get("subject").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    if subj.is_empty() {
+        return Some("relationship.subject missing or empty".into());
+    }
+    if subj.chars().count() > 256 {
+        return Some("relationship.subject exceeds 256 characters".into());
+    }
     let o = obj.get("object").and_then(Value::as_str).map(str::trim).unwrap_or("");
-    if s.is_empty() || s.chars().count() > 256 {
-        return Some("relationship.subject missing or invalid".into());
+    if o.is_empty() {
+        return Some("relationship.object missing or empty".into());
     }
-    if r.is_empty() || r.chars().count() > 64 || canonicalize_relation(r).ok().as_deref() != Some(r) {
-        return Some("relationship.relation not canonical or missing".into());
+    if o.chars().count() > 256 {
+        return Some("relationship.object exceeds 256 characters".into());
     }
-    if o.is_empty() || o.chars().count() > 256 {
-        return Some("relationship.object missing or invalid".into());
+    match obj.get("relation") {
+        None | Some(Value::Null) => {
+            return Some("relationship.relation missing; defaulted to related_to".into());
+        }
+        Some(Value::String(raw)) => {
+            let rt = raw.trim();
+            if rt.is_empty() {
+                return Some("relationship.relation missing; defaulted to related_to".into());
+            }
+            if canonicalize_relation(rt).ok().as_deref() != Some(rt) {
+                return Some("relationship.relation not canonical snake_case".into());
+            }
+        }
+        Some(_) => return Some("relationship.relation not a string".into()),
     }
-    if obj.len() != 3 {
-        return Some("relationship has extra keys".into());
+    if obj.keys().any(|k| !matches!(k.as_str(), "subject" | "relation" | "object")) {
+        return Some("relationship contains non-canonical keys".into());
     }
     None
 }
@@ -393,7 +402,7 @@ pub fn validate_search_tiers(
 pub const OVERFETCH_CAP: i64 = 500;
 
 pub fn overfetch_top_k(limit: i64) -> i64 {
-    (limit.saturating_mul(5).max(limit + 50)).clamp(limit.max(1), OVERFETCH_CAP)
+    (limit.saturating_mul(5).max(limit + 100)).clamp(limit.max(1), OVERFETCH_CAP)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -461,7 +470,9 @@ pub fn ts_epoch_relaxed(v: Option<&Value>) -> Option<i64> {
 }
 
 pub fn metadata_recorded_epoch(metadata: &Map<String, Value>) -> Option<i64> {
-    ts_epoch_relaxed(metadata.get("recorded_at")).or_else(|| ts_epoch_relaxed(metadata.get("created_at")))
+    ts_epoch_relaxed(metadata.get("recorded_at"))
+        .or_else(|| ts_epoch_relaxed(metadata.get("updated_at")))
+        .or_else(|| ts_epoch_relaxed(metadata.get("created_at")))
 }
 
 /// Check metadata against TTL + superseded + `as_of` (record time) + `valid_at` (event/valid time).
@@ -526,27 +537,26 @@ pub fn item_entry_id(item: &Value) -> Option<String> {
 
 /// Best-effort lifecycle/time filter on an upstream item (search hit, read item, stm item).
 pub fn item_passes_filters(item: &Value, filters: &TimeFilters) -> bool {
-    let meta = item_metadata(item);
-    if entry_ttl_expired(&meta) || (!filters.include_superseded && entry_is_superseded(&meta)) {
-        return false;
-    }
-    let mut merged = meta.clone();
+    let mut meta = item_metadata(item);
     if let Some(d) = item.get("data").and_then(Value::as_object) {
         for (k, v) in d {
             if !v.is_null() {
-                merged.insert(k.clone(), v.clone());
+                meta.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
     }
-    for k in ["recorded_at", "created_at", "occurred_at", "occurred_from", "valid_from", "valid_until", "expires_at"] {
+    for k in [
+        "recorded_at", "updated_at", "created_at", "occurred_at", "occurred_from", "valid_from", "valid_until",
+        "expires_at", "expires_at_s", "superseded_by",
+    ] {
         if let Some(v) = item.get(k).filter(|v| !v.is_null()) {
-            merged.entry(k.to_string()).or_insert_with(|| v.clone());
+            meta.insert(k.to_string(), v.clone());
         }
-        if let Some(v) = meta.get(k).filter(|v| !v.is_null()) {
-            merged.insert(k.to_string(), v.clone());
+        if let Some(v) = item.get("metadata").and_then(|m| m.get(k)).filter(|v| !v.is_null()) {
+            meta.insert(k.to_string(), v.clone());
         }
     }
-    metadata_passes_filters(&merged, filters)
+    metadata_passes_filters(&meta, filters)
 }
 
 pub fn item_matches_entity_relation(
@@ -579,22 +589,46 @@ pub fn item_matches_entity_relation(
     matches(meta.get("relationship")) || matches(item.get("data").and_then(|d| d.get("relationship")))
 }
 
-/// Salvage entity/relation search filter inputs (empty/invalid -> ignored, relation canonicalized).
+/// Validate `entity` and `relation` search filters strictly (matches BY_RAG `validate_relationship_filters`):
+/// - `entity` when provided (Some): trimmed must be non-empty and <=256 chars else 422.
+/// - `relation` when provided (Some): trimmed must be non-empty and <=64 chars and canonicalizable else 422.
+pub fn validate_entity_relation_filters(
+    entity: &Option<String>,
+    relation: &Option<String>,
+) -> Result<(Option<String>, Option<String>), BackendError> {
+    let e = match entity {
+        None => None,
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                return Err(BackendError::unprocessable("entity must not be empty when provided"));
+            }
+            if t.chars().count() > 256 {
+                return Err(BackendError::unprocessable("entity must be at most 256 characters"));
+            }
+            Some(t.to_string())
+        }
+    };
+    let r = match relation {
+        None => None,
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() || t.chars().count() > 64 {
+                return Err(BackendError::unprocessable(
+                    "relation must be a non-empty string of at most 64 characters",
+                ));
+            }
+            Some(canonicalize_relation(t).map_err(BackendError::unprocessable)?)
+        }
+    };
+    Ok((e, r))
+}
+
 pub fn salvage_entity_relation(
     entity: &Option<String>,
     relation: &Option<String>,
 ) -> (Option<String>, Option<String>) {
-    let e = entity
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.chars().count() <= 256)
-        .map(str::to_string);
-    let r = relation
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|raw| canonicalize_relation(raw).ok());
-    (e, r)
+    validate_entity_relation_filters(entity, relation).unwrap_or((None, None))
 }
 
 fn str_or_null(v: Option<&Value>) -> Value {
@@ -635,24 +669,33 @@ pub fn string_array_lenient(v: Option<&Value>, cap: usize) -> Vec<Value> {
 }
 
 pub fn tags_lenient(v: Option<&Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_tag = |raw: &str| {
+        let t = raw.trim();
+        if t.is_empty() || out.len() >= 20 {
+            return;
+        }
+        let tag: String = t.chars().take(64).collect();
+        if !out.contains(&tag) {
+            out.push(tag);
+        }
+    };
     match v {
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|x| match x {
-                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
-                _ => None,
-            })
-            .take(20)
-            .collect(),
-        Some(Value::String(s)) => s
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .take(20)
-            .map(str::to_string)
-            .collect(),
-        _ => Vec::new(),
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    push_tag(s);
+                }
+            }
+        }
+        Some(Value::String(text)) => {
+            for part in text.split([',', '，', ' ', '\t', '\n', ';', '；']) {
+                push_tag(part);
+            }
+        }
+        _ => {}
     }
+    out
 }
 
 pub fn category_lenient(v: Option<&Value>) -> String {
@@ -763,10 +806,10 @@ fn canonical_data_from_view(
             out.insert("key".into(), Value::String(key));
             out.insert("value".into(), value.clone());
             out.insert("type".into(), json!(value_type_name(&value)));
-            out.insert("user_id".into(), str_or_null(view.get("user_id")));
+            out.insert("user_id".into(), Value::String(view.get("user_id").and_then(Value::as_str).unwrap_or("").to_string()));
             out.insert("valid_from".into(), to_z_relaxed(view.get("valid_from")));
             out.insert("valid_until".into(), to_z_relaxed(view.get("valid_until")));
-            out.insert("recorded_at".into(), to_z_relaxed(view.get("recorded_at")));
+            out.insert("recorded_at".into(), to_z_relaxed(view.get("recorded_at").or_else(|| view.get("updated_at")).or_else(|| view.get("created_at"))));
             out.insert("created_at".into(), to_z_relaxed(view.get("created_at")));
             out.insert("updated_at".into(), {
                 let u = to_z_relaxed(view.get("updated_at"));
@@ -805,11 +848,11 @@ fn canonical_data_from_view(
                         .to_string(),
                 ),
             );
-            out.insert("user_id".into(), str_or_null(view.get("user_id")));
+            out.insert("user_id".into(), Value::String(view.get("user_id").and_then(Value::as_str).unwrap_or("").to_string()));
             out.insert("occurred_at".into(), to_z_relaxed(view.get("occurred_at")));
             out.insert("valid_from".into(), to_z_relaxed(view.get("valid_from")));
             out.insert("valid_until".into(), to_z_relaxed(view.get("valid_until")));
-            out.insert("recorded_at".into(), to_z_relaxed(view.get("recorded_at")));
+            out.insert("recorded_at".into(), to_z_relaxed(view.get("recorded_at").or_else(|| view.get("updated_at")).or_else(|| view.get("created_at"))));
             out.insert("created_at".into(), to_z_relaxed(view.get("created_at")));
             out.insert("expires_at".into(), to_z_relaxed(view.get("expires_at")));
             out.insert("supersedes".into(), Value::Array(string_array_lenient(view.get("supersedes"), 1000)));
@@ -833,15 +876,18 @@ fn canonical_data_from_view(
             .unwrap_or_default();
             out.insert("summary".into(), Value::String(summary.clone()));
             out.insert("content".into(), Value::String(summary));
-            out.insert("covers_from_turn".into(), int_or_null(view.get("covers_from_turn")));
-            out.insert("covers_to_turn".into(), int_or_null(view.get("covers_to_turn")));
+            let cf = int_or_null(view.get("covers_from_turn"));
+            let ct_raw = int_or_null(view.get("covers_to_turn"));
+            let ct = if ct_raw.is_null() { cf.clone() } else { ct_raw };
+            out.insert("covers_from_turn".into(), cf);
+            out.insert("covers_to_turn".into(), ct);
             out.insert("round_id".into(), round_id_str(view.get("round_id")));
-            out.insert("conversation_id".into(), str_or_null(view.get("conversation_id")));
-            out.insert("key_points".into(), Value::Array(string_array_lenient(view.get("key_points"), 200)));
+            out.insert("conversation_id".into(), Value::String(view.get("conversation_id").and_then(Value::as_str).unwrap_or("").to_string()));
+            out.insert("key_points".into(), Value::Array(string_array_lenient(view.get("key_points"), 30)));
             out.insert("occurred_at".into(), to_z_relaxed(view.get("occurred_at")));
             out.insert("occurred_from".into(), to_z_relaxed(view.get("occurred_from")));
             out.insert("occurred_to".into(), to_z_relaxed(view.get("occurred_to")));
-            out.insert("recorded_at".into(), to_z_relaxed(view.get("recorded_at")));
+            out.insert("recorded_at".into(), to_z_relaxed(view.get("recorded_at").or_else(|| view.get("updated_at")).or_else(|| view.get("created_at"))));
             out.insert("created_at".into(), to_z_relaxed(view.get("created_at")));
             out.insert("expires_at".into(), to_z_relaxed(view.get("expires_at")));
             out.insert("relationship".into(), salvage_relationship(view.get("relationship").unwrap_or(&Value::Null)).0);
@@ -1000,4 +1046,30 @@ pub fn mirror_data_into_metadata(data: &Map<String, Value>, meta: &mut Map<Strin
             meta.insert(k.clone(), v.clone());
         }
     }
+}
+
+
+/// Strict `relationship` normalizer (returns `None` -> JSON `null` when unsalvageable).
+pub fn normalize_relationship_opt(value: &Value) -> Option<Value> {
+    let (val, _) = salvage_relationship(value);
+    if val.is_null() { None } else { Some(val) }
+}
+
+/// Strict predicate canonicalizer returning Result (public API compatibility).
+pub fn normalize_relationship_strict(value: &Value) -> Result<Value, String> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    let (val, raw) = salvage_relationship(value);
+    if val.is_null() {
+        Err(raw.unwrap_or_else(|| "relationship must be null or {subject, relation, object}".into()))
+    } else {
+        Ok(val)
+    }
+}
+
+pub fn string_array_lenient_cap(v: Option<&Value>, cap: usize) -> Vec<Value> {
+    v.and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).take(cap).map(|s| Value::String(s.to_string())).collect())
+        .unwrap_or_default()
 }
