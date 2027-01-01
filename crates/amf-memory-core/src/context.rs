@@ -1,4 +1,72 @@
-use crate::entry_expired;
+//! Agent-ready `/context` assembly over the 3-tier memory model
+//! (`preferences`, `semantic`, `stm`).
+//!
+//! # Three-tier lanes
+//!
+//! Only three memory lanes exist: `preferences` (`## User Preferences`),
+//! `semantic` (`## Relevant Semantic Facts`) and `stm`
+//! (`## Recent Conversation Memory`). The legacy `wm` and `graph` tiers are
+//! removed; `ContextRequest::include_graph`, `ContextRequest::include_wm`,
+//! `ContextRequest::graph_top_k` and `ContextRequest::task_id` are accepted for
+//! JSON compatibility and ignored — `/context` never issues a `wm` or `graph`
+//! backend call, even with the defaults (`include_graph` defaults to `true`).
+//!
+//! # Prefix Cache separation
+//!
+//! The response is split into two independently usable blocks:
+//!
+//! * `stable_prefix` — only the deterministic `## User Preferences` block (keys
+//!   sorted ascending so the bytes never depend on map insertion order;
+//!   preferences are upsert-only, so it only changes when a preference does).
+//!   Place it in the cacheable `system` prompt.
+//! * `dynamic_context` — per-turn block: `## Relevant Semantic Facts`
+//!   (query-ranked) followed by `## Recent Conversation Memory` (STM chunk
+//!   summaries oldest → newest). Place it after the conversation history.
+//!
+//! `content` is the legacy combined prompt:
+//! `system_prompt` (if non-blank, trimmed) → `SDK_MEMORY_CONTEXT_RULES.trim()`
+//! → `stable_prefix` (if non-empty) → `dynamic_context` (if non-empty), joined
+//! with `"\n\n"` and truncated by `max_chars` (`0` = unlimited; Python slice +
+//! `.rstrip()` + `"\n..."`). `max_chars` bounds `content` only: `stable_prefix`
+//! and `dynamic_context` are the unbudgeted section strings so callers that
+//! place them independently do not inherit an arbitrary cut. `messages` is a
+//! single system message carrying `content`.
+//!
+//! `prefix_stable` is honest: it is `true` iff the returned legacy `content`
+//! itself is byte-stable across turns — i.e. `!degraded && !truncated &&
+//! !include_sources && !want_sem && !want_stm && memory_section_present &&
+//! prompt_chars > 0` (only system prompt/rules + deterministic preferences are
+//! present; no query-ranked semantic and no volatile STM). `stable_prefix` is
+//! separately always cache-stable whenever preferences are returned; for
+//! Prefix Cache placement of `stable_prefix` there is no further condition.
+//!
+//! # STM summary semantics
+//!
+//! `## Recent Conversation Memory` renders **chunk summaries** (one entry per
+//! conversation chunk: `summary` → `final_answer` → `text` → `content`), not
+//! raw turns. Each summary is rendered once (deduplicated by cleaned text),
+//! chronologically oldest → newest (`covers_from_turn`, then
+//! `(recorded_at, created_at)`), and carries concise inline hints only when
+//! present: `（发生于 YYYY-MM-DD HH:MM UTC）`, `[有效自 ...]`, `(关系: s r o)`.
+//!
+//! # `exclude_recent_turns`
+//!
+//! When set (`Some(n)`, `n > 0`) the STM lane runs even if `stm_last_k == 0`;
+//! the outbound `ReadRequest`/`RetrieveQuery` carries `exclude_recent_turns = n`
+//! and a `limit` of `max(stm_last_k, 50)` so non-overlapping summary chunks are
+//! returned instead of only the newest few. Filtering is trusted to the backend
+//! (both `local.rs` and `byrag.rs` apply/forward it) and is **not** re-applied
+//! here because re-deriving `max_turn` from an already-filtered list would drop
+//! additional chunks.
+//!
+//! # Bitemporal filters
+//!
+//! `as_of`, `valid_at` and `include_superseded` are validated up front
+//! (`canonical::TimeFilters::from_context`; invalid timestamps → 422) and
+//! forwarded to all three lanes. Retrieved items are defensively re-checked
+//! with `canonical::item_passes_filters`.
+
+use crate::canonical::{self, TimeFilters};
 use amf_contract::*;
 use futures::join;
 use once_cell::sync::Lazy;
@@ -10,6 +78,28 @@ use std::time::Duration;
 pub const DEFAULT_BYRAG_RETRIEVE_TIMEOUT_MS: u64 = 2700;
 pub const MIN_BYRAG_RETRIEVE_TIMEOUT_MS: u64 = 300;
 pub const MAX_BYRAG_RETRIEVE_TIMEOUT_MS: u64 = 3000;
+
+/// Fixed page size used when `exclude_recent_turns` is set so the backend
+/// returns every non-overlapping summary chunk instead of the newest few.
+const EXCLUDE_RECENT_TURNS_STM_LIMIT: i64 = 50;
+
+pub const PREFERENCES_SECTION_HEADER: &str = "## User Preferences";
+pub const SEMANTIC_SECTION_HEADER: &str = "## Relevant Semantic Facts";
+/// STM section header kept stable for existing client parsers; the lines under
+/// it are chunk summaries (see module docs).
+pub const STM_SECTION_HEADER: &str = "## Recent Conversation Memory";
+
+fn stm_limit(req: &ContextRequest) -> i64 {
+    if exclude_turns(req).is_some() {
+        req.stm_last_k.max(EXCLUDE_RECENT_TURNS_STM_LIMIT)
+    } else {
+        req.stm_last_k
+    }
+}
+
+fn exclude_turns(req: &ContextRequest) -> Option<i64> {
+    req.exclude_recent_turns.filter(|n| *n > 0)
+}
 
 pub fn clamp_context_retrieve_timeout_ms(raw: u64) -> u64 {
     raw.clamp(MIN_BYRAG_RETRIEVE_TIMEOUT_MS, MAX_BYRAG_RETRIEVE_TIMEOUT_MS)
@@ -111,6 +201,13 @@ fn py_str_value(v: Option<&Value>) -> String {
     }
 }
 
+fn value_display(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
 static PY_COMMENT_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?s)<!--\s*am:entry\b.*?-->").unwrap());
 static PY_METADATA_KEY_RE: Lazy<Regex> = Lazy::new(|| {
@@ -135,21 +232,174 @@ fn clean_sdk_context_text(value: &str) -> String {
         .to_string()
 }
 
-fn hit_context_text(hit: &Value) -> String {
-    if !hit.is_object() {
-        return clean_sdk_context_text(&py_str_value(Some(hit)));
+/// Clean a candidate text field; blank / metadata-only strings become `None`.
+fn clean_opt_text(v: Option<&Value>) -> Option<String> {
+    let s = v.and_then(Value::as_str)?;
+    let cleaned = clean_sdk_context_text(s);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Unwrap a `{status, data}` envelope. A preferences map that merely contains
+/// a `"status"` preference key has no `data` key and is returned unchanged.
+fn unwrap_data(value: &Value) -> &Value {
+    if value.get("status").and_then(Value::as_str).is_some() {
+        if let Some(data) = value.get("data") {
+            return data;
+        }
     }
+    value
+}
+
+/// Item view: the canonical per-item `data` object when present, else the item.
+fn item_view(item: &Value) -> &Value {
+    item.get("data")
+        .filter(|d| d.is_object())
+        .unwrap_or(item)
+}
+
+fn view_str<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
+    item_view(item)
+        .get(key)
+        .or_else(|| item.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn view_val<'a>(item: &'a Value, key: &str) -> Option<&'a Value> {
+    item_view(item)
+        .get(key)
+        .filter(|v| !v.is_null())
+        .or_else(|| item.get(key).filter(|v| !v.is_null()))
+}
+
+fn view_i64(item: &Value, key: &str) -> Option<i64> {
+    match view_val(item, key)? {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Defensive lifecycle filter applied in addition to `canonical::item_passes_filters`.
+///
+/// `item_passes_filters` inspects `superseded_by` / `expires_at_s` only inside
+/// `metadata` / `data`; bare canonical or legacy items may carry them at the
+/// top level. We re-check those top-level keys with the same
+/// `metadata_passes_filters` rules (`include_superseded` and TTL).
+fn item_passes_context_filters(item: &Value, filters: &TimeFilters) -> bool {
+    if !canonical::item_passes_filters(item, filters) {
+        return false;
+    }
+    let mut top = serde_json::Map::new();
+    for k in ["superseded_by", "expires_at_s"] {
+        if let Some(v) = item.get(k).filter(|v| !v.is_null()) {
+            top.insert(k.to_string(), v.clone());
+        }
+    }
+    if top.is_empty() {
+        true
+    } else {
+        canonical::metadata_passes_filters(&top, filters)
+    }
+}
+
+/// Normalize a timestamp value to the canonical `YYYY-MM-DDTHH:MM:SSZ` string.
+fn iso_z(v: &Value) -> Option<String> {
+    canonical::parse_timestamp_value(v).map(|(iso, _)| iso)
+}
+
+fn format_ts_minute(iso_z: &str) -> Option<String> {
+    let dt = chrono::DateTime::parse_from_rfc3339(iso_z).ok()?;
+    Some(dt.format("%Y-%m-%d %H:%M UTC").to_string())
+}
+
+fn format_ts_date(iso_z: &str) -> Option<String> {
+    let dt = chrono::DateTime::parse_from_rfc3339(iso_z).ok()?;
+    Some(dt.format("%Y-%m-%d").to_string())
+}
+
+fn hint_occurred(item: &Value, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(iso) = view_val(item, k).and_then(iso_z) {
+            if let Some(display) = format_ts_minute(&iso) {
+                return format!(" （发生于 {display}）");
+            }
+        }
+    }
+    String::new()
+}
+
+/// Occurred hint for STM chunks: `occurred_at` → `occurred_from` → `occurred_to`.
+fn hint_occurred_stm(item: &Value) -> String {
+    let direct = hint_occurred(item, &["occurred_at", "occurred_from"]);
+    if !direct.is_empty() {
+        return direct;
+    }
+    hint_occurred(item, &["occurred_to"])
+}
+
+fn hint_valid(item: &Value) -> String {
+    let from = view_val(item, "valid_from").and_then(iso_z);
+    let until = view_val(item, "valid_until").and_then(iso_z);
+    match (from, until) {
+        (Some(f), Some(u)) => match (format_ts_date(&f), format_ts_date(&u)) {
+            (Some(fd), Some(ud)) => format!(" [有效自 {fd} 至 {ud}]"),
+            _ => String::new(),
+        },
+        (Some(f), None) => format_ts_date(&f)
+            .map(|fd| format!(" [有效自 {fd}]"))
+            .unwrap_or_default(),
+        (None, Some(u)) => format_ts_date(&u)
+            .map(|ud| format!(" [有效至 {ud}]"))
+            .unwrap_or_default(),
+        (None, None) => String::new(),
+    }
+}
+
+fn hint_relationship(item: &Value) -> String {
+    let Some(rel) = view_val(item, "relationship").and_then(Value::as_object) else {
+        return String::new();
+    };
+    let s = rel.get("subject").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let r = rel.get("relation").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let o = rel
+        .get("object")
+        .or_else(|| rel.get("obj"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if s.is_empty() || o.is_empty() {
+        return String::new();
+    }
+    if r.is_empty() {
+        format!(" (关系: {s} {o})")
+    } else {
+        format!(" (关系: {s} {r} {o})")
+    }
+}
+
+/// Short inline suffixes for a rendered line: no suffixes at all when every
+/// time/relationship field is null.
+fn inline_hints(item: &Value, occurred_keys: &[&str]) -> String {
+    let mut out = String::new();
+    out.push_str(&hint_occurred(item, occurred_keys));
+    out.push_str(&hint_valid(item));
+    out.push_str(&hint_relationship(item));
+    out
+}
+
+fn hit_context_text(hit: &Value) -> String {
+    let view = item_view(hit);
+    for cand in [view.get("text"), hit.get("text")] {
+        if let Some(cleaned) = clean_opt_text(cand) {
+            return cleaned;
+        }
+    }
+    // Legacy shape: relationship triple `metadata.subject/relation/obj` (no `text`).
     if let Some(m) = hit.get("metadata").and_then(|m| m.as_object()) {
-        let s = m
-            .get("subject")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let r = m
-            .get("relation")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
+        let s = m.get("subject").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let r = m.get("relation").and_then(|v| v.as_str()).unwrap_or("").trim();
         let o = m.get("obj").and_then(|v| v.as_str()).unwrap_or("").trim();
         if !s.is_empty() && !r.is_empty() && !o.is_empty() {
             return format!("{s} -[{r}]-> {o}");
@@ -158,8 +408,7 @@ fn hit_context_text(hit: &Value) -> String {
     let raw = hit
         .get("snippet")
         .filter(|v| py_truthy(v))
-        .or_else(|| hit.get("content").filter(|v| py_truthy(v)))
-        .or_else(|| hit.get("text").filter(|v| py_truthy(v)));
+        .or_else(|| hit.get("content").filter(|v| py_truthy(v)));
     match raw {
         Some(v) => clean_sdk_context_text(&py_str_value(Some(v))),
         None => String::new(),
@@ -183,30 +432,43 @@ fn format_hit_source(hit: &Value) -> String {
     }
 }
 
-fn unwrap_data(value: &Value) -> &Value {
-    if value.get("status").and_then(Value::as_str).is_some() {
-        if let Some(data) = value.get("data") {
-            return data;
-        }
-    }
-    value
+fn preference_item_entry(item: &Value) -> Option<(String, Value)> {
+    let view = item_view(item);
+    let key = view
+        .get("key")
+        .or_else(|| view.get("name"))
+        .or_else(|| item.get("key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|k| !k.is_empty())?
+        .to_string();
+    let value = view
+        .get("value")
+        .or_else(|| view.get("content"))
+        .or_else(|| item.get("value"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    Some((key, value))
 }
 
-/// Python `file_first.py` only expires WM. Guard local `entry_expired` with a
-/// section/metadata tier check so pre-W2 `local.rs` cannot drop non-WM hits here.
-fn item_expired_for_section(item: &Value, section: &str) -> bool {
-    if section != "wm" {
-        return false;
-    }
-    if let Some(meta) = item.get("metadata").and_then(Value::as_object) {
-        if entry_expired(meta) {
-            return true;
-        }
-    }
-    item.as_object().is_some_and(entry_expired)
+/// True when a preferences object is a single canonical 11-key preference item
+/// (`{key, value, type, recorded_at, ...}`) rather than a `{name: native}` map.
+fn is_canonical_preference_item(map: &serde_json::Map<String, Value>) -> bool {
+    map.get("key").and_then(Value::as_str).is_some()
+        && (map.contains_key("type")
+            || map.contains_key("recorded_at")
+            || map.contains_key("valid_from")
+            || map.len() >= 4)
 }
 
-fn format_preferences_section(data: Option<&Value>) -> String {
+/// Deterministic preferences block: `- {key}: {value}` sorted by `key`
+/// ascending (the only user-level memory placed in `stable_prefix`).
+///
+/// Accepts the `/read` map shape `{name: native}` (no per-key timestamps),
+/// a single canonical 11-key item, or an array of canonical items (later
+/// entries win on duplicate keys). Values are never JSON-encoded unless they
+/// are non-string (string values render as-is).
+fn format_preferences_section(data: Option<&Value>, filters: &TimeFilters) -> String {
     let Some(raw) = data else {
         return String::new();
     };
@@ -214,44 +476,55 @@ fn format_preferences_section(data: Option<&Value>) -> String {
     if !py_truthy(data) {
         return String::new();
     }
-    let mut lines = vec!["## User Preferences".to_string()];
-    match data {
-        Value::Object(map) => {
-            for (k, v) in map.iter().take(50) {
-                if item_expired_for_section(v, "preferences") {
-                    continue;
-                }
-                lines.push(format!("- {k}: {}", py_str_value(Some(v))));
-            }
-        }
+    let entries: Vec<(String, Value)> = match data {
         Value::Array(arr) => {
-            for item in arr.iter().take(50) {
-                if item_expired_for_section(item, "preferences") {
+            let mut by_key: BTreeMap<String, Value> = BTreeMap::new();
+            for item in arr {
+                if !item_passes_context_filters(item, filters) {
                     continue;
                 }
-                let Some(obj) = item.as_object() else {
-                    continue;
-                };
-                let key = obj
-                    .get("key")
-                    .filter(|v| py_truthy(v))
-                    .or_else(|| obj.get("name").filter(|v| py_truthy(v)));
-                let value = obj
-                    .get("value")
-                    .filter(|v| py_truthy(v))
-                    .or_else(|| obj.get("content"));
-                if let (Some(k), Some(v)) = (key, value) {
-                    if !v.is_null() {
-                        lines.push(format!(
-                            "- {}: {}",
-                            py_str_value(Some(k)),
-                            py_str_value(Some(v))
-                        ));
-                    }
+                if let Some((k, v)) = preference_item_entry(item) {
+                    by_key.insert(k, v);
                 }
             }
+            by_key.into_iter().collect()
         }
-        _ => {}
+        Value::Object(map) if is_canonical_preference_item(map) => {
+            if !item_passes_context_filters(data, filters) {
+                Vec::new()
+            } else {
+                preference_item_entry(data).into_iter().collect()
+            }
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map
+                .iter()
+                .filter(|(k, _)| {
+                    !k.starts_with('_')
+                        && !matches!(
+                            k.as_str(),
+                            "metadata"
+                                | "expires_at_s"
+                                | "ttl_s"
+                                | "degraded"
+                                | "created_at"
+                                | "updated_at"
+                        )
+                })
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            entries.sort_by_key(|(k, _)| k.clone());
+            entries
+        }
+        _ => Vec::new(),
+    };
+    let mut lines = vec![PREFERENCES_SECTION_HEADER.to_string()];
+    for (k, v) in entries {
+        if v.is_null() {
+            continue;
+        }
+        lines.push(format!("- {k}: {}", value_display(&v)));
     }
     if lines.len() > 1 {
         lines.join("\n")
@@ -260,42 +533,80 @@ fn format_preferences_section(data: Option<&Value>) -> String {
     }
 }
 
-fn format_stm_section(data: Option<&Value>) -> String {
+fn stm_item_text(item: &Value) -> Option<String> {
+    if !item.is_object() {
+        return clean_opt_text(Some(item));
+    }
+    for cand in [
+        item_view(item).get("summary"),
+        item_view(item).get("final_answer"),
+        item_view(item).get("text"),
+        item_view(item).get("conversation_summary"),
+        item.get("summary"),
+        item.get("final_answer"),
+        item.get("text"),
+        item.get("conversation_summary"),
+        item.get("content"),
+        item.get("snippet"),
+    ] {
+        if let Some(cleaned) = clean_opt_text(cand) {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+fn stm_sort_key(item: &Value) -> (bool, i64, String, String) {
+    let from_turn = view_i64(item, "covers_from_turn");
+    let recorded = view_str(item, "recorded_at").unwrap_or("").to_string();
+    let created = view_str(item, "created_at").unwrap_or("").to_string();
+    (from_turn.is_none(), from_turn.unwrap_or(0), recorded, created)
+}
+
+/// Chronological (oldest → newest) STM chunk summaries, each rendered ONCE.
+fn format_stm_section(data: Option<&Value>, filters: &TimeFilters) -> String {
     let Some(raw) = data else {
         return String::new();
     };
     let data = unwrap_data(raw);
-    let Some(items) = data.as_array() else {
-        return String::new();
+    let items: Vec<Value> = match data {
+        Value::Array(arr) => arr
+            .iter()
+            .filter(|it| item_passes_context_filters(it, filters))
+            .cloned()
+            .collect(),
+        Value::Object(obj) => {
+            if let Some(Value::Array(arr)) = obj.get("items").or_else(|| obj.get("results")) {
+                arr.iter()
+                    .filter(|it| item_passes_context_filters(it, filters))
+                    .cloned()
+                    .collect()
+            } else if item_passes_context_filters(data, filters) {
+                vec![data.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
     };
     if items.is_empty() {
         return String::new();
     }
-    let mut lines = vec!["## Recent Conversation Memory".to_string()];
-    for item in items.iter().take(10) {
-        if item_expired_for_section(item, "stm") {
+    let mut sorted = items;
+    sorted.sort_by_key(stm_sort_key);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut lines = vec![STM_SECTION_HEADER.to_string()];
+    for item in &sorted {
+        let Some(text) = stm_item_text(item) else {
+            continue;
+        };
+        if !seen.insert(text.clone()) {
             continue;
         }
-        let raw_text = if let Some(obj) = item.as_object() {
-            [
-                "final_answer",
-                "summary",
-                "conversation_summary",
-                "content",
-                "snippet",
-            ]
-            .iter()
-            .filter_map(|k| obj.get(*k))
-            .find(|v| py_truthy(v))
-            .map(|v| py_str_value(Some(v)))
-            .unwrap_or_default()
-        } else {
-            py_str_value(Some(item))
-        };
-        let cleaned = clean_sdk_context_text(&raw_text);
-        if !cleaned.is_empty() {
-            lines.push(format!("- {cleaned}"));
-        }
+        let mut hints = hint_occurred_stm(item);
+        hints.push_str(&hint_valid(item));
+        hints.push_str(&hint_relationship(item));
+        lines.push(format!("- {text}{hints}"));
     }
     if lines.len() > 1 {
         lines.join("\n")
@@ -304,12 +615,9 @@ fn format_stm_section(data: Option<&Value>) -> String {
     }
 }
 
-fn format_hits_section(
-    title: &str,
-    data: Option<&Value>,
-    include_sources: bool,
-    tier: &str,
-) -> String {
+/// Semantic hits: `hit.data.text` (fallback `hit_context_text`) with concise
+/// time/relationship suffixes and optional `(path:line)` sources.
+fn format_hits_section(data: Option<&Value>, include_sources: bool, filters: &TimeFilters) -> String {
     let Some(raw) = data else {
         return String::new();
     };
@@ -328,15 +636,16 @@ fn format_hits_section(
     if hits.is_empty() {
         return String::new();
     }
-    let mut lines = vec![format!("## {title}")];
+    let mut lines = vec![SEMANTIC_SECTION_HEADER.to_string()];
     for hit in hits.iter().take(20) {
-        if item_expired_for_section(hit, tier) {
+        if !item_passes_context_filters(hit, filters) {
             continue;
         }
         let text = hit_context_text(hit);
         if text.is_empty() {
             continue;
         }
+        let hints = inline_hints(hit, &["occurred_at"]);
         let source = if include_sources {
             format_hit_source(hit)
         } else {
@@ -347,68 +656,13 @@ fn format_hits_section(
         } else {
             format!(" ({source})")
         };
-        lines.push(format!("- {text}{suffix}"));
+        lines.push(format!("- {text}{hints}{suffix}"));
     }
     if lines.len() > 1 {
         lines.join("\n")
     } else {
         String::new()
     }
-}
-
-fn format_wm_section(data: Option<&Value>, include_sources: bool) -> String {
-    let Some(raw) = data else {
-        return String::new();
-    };
-    let data = unwrap_data(raw);
-    if !py_truthy(data) {
-        return String::new();
-    }
-    if item_expired_for_section(data, "wm") {
-        return String::new();
-    }
-    if let Some(obj) = data.as_object() {
-        if obj.contains_key("hits") || obj.contains_key("results") || obj.get("state").is_some() {
-            if obj.contains_key("state")
-                && !obj.contains_key("hits")
-                && !obj.contains_key("results")
-            {
-                let state = obj.get("state").unwrap_or(data);
-                return format_wm_section(Some(state), include_sources);
-            }
-            return format_hits_section("Working Memory", Some(data), include_sources, "wm");
-        }
-        let mut entries: Vec<_> = obj
-            .iter()
-            .filter(|(k, v)| {
-                !k.starts_with('_')
-                    && !matches!(
-                        k.as_str(),
-                        "metadata"
-                            | "expires_at_s"
-                            | "ttl_s"
-                            | "degraded"
-                            | "created_at"
-                            | "updated_at"
-                    )
-                    && !v.is_null()
-            })
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-        let mut lines = vec!["## Working Memory".to_string()];
-        for (k, v) in entries.into_iter().take(50) {
-            if item_expired_for_section(v, "wm") {
-                continue;
-            }
-            lines.push(format!("- {k}: {}", py_str_value(Some(v))));
-        }
-        return if lines.len() > 1 {
-            lines.join("\n")
-        } else {
-            String::new()
-        };
-    }
-    format_hits_section("Working Memory", Some(data), include_sources, "wm")
 }
 
 fn fill_scope<T: ScopeTarget>(
@@ -452,11 +706,12 @@ struct ContextSlots {
     prefs: Option<Value>,
     stm: Option<Value>,
     sem: Option<Value>,
-    graph: Option<Value>,
-    wm: Option<Value>,
 }
 
-fn planned_counts(req: &ContextRequest) -> (bool, bool, bool, bool, bool) {
+/// Which of the 3 memory lanes are selected for this request.
+/// Legacy `include_graph` / `include_wm` / `graph_top_k` / `task_id` are never
+/// consulted: there is no `graph` or `wm` lane.
+fn planned_counts(req: &ContextRequest) -> (bool, bool, bool) {
     let pref = req.include_preferences
         && !req
             .user_id
@@ -472,29 +727,23 @@ fn planned_counts(req: &ContextRequest) -> (bool, bool, bool, bool, bool) {
             .map(str::trim)
             .unwrap_or("")
             .is_empty()
-        && req.stm_last_k > 0;
+        && (req.stm_last_k > 0 || exclude_turns(req).is_some());
     let sem_top_k = req.semantic_top_k.unwrap_or(req.top_k);
     let sem = !req.query.trim().is_empty() && req.include_semantic && sem_top_k > 0;
-    let graph_top_k = req.graph_top_k.unwrap_or(req.top_k);
-    let graph = !req.query.trim().is_empty() && req.include_graph && graph_top_k > 0;
-    let wm = req.include_wm
-        && !req
-            .task_id
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty();
-    (pref, stm, sem, graph, wm)
+    (pref, stm, sem)
 }
 
+/// Outbound batch-retrieve queries for the `byrag_http` single-round-trip path.
+/// Lane names are exactly `preferences`, `stm`, `semantic`.
 fn build_retrieve_queries(req: &ContextRequest) -> Vec<RetrieveQuery> {
-    let (want_pref, want_stm, want_sem, want_graph, want_wm) = planned_counts(req);
+    let (want_pref, want_stm, want_sem) = planned_counts(req);
     let mut queries = Vec::new();
     if want_pref {
         let mut q = RetrieveQuery::new("preferences", "read");
         q.tier = Some("preferences".into());
         q.user_id = req.user_id.clone();
         q.limit = Some(req.preference_limit);
+        apply_query_time_filters(&mut q, req);
         queries.push(q);
     }
     if want_stm {
@@ -502,14 +751,9 @@ fn build_retrieve_queries(req: &ContextRequest) -> Vec<RetrieveQuery> {
         q.tier = Some("stm".into());
         q.conversation_id = req.conversation_id.clone();
         q.user_id = req.user_id.clone();
-        q.limit = Some(req.stm_last_k);
-        queries.push(q);
-    }
-    if want_wm {
-        let mut q = RetrieveQuery::new("wm", "read");
-        q.tier = Some("wm".into());
-        q.task_id = req.task_id.clone();
-        q.user_id = req.user_id.clone();
+        q.limit = Some(stm_limit(req));
+        q.exclude_recent_turns = exclude_turns(req);
+        apply_query_time_filters(&mut q, req);
         queries.push(q);
     }
     if want_sem {
@@ -518,53 +762,52 @@ fn build_retrieve_queries(req: &ContextRequest) -> Vec<RetrieveQuery> {
         q.tiers = Some(vec!["semantic".into()]);
         q.query = Some(req.query.trim().to_string());
         q.top_k = Some(req.semantic_top_k.unwrap_or(req.top_k));
-        queries.push(q);
-    }
-    if want_graph {
-        let mut q = RetrieveQuery::new("graph", "search");
-        q.tier = Some("graph".into());
-        q.tiers = Some(vec!["graph".into()]);
-        q.query = Some(req.query.trim().to_string());
-        q.top_k = Some(req.graph_top_k.unwrap_or(req.top_k));
+        apply_query_time_filters(&mut q, req);
         queries.push(q);
     }
     queries
+}
+
+fn apply_query_time_filters(q: &mut RetrieveQuery, req: &ContextRequest) {
+    q.as_of = req.as_of.clone();
+    q.valid_at = req.valid_at.clone();
+    q.include_superseded = Some(req.include_superseded);
 }
 
 fn fill_from_retrieve_results(results: Vec<RetrieveItemResult>) -> ContextSlots {
     let mut map: BTreeMap<String, Value> = BTreeMap::new();
     for item in results {
         // Per-query fail-open: ok=false or missing data leaves that section empty.
-        if item.ok {
-            if let Some(mut data) = item.data {
-                if (item.name == "semantic" || item.name == "graph") && data.is_array() {
-                    data = json!({"hits": data});
-                }
-                map.insert(item.name, data);
+        // Only the 3 canonical lane names are accepted.
+        if !item.ok || !matches!(item.name.as_str(), "preferences" | "stm" | "semantic") {
+            continue;
+        }
+        if let Some(mut data) = item.data {
+            if item.name == "semantic" && data.is_array() {
+                data = json!({"hits": data});
             }
+            map.insert(item.name, data);
         }
     }
     ContextSlots {
         prefs: map.remove("preferences"),
         stm: map.remove("stm"),
         sem: map.remove("semantic"),
-        graph: map.remove("graph"),
-        wm: map.remove("wm"),
     }
 }
 
-/// Build agent-ready context.
+/// Build agent-ready context over the 3 memory lanes (`preferences`,
+/// `semantic`, `stm`).
 ///
 /// For `byrag_http` with `AGENT_MEMORY_BYRAG_RETRIEVE_ENABLED=true` (default true),
 /// issues ONE HTTP `/v1/memory/retrieve` round trip (at most ONE backend `retrieve()`
 /// call, 0 fallback calls on success). On 404/501 or when disabled, falls back to
-/// <=4 concurrent per-tier read/search calls. Never invokes an LLM.
+/// <=3 concurrent per-tier read/search calls. Never invokes an LLM, never fetches
+/// `wm`/`graph`/`task_id` lanes.
 ///
-/// Canonical Python `MemoryClient.build_context` section order:
-/// system prompt -> Memory Use Rules -> preferences -> STM -> semantic -> graph.
-/// `prefix_stable` is false whenever retrieval is degraded, STM/WM were selected,
-/// sources were requested, or truncation occurred.
-/// WM requires an explicit `task_id`; without it the WM lane is intentionally skipped.
+/// `content` section order: system prompt → Memory Use Rules → `stable_prefix`
+/// (preferences) → `dynamic_context` (semantic → STM). See the module docs for
+/// the exact `stable_prefix` / `dynamic_context` / `prefix_stable` definitions.
 /// `max_chars == 0` means unlimited; otherwise Python slices `max_chars` characters,
 /// trims trailing whitespace, and appends `"\n..."`.
 pub async fn build_context_for(
@@ -580,6 +823,9 @@ pub async fn build_context_for_with_timeout_ms(
     raw_timeout_ms: u64,
 ) -> Result<ContextData, BackendError> {
     require_scope(&req.tenant_id, &req.workspace_id)?;
+    // Invalid `as_of`/`valid_at` is an explicit bad query parameter: 422, never
+    // silently degraded, even when `fail_open` is true.
+    let _time_filters = TimeFilters::from_context(&req)?;
 
     let use_batch = backend.name() == "byrag_http" && byrag_retrieve_enabled();
     let timeout_ms = clamp_context_retrieve_timeout_ms(raw_timeout_ms);
@@ -619,7 +865,7 @@ pub async fn build_context_for_with_timeout_ms(
                 amf_metrics::METRICS.inc_counter("context_retrieve_fanout_fallback");
                 tracing::info!(
                     status = e.status,
-                    "batch retrieve unavailable; using <=4 concurrent per-tier calls"
+                    "batch retrieve unavailable; using <=3 concurrent per-tier calls"
                 );
             }
             Ok(Err(e)) => {
@@ -667,7 +913,10 @@ async fn build_context_fanout(
     backend: &dyn MemoryBackend,
     req: ContextRequest,
 ) -> Result<ContextData, BackendError> {
-    let (want_pref, want_stm, want_sem, want_graph, want_wm) = planned_counts(&req);
+    let (want_pref, want_stm, want_sem) = planned_counts(&req);
+    let stm_read_limit = stm_limit(&req);
+    let stm_exclude = exclude_turns(&req);
+    let sem_top_k = req.semantic_top_k.unwrap_or(req.top_k);
 
     let pref_fut = async {
         if !want_pref {
@@ -677,20 +926,14 @@ async fn build_context_fanout(
             backend
                 .read(fill_scope(
                     ReadRequest {
-                        tenant_id: String::new(),
-                        workspace_id: String::new(),
                         tier: "preferences".into(),
-                        conversation_id: None,
-                        task_id: None,
                         user_id: req.user_id.clone(),
-                        key: None,
-                        query: None,
                         limit: Some(req.preference_limit),
-                        top_k: None,
-                        scopes: None,
-                        actor_user_id: None,
-                        actor_role: None,
-            ..Default::default()},
+                        as_of: req.as_of.clone(),
+                        valid_at: req.valid_at.clone(),
+                        include_superseded: req.include_superseded,
+                        ..Default::default()
+                    },
                     &req.tenant_id,
                     &req.workspace_id,
                     &req.actor_user_id,
@@ -707,20 +950,16 @@ async fn build_context_fanout(
             backend
                 .read(fill_scope(
                     ReadRequest {
-                        tenant_id: String::new(),
-                        workspace_id: String::new(),
                         tier: "stm".into(),
                         conversation_id: req.conversation_id.clone(),
-                        task_id: None,
                         user_id: req.user_id.clone(),
-                        key: None,
-                        query: None,
-                        limit: Some(req.stm_last_k),
-                        top_k: None,
-                        scopes: None,
-                        actor_user_id: None,
-                        actor_role: None,
-            ..Default::default()},
+                        limit: Some(stm_read_limit),
+                        exclude_recent_turns: stm_exclude,
+                        as_of: req.as_of.clone(),
+                        valid_at: req.valid_at.clone(),
+                        include_superseded: req.include_superseded,
+                        ..Default::default()
+                    },
                     &req.tenant_id,
                     &req.workspace_id,
                     &req.actor_user_id,
@@ -729,7 +968,6 @@ async fn build_context_fanout(
                 .await,
         )
     };
-    let sem_top_k = req.semantic_top_k.unwrap_or(req.top_k);
     let sem_fut = async {
         if !want_sem {
             return None;
@@ -738,45 +976,14 @@ async fn build_context_fanout(
             backend
                 .search(fill_scope(
                     SearchRequest {
-                        tenant_id: String::new(),
-                        workspace_id: String::new(),
                         query: req.query.trim().to_string(),
                         top_k: sem_top_k,
                         tiers: Some(vec!["semantic".into()]),
-                        scopes: None,
-                        memory_kinds: None,
-                        path_prefixes: None,
-                        actor_user_id: None,
-                        actor_role: None,
-            ..Default::default()},
-                    &req.tenant_id,
-                    &req.workspace_id,
-                    &req.actor_user_id,
-                    &req.actor_role,
-                ))
-                .await,
-        )
-    };
-    let graph_top_k = req.graph_top_k.unwrap_or(req.top_k);
-    let graph_fut = async {
-        if !want_graph {
-            return None;
-        }
-        Some(
-            backend
-                .search(fill_scope(
-                    SearchRequest {
-                        tenant_id: String::new(),
-                        workspace_id: String::new(),
-                        query: req.query.trim().to_string(),
-                        top_k: graph_top_k,
-                        tiers: Some(vec!["graph".into()]),
-                        scopes: None,
-                        memory_kinds: None,
-                        path_prefixes: None,
-                        actor_user_id: None,
-                        actor_role: None,
-            ..Default::default()},
+                        as_of: req.as_of.clone(),
+                        valid_at: req.valid_at.clone(),
+                        include_superseded: req.include_superseded,
+                        ..Default::default()
+                    },
                     &req.tenant_id,
                     &req.workspace_id,
                     &req.actor_user_id,
@@ -786,43 +993,9 @@ async fn build_context_fanout(
         )
     };
 
-    let wm_fut = async {
-        if !want_wm {
-            return None;
-        }
-        Some(
-            backend
-                .read(fill_scope(
-                    ReadRequest {
-                        tenant_id: String::new(),
-                        workspace_id: String::new(),
-                        tier: "wm".into(),
-                        conversation_id: None,
-                        task_id: req.task_id.clone(),
-                        user_id: req.user_id.clone(),
-                        key: None,
-                        query: None,
-                        limit: None,
-                        top_k: None,
-                        scopes: None,
-                        actor_user_id: None,
-                        actor_role: None,
-            ..Default::default()},
-                    &req.tenant_id,
-                    &req.workspace_id,
-                    &req.actor_user_id,
-                    &req.actor_role,
-                ))
-                .await,
-        )
-    };
-
-    // `join!` polls all lanes concurrently without spawning extra tasks.
-    let (pref, stm, sem, graph, wm) = join!(pref_fut, stm_fut, sem_fut, graph_fut, wm_fut);
-    let calls = [want_pref, want_stm, want_sem, want_graph, want_wm]
-        .into_iter()
-        .filter(|x| *x)
-        .count();
+    // `join!` polls all three lanes concurrently without spawning extra tasks.
+    let (pref, stm, sem) = join!(pref_fut, stm_fut, sem_fut);
+    let calls = [want_pref, want_stm, want_sem].into_iter().filter(|x| *x).count();
     let mut degraded = false;
 
     let unwrap_res = |r: Option<Result<Value, BackendError>>,
@@ -854,34 +1027,15 @@ async fn build_context_fanout(
         prefs: unwrap_res(pref, "preferences", &mut degraded)?,
         stm: unwrap_res(stm, "stm", &mut degraded)?,
         sem: unwrap_res(sem, "semantic", &mut degraded)?,
-        graph: unwrap_res(graph, "graph", &mut degraded)?,
-        wm: unwrap_res(wm, "wm", &mut degraded)?,
     };
-    // WM is only read with an explicit task_id; record when it was skipped.
-    let wm_intentionally_skipped = req.include_wm
-        && req
-            .task_id
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty();
-    if wm_intentionally_skipped {
-        tracing::info!("context WM lane skipped: include_wm=true requires task_id");
-    }
     Ok(assemble_context(&req, &slots, calls, degraded))
 }
 
 fn slots_have_degraded_flags(slots: &ContextSlots) -> bool {
-    [
-        &slots.prefs,
-        &slots.stm,
-        &slots.sem,
-        &slots.graph,
-        &slots.wm,
-    ]
-    .into_iter()
-    .flatten()
-    .any(|v| v.get("degraded").and_then(Value::as_bool).unwrap_or(false))
+    [&slots.prefs, &slots.stm, &slots.sem]
+        .into_iter()
+        .flatten()
+        .any(|v| v.get("degraded").and_then(Value::as_bool).unwrap_or(false))
 }
 
 fn assemble_context(
@@ -890,8 +1044,37 @@ fn assemble_context(
     backend_calls: usize,
     degraded: bool,
 ) -> ContextData {
-    // Python `MemoryClient.build_context` canonical section order:
-    // system_prompt -> Memory Use Rules -> Preferences -> STM -> Semantic -> Graph.
+    // `TimeFilters::default()` is only reachable when `from_context` failed in
+    // `build_context_for_with_timeout_ms` (invalid timestamps are rejected
+    // before any assembly), so no filter is applied to the degraded shell.
+    let filters = TimeFilters::from_context(req).unwrap_or_default();
+    let (want_pref, want_stm, want_sem) = planned_counts(req);
+
+    // 1. Cache-stable prefix: preferences only (sorted by key).
+    let stable_prefix = if want_pref {
+        format_preferences_section(slots.prefs.as_ref(), &filters)
+    } else {
+        String::new()
+    };
+    // 2. Per-turn dynamic block: semantic (first) then STM (second).
+    let sem_sec = if want_sem {
+        format_hits_section(slots.sem.as_ref(), req.include_sources, &filters)
+    } else {
+        String::new()
+    };
+    let stm_sec = if want_stm {
+        format_stm_section(slots.stm.as_ref(), &filters)
+    } else {
+        String::new()
+    };
+    let dynamic_parts: Vec<&str> = [sem_sec.as_str(), stm_sec.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    let dynamic_context = dynamic_parts.join("\n\n");
+
+    // 3. Legacy combined content:
+    //    system_prompt -> rules -> stable_prefix -> dynamic_context.
     let mut sections = Vec::new();
     if let Some(sp) = req
         .system_prompt
@@ -902,52 +1085,12 @@ fn assemble_context(
         sections.push(sp.to_string());
     }
     sections.push(SDK_MEMORY_CONTEXT_RULES.trim().to_string());
-
-    let (want_pref, want_stm, want_sem, want_graph, want_wm) = planned_counts(req);
-    let pref_sec = if want_pref {
-        format_preferences_section(slots.prefs.as_ref())
-    } else {
-        String::new()
-    };
-    let stm_sec = if want_stm {
-        format_stm_section(slots.stm.as_ref())
-    } else {
-        String::new()
-    };
-    let sem_sec = if want_sem {
-        format_hits_section(
-            "Relevant Semantic Facts",
-            slots.sem.as_ref(),
-            req.include_sources,
-            "semantic",
-        )
-    } else {
-        String::new()
-    };
-    let graph_sec = if want_graph {
-        format_hits_section(
-            "Knowledge Graph",
-            slots.graph.as_ref(),
-            req.include_sources,
-            "graph",
-        )
-    } else {
-        String::new()
-    };
-    let wm_sec = if want_wm {
-        format_wm_section(slots.wm.as_ref(), req.include_sources)
-    } else {
-        String::new()
-    };
-    let memory_sections = [pref_sec, stm_sec, sem_sec, graph_sec, wm_sec];
-    let memory_section_present = memory_sections.iter().any(|s| !s.is_empty());
-    for s in memory_sections {
-        if !s.is_empty() {
-            sections.push(s);
-        }
+    if !stable_prefix.is_empty() {
+        sections.push(stable_prefix.clone());
     }
-    // Optional extension: WM is task-scoped in ContextRequest (Python SDK build_context
-    // has no WM lane); place it after Knowledge Graph only when explicitly requested.
+    if !dynamic_context.is_empty() {
+        sections.push(dynamic_context.clone());
+    }
     let full_content = sections
         .iter()
         .filter(|s| !s.trim().is_empty())
@@ -957,19 +1100,17 @@ fn assemble_context(
     let truncated = req.max_chars > 0 && full_content.chars().count() > req.max_chars;
     let content = truncate_chars(&full_content, req.max_chars);
     let prompt_chars = content.chars().count();
-    let wm_intentionally_skipped = req.include_wm
-        && req
-            .task_id
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty();
-    let volatile_requested = want_stm || want_wm;
+
+    let memory_section_present = !stable_prefix.is_empty() || !dynamic_context.is_empty();
+    // Honest `prefix_stable`: the legacy combined `content` is byte-stable
+    // across turns only when no query-ranked semantic and no volatile STM lane
+    // is included, retrieval is not degraded, nothing was truncated/changed by
+    // sources, and at least one memory section is present.
     let prefix_stable = !degraded
-        && !volatile_requested
-        && !req.include_sources
-        && !wm_intentionally_skipped
         && !truncated
+        && !req.include_sources
+        && !want_sem
+        && !want_stm
         && memory_section_present
         && prompt_chars > 0;
     if prefix_stable {
@@ -996,5 +1137,7 @@ fn assemble_context(
         prompt_chars,
         degraded,
         state: state.to_string(),
-            ..Default::default()}
+        stable_prefix,
+        dynamic_context,
+    }
 }
