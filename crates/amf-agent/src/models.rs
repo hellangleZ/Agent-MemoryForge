@@ -44,23 +44,23 @@ impl ChatMessage {
         }
     }
 
+    pub fn is_valid_role(role: &str) -> bool {
+        matches!(role, "system" | "user" | "assistant" | "tool")
+    }
+
     pub fn to_value(&self) -> Value {
         let mut obj = Map::new();
         obj.insert("role".into(), Value::String(self.role.clone()));
-        obj.insert(
-            "content".into(),
-            self.content
-                .clone()
-                .map(Value::String)
-                .unwrap_or(Value::Null),
-        );
-        if let Some(v) = &self.tool_call_id {
+        if let Some(ref c) = self.content {
+            obj.insert("content".into(), Value::String(c.clone()));
+        }
+        if let Some(ref v) = self.tool_call_id {
             obj.insert("tool_call_id".into(), Value::String(v.clone()));
         }
-        if let Some(v) = &self.tool_name {
+        if let Some(ref v) = self.tool_name {
             obj.insert("tool_name".into(), Value::String(v.clone()));
         }
-        if let Some(v) = &self.tool_arguments {
+        if let Some(ref v) = self.tool_arguments {
             obj.insert("tool_arguments".into(), Value::Object(v.clone()));
         }
         Value::Object(obj)
@@ -90,26 +90,36 @@ pub struct ChatRequest {
     pub system_prompt: Option<String>,
 }
 
+impl ChatRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        for m in &self.messages {
+            if !ChatMessage::is_valid_role(&m.role) {
+                return Err(format!("Invalid role: {}", m.role));
+            }
+        }
+        if self.agent.trim().is_empty() {
+            return Err("agent must not be empty".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChatResponse {
     pub status: String,
     pub conversation_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub trace_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub answer: Option<String>,
     #[serde(default)]
     pub messages: Vec<ChatMessage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub error: Option<String>,
 }
 
 impl ChatResponse {
-    pub fn error(
-        conversation_id: impl Into<String>,
-        trace_id: Option<String>,
-        message: impl Into<String>,
-    ) -> Self {
+    pub fn error(conversation_id: impl Into<String>, trace_id: Option<String>, message: impl Into<String>) -> Self {
         Self {
             status: "error".into(),
             conversation_id: conversation_id.into(),
@@ -119,25 +129,26 @@ impl ChatResponse {
             error: Some(message.into()),
         }
     }
+
+    pub fn success(conversation_id: impl Into<String>, trace_id: impl Into<String>, answer: impl Into<String>, messages: Vec<ChatMessage>) -> Self {
+        Self {
+            status: "success".into(),
+            conversation_id: conversation_id.into(),
+            trace_id: Some(trace_id.into()),
+            answer: Some(answer.into()),
+            messages,
+            error: None,
+        }
+    }
 }
 
-/// SSE event for `POST /v1/chat/stream`.
-/// Use `to_sse_frame()` to serialize exactly as Python `event: <name>\ndata: <json>\n\n`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ChatStreamEvent {
-    Meta {
-        conversation_id: String,
-        trace_id: String,
-    },
-    Token {
-        text: String,
-    },
+    Meta { conversation_id: String, trace_id: String },
+    Token { text: String },
     Tool(Map<String, Value>),
-    Error {
-        detail: Value,
-        #[serde(default)]
-        error: Option<String>,
-    },
+    Step(Map<String, Value>),
+    Error { detail: Value, #[serde(default)] error: Option<String> },
     Done,
 }
 
@@ -147,6 +158,7 @@ impl ChatStreamEvent {
             Self::Meta { .. } => "meta",
             Self::Token { .. } => "token",
             Self::Tool(_) => "tool",
+            Self::Step(_) => "step",
             Self::Error { .. } => "error",
             Self::Done => "done",
         }
@@ -154,12 +166,11 @@ impl ChatStreamEvent {
 
     pub fn data_json(&self) -> Value {
         match self {
-            Self::Meta {
-                conversation_id,
-                trace_id,
-            } => serde_json::json!({"conversation_id": conversation_id, "trace_id": trace_id}),
+            Self::Meta { conversation_id, trace_id } => {
+                serde_json::json!({"conversation_id": conversation_id, "trace_id": trace_id})
+            }
             Self::Token { text } => serde_json::json!({"text": text}),
-            Self::Tool(detail) => Value::Object(detail.clone()),
+            Self::Tool(detail) | Self::Step(detail) => Value::Object(detail.clone()),
             Self::Error { detail, error } => serde_json::json!({"detail": detail, "error": error}),
             Self::Done => serde_json::json!({}),
         }

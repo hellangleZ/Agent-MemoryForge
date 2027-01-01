@@ -1,6 +1,25 @@
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+
+pub const PM_MINIMAL_SPEC: &str =
+    "agent_runtime.product.templates.minimal_demo:MyBusinessAgent";
+pub const PM_MINIMAL_ALIAS_SPEC: &str =
+    "agent_runtime.product.templates.minimal_demo:PmMinimalAgent";
+pub const CODE_ASSISTANT_SPEC: &str =
+    "agent_runtime.product.templates.code_assistant:CodeAssistantDemoAgent";
+pub const CODE_ASSISTANT_AGENT_SPEC: &str =
+    "agent_runtime.product.templates.code_assistant:CodeAssistantAgent";
+pub const CODE_TEAM_SPEC: &str = "agent_runtime.product.templates.code_team:CodeTeamAgent";
+
+pub const PM_MINIMAL_SYSTEM_PROMPT: &str = "You are a helpful business agent.";
+pub const CODE_ASSISTANT_SYSTEM_PROMPT: &str =
+    "You are an expert software engineering assistant. Help the user write, review, debug, and explain code. Prefer precise, working examples, call out risks and edge cases, and ask clarifying questions when requirements are ambiguous.";
+pub const CODE_ASSISTANT_SDK_SYSTEM_PROMPT: &str =
+    "You are a helpful code assistant. Be concise, propose safe changes, and ask clarifying questions when needed.";
+pub const CODE_TEAM_SYSTEM_PROMPT: &str =
+    "You are a multi-agent coding team coordinator. Produce a plan and delegate tasks. (Collaboration runtime is not enabled yet.)";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentDefinition {
@@ -16,6 +35,12 @@ pub struct AgentDefinition {
     pub custom: bool,
     #[serde(default)]
     pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub memory_config: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
+    pub agent_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,49 +50,40 @@ pub struct DiscoveredAgent {
 }
 
 pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "pm-minimal".into(),
-        AgentDefinition {
-            id: "pm-minimal".into(),
-            name: "pm-minimal".into(),
-            description: Some("Minimal demo agent template".into()),
-            spec: "agent_runtime.product.templates.minimal_demo:MyBusinessAgent".into(),
-            system_prompt: "You are a helpful business agent.".into(),
-            tools: Vec::new(),
-            custom: false,
-            workspace_id: None,
-        },
-    );
-    map.insert(
-        "code-assistant".into(),
-        AgentDefinition {
-            id: "code-assistant".into(),
-            name: "code-assistant".into(),
-            description: Some("Gateway-runnable code assistant".into()),
-            spec: "agent_runtime.product.templates.code_assistant:CodeAssistantDemoAgent".into(),
-            system_prompt: "You are an expert software engineering assistant. Help the user write, review, debug, and explain code. Prefer precise, working examples, call out risks and edge cases, and ask clarifying questions when requirements are ambiguous.".into(),
-            tools: Vec::new(),
-            custom: false,
-            workspace_id: None,
-        },
-    );
-    map.insert(
-        "code_team".into(),
-        AgentDefinition {
-            id: "code_team".into(),
-            name: "code_team".into(),
-            description: Some("Multi-agent coding team template".into()),
-            spec: "agent_runtime.product.templates.code_team:CodeTeamAgent".into(),
-            system_prompt:
-                "You are a multi-agent coding team coordinator. Produce a plan and delegate tasks."
-                    .into(),
-            tools: Vec::new(),
-            custom: false,
-            workspace_id: None,
-        },
-    );
-    map
+    BTreeMap::from([
+        (
+            "code-assistant".into(),
+            AgentDefinition {
+                id: "code-assistant".into(),
+                name: "code-assistant".into(),
+                description: Some("Gateway-runnable code assistant".into()),
+                spec: CODE_ASSISTANT_SPEC.into(),
+                system_prompt: CODE_ASSISTANT_SYSTEM_PROMPT.into(),
+                tools: Vec::new(),
+                custom: false,
+                workspace_id: None,
+                model: None,
+                memory_config: Map::new(),
+                agent_type: Some("demo".into()),
+            },
+        ),
+        (
+            "pm-minimal".into(),
+            AgentDefinition {
+                id: "pm-minimal".into(),
+                name: "pm-minimal".into(),
+                description: Some("Minimal demo business agent template".into()),
+                spec: PM_MINIMAL_SPEC.into(),
+                system_prompt: PM_MINIMAL_SYSTEM_PROMPT.into(),
+                tools: Vec::new(),
+                custom: false,
+                workspace_id: None,
+                model: None,
+                memory_config: Map::new(),
+                agent_type: Some("demo".into()),
+            },
+        ),
+    ])
 }
 
 pub struct AgentRegistry {
@@ -87,102 +103,202 @@ impl AgentRegistry {
         }
     }
 
-    /// Python `discover_product_agents()` public DemoAgent map (exact 2 entries).
+    /// Python `discover_product_agents()` public `DemoAgent` map:
+    /// `code-assistant` and `pm-minimal` (minimal_demo also defines `PmMinimalAgent` as an alias,
+    /// but `setdefault` preserves `MyBusinessAgent` because alphabetical `My...` < `Pm...`).
     pub fn builtin_map(&self) -> BTreeMap<String, DiscoveredAgent> {
         BTreeMap::from([
             (
                 "code-assistant".into(),
                 DiscoveredAgent {
                     key: "code-assistant".into(),
-                    spec: "agent_runtime.product.templates.code_assistant:CodeAssistantDemoAgent"
-                        .into(),
+                    spec: CODE_ASSISTANT_SPEC.into(),
                 },
             ),
             (
                 "pm-minimal".into(),
                 DiscoveredAgent {
                     key: "pm-minimal".into(),
-                    spec: "agent_runtime.product.templates.minimal_demo:MyBusinessAgent".into(),
+                    spec: PM_MINIMAL_SPEC.into(),
                 },
             ),
         ])
     }
 
+    pub fn register_template(&self, def: AgentDefinition) {
+        self.templates.write().insert(def.id.clone(), def);
+    }
+
     pub fn load_portal_config_custom_agents(
         &self,
-        cfg: &serde_json::Value,
+        cfg: &Value,
         tenant_id: &str,
         workspace_id: &str,
     ) -> Vec<AgentDefinition> {
-        let mut out = BTreeMap::new();
-        for (k, def) in self.templates.read().iter() {
-            if k != "code_team" {
-                out.insert(k.clone(), def.clone());
-            }
-        }
-        if let Some(custom) = cfg
-            .get("custom_agents")
-            .and_then(|v| v.get(tenant_id))
-            .and_then(|v| v.get(workspace_id))
-            .and_then(|v| v.as_object())
-        {
-            for (id, val) in custom {
-                let Some(obj) = val.as_object() else {
-                    continue;
-                };
-                out.insert(
-                    id.clone(),
-                    AgentDefinition {
-                        id: id.clone(),
-                        name: obj
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(id)
-                            .to_string(),
-                        description: obj
-                            .get("description")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string),
-                        spec: String::new(),
-                        system_prompt: obj
-                            .get("system_prompt")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        tools: obj
-                            .get("tools")
-                            .and_then(|v| v.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|t| t.as_str().map(str::to_string))
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                        custom: true,
-                        workspace_id: Some(workspace_id.to_string()),
-                    },
-                );
-            }
-        }
-        out.into_values().collect()
+        custom_agents_for_tenant(cfg, tenant_id, workspace_id)
+            .into_iter()
+            .map(|(id, val)| custom_agent_definition(&id, &val, workspace_id))
+            .collect()
     }
 
     pub fn resolve(
         &self,
         name_or_spec: &str,
-        cfg: &serde_json::Value,
+        cfg: &Value,
         tenant_id: &str,
         workspace_id: &str,
     ) -> Option<AgentDefinition> {
-        self.load_portal_config_custom_agents(cfg, tenant_id, workspace_id)
+        let custom = custom_agents_for_tenant(cfg, tenant_id, workspace_id)
             .into_iter()
-            .find(|d| d.id == name_or_spec)
-            .or_else(|| {
-                self.templates
-                    .read()
-                    .values()
-                    .find(|d| d.spec == name_or_spec)
-                    .cloned()
-            })
+            .find(|(k, _)| k == name_or_spec);
+        if let Some((id, val)) = custom {
+            return Some(custom_agent_definition(&id, &val, workspace_id));
+        }
+        if let Some(b) = self.templates.read().get(name_or_spec) {
+            return Some(b.clone());
+        }
+        match name_or_spec {
+            PM_MINIMAL_ALIAS_SPEC => Some(AgentDefinition {
+                id: "pm-minimal".into(),
+                name: "pm-minimal".into(),
+                description: None,
+                spec: PM_MINIMAL_ALIAS_SPEC.into(),
+                system_prompt: PM_MINIMAL_SYSTEM_PROMPT.into(),
+                tools: Vec::new(),
+                custom: false,
+                workspace_id: None,
+                model: None,
+                memory_config: Map::new(),
+                agent_type: Some("demo".into()),
+            }),
+            CODE_ASSISTANT_AGENT_SPEC => Some(AgentDefinition {
+                id: "code-assistant".into(),
+                name: "code-assistant".into(),
+                description: None,
+                spec: CODE_ASSISTANT_AGENT_SPEC.into(),
+                system_prompt: CODE_ASSISTANT_SDK_SYSTEM_PROMPT.into(),
+                tools: Vec::new(),
+                custom: false,
+                workspace_id: None,
+                model: None,
+                memory_config: Map::new(),
+                agent_type: Some("sdk".into()),
+            }),
+            CODE_TEAM_SPEC => Some(AgentDefinition {
+                id: "code_team".into(),
+                name: "code_team".into(),
+                description: Some("Multi-agent coding team template".into()),
+                spec: CODE_TEAM_SPEC.into(),
+                system_prompt: CODE_TEAM_SYSTEM_PROMPT.into(),
+                tools: Vec::new(),
+                custom: false,
+                workspace_id: None,
+                model: None,
+                memory_config: Map::new(),
+                agent_type: Some("team".into()),
+            }),
+            _ => None,
+        }
     }
+
+    /// Resolves the class `load_product_agent` in Python: key, `module:Class`, or unknown.
+    pub fn is_loadable_product_agent(&self, name_or_spec: &str) -> bool {
+        if self.builtin_map().contains_key(name_or_spec)
+            || matches!(
+                name_or_spec,
+                PM_MINIMAL_ALIAS_SPEC | CODE_ASSISTANT_SPEC | PM_MINIMAL_SPEC
+            )
+        {
+            return true;
+        }
+        false
+    }
+}
+
+fn custom_agent_definition(id: &str, val: &Value, workspace_id: &str) -> AgentDefinition {
+    let obj = val.as_object();
+    let get_str = |k: &str| {
+        obj.and_then(|m| m.get(k))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let tools = obj
+        .and_then(|m| m.get("tools"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let memory_config = obj
+        .and_then(|m| m.get("memory_config"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let ws = obj
+        .and_then(|m| m.get("workspace_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| Some(workspace_id.to_string()));
+    AgentDefinition {
+        id: id.to_string(),
+        name: get_str("name").unwrap_or_else(|| id.to_string()),
+        description: get_str("description"),
+        spec: get_str("spec").unwrap_or_default(),
+        system_prompt: get_str("system_prompt").unwrap_or_default(),
+        tools,
+        custom: true,
+        workspace_id: ws,
+        model: get_str("model"),
+        memory_config,
+        agent_type: get_str("type"),
+    }
+}
+
+/// Exact mirror of Python `_custom_agents_for_tenant` + `_get_custom_agent_spec` scoping.
+pub fn custom_agents_for_tenant(
+    cfg: &Value,
+    tenant_id: &str,
+    workspace_id: &str,
+) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    let Some(tenant_agents) = cfg
+        .get("custom_agents")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(tenant_id))
+        .and_then(Value::as_object)
+    else {
+        return out;
+    };
+    if let Some(by_ws) = tenant_agents.get(workspace_id).and_then(Value::as_object) {
+        for (k, v) in by_ws {
+            if v.is_object() {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for (k, v) in tenant_agents {
+        let Some(obj) = v.as_object() else { continue };
+        let has_nested_dict = obj.values().any(Value::is_object) && !obj.contains_key("id");
+        if has_nested_dict {
+            continue;
+        }
+        let ws_ok = obj
+            .get("workspace_id")
+            .and_then(Value::as_str)
+            .map(|w| !w.is_empty() && w != workspace_id)
+            .map(|bad| !bad)
+            .unwrap_or(true);
+        if ws_ok {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+pub fn is_custom_agent(cfg: &Value, tenant_id: &str, workspace_id: &str, agent_id: &str) -> Option<AgentDefinition> {
+    let map = custom_agents_for_tenant(cfg, tenant_id, workspace_id);
+    let val = map.get(agent_id)?;
+    Some(custom_agent_definition(agent_id, val, workspace_id))
 }

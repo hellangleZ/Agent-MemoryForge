@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use serde_json::Value;
 use std::{pin::Pin, sync::Arc, time::Duration};
+use std::collections::HashMap;
 use tokio::sync::mpsc;
 
 use crate::{
@@ -35,6 +36,19 @@ pub trait LlmClient: Send + Sync {
         tools: &[Value],
         temperature: f64,
     ) -> anyhow::Result<TokenStream>;
+
+    async fn complete_with_prev(
+        &self,
+        model: &str,
+        messages: Vec<Value>,
+        tools: &[Value],
+        temperature: Option<f64>,
+        previous_response_id: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        let _ = (previous_response_id, temperature.is_none());
+        self.complete(model, messages, tools, temperature.unwrap_or(0.2))
+            .await
+    }
 }
 
 #[derive(Clone)]
@@ -54,6 +68,21 @@ pub struct AgentRuntime {
     pub context_hook: Arc<dyn ContextAssemblyHook>,
     pub llm: Option<Arc<dyn LlmClient>>,
     pub http: reqwest::Client,
+    /// Workspace MCP server client cache keyed by `(tenant_id, workspace_id)` and config fingerprint.
+    pub workspace_mcp_cache: Arc<
+        parking_lot::Mutex<
+            HashMap<
+                String,
+                (String, HashMap<String, Arc<dyn crate::mcp::McpClient>>),
+            >,
+        >,
+    >,
+    /// Custom workspace tool handlers registered programmatically (used by tests and custom callers).
+    pub run_owner_cache: Arc<
+        parking_lot::Mutex<HashMap<String, Vec<(String, String)>>>,
+    >,
+    /// Non-streaming LLM invoker for explicit `run_turn_with_call` callers.
+    pub conversation_store: Arc<crate::conversation::CompatConversationStore>,
 }
 
 impl Clone for AgentRuntime {
@@ -65,6 +94,9 @@ impl Clone for AgentRuntime {
             context_hook: self.context_hook.clone(),
             llm: self.llm.clone(),
             http: self.http.clone(),
+            workspace_mcp_cache: self.workspace_mcp_cache.clone(),
+            run_owner_cache: self.run_owner_cache.clone(),
+            conversation_store: self.conversation_store.clone(),
         }
     }
 }
@@ -84,6 +116,7 @@ pub struct ChatExecution {
     pub response: ChatResponse,
     pub http_status: u16,
     pub error_detail: Option<Value>,
+    pub streamed_tokens: bool,
 }
 
 impl ChatExecution {
@@ -92,12 +125,25 @@ impl ChatExecution {
             response: resp,
             http_status: 200,
             error_detail: None,
+            streamed_tokens: false,
+        }
+    }
+
+    pub(crate) fn http_error(status: u16, detail: Value, message: &str, conv_id: &str, trace_id: &str) -> Self {
+        Self {
+            response: ChatResponse::error(conv_id, Some(trace_id.to_string()), message.to_string()),
+            http_status: status,
+            error_detail: Some(detail),
+            streamed_tokens: false,
         }
     }
 }
 
 impl AgentRuntime {
     pub fn new(deps: AgentRuntimeDeps) -> Self {
+        let conversation_store = crate::conversation::CompatConversationStore::new(Some(
+            deps.conversation_store.clone(),
+        ));
         Self {
             deps,
             agents: Arc::new(AgentRegistry::new()),
@@ -108,6 +154,9 @@ impl AgentRuntime {
                 .timeout(Duration::from_secs(60))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
+            workspace_mcp_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            run_owner_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            conversation_store,
         }
     }
 
@@ -160,7 +209,7 @@ impl AgentRuntime {
         let rt = self.clone();
         tokio::spawn(async move {
             let exec = rt.run_turn(req, ctx, Some(tx.clone())).await;
-            if exec.http_status != 200 || exec.response.status != "success" {
+            if exec.response.status != "success" {
                 let err_text = exec
                     .response
                     .error
@@ -171,12 +220,12 @@ impl AgentRuntime {
                     .unwrap_or_else(|| Value::String("chat failed".into()));
                 let _ = tx
                     .send(ChatStreamEvent::Error {
-                        detail,
+                        detail: if detail.is_string() { Value::String("chat failed".into()) } else { detail },
                         error: Some(err_text),
                     })
                     .await;
-                let _ = tx.send(ChatStreamEvent::Done).await;
             }
+            let _ = tx.send(ChatStreamEvent::Done).await;
         });
         Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))
     }

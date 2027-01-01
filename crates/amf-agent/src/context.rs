@@ -37,33 +37,55 @@ impl ContextAssemblyHook for DefaultContextAssembler {
         req: &ChatRequest,
         _extra: &Map<String, serde_json::Value>,
     ) -> anyhow::Result<ContextData> {
-        let ctx_req = ContextRequest {
+        // Delegate full multi-lane assembly (WM, prefs, STM, semantic fallback queries, graph)
+        // to the Python-compatible context_builder.
+        let actor_role = _extra
+            .get("actor_role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("user")
+            .to_string();
+        let scope = crate::context_builder::MemoryContextScope {
             tenant_id: tenant_id.to_string(),
             workspace_id: workspace_id.to_string(),
-            query: last_user.to_string(),
-            user_id: Some(user_id.to_string()),
-            conversation_id: Some(conversation_id.to_string()),
-            task_id: None,
-            system_prompt: req.system_prompt.clone(),
-            top_k: req.stm_top_k.clamp(1, 50),
-            semantic_top_k: None,
-            graph_top_k: None,
-            stm_last_k: 2,
-            preference_limit: 50,
-            include_preferences: true,
-            include_stm: true,
+            user_id: user_id.to_string(),
+            actor_id: user_id.to_string(),
+            actor_role: actor_role.clone(),
+            conversation_id: conversation_id.to_string(),
+            stm_max_summaries: req.stm_max_summaries,
+            stm_top_k: req.stm_top_k,
+            stm_relevance_threshold: req.stm_relevance_threshold,
             include_semantic: true,
-            include_graph: true,
-            include_wm: false,
-            include_sources: false,
-            fail_open: true,
-            max_chars: 6000,
-            max_search_queries: 2,
-            actor_user_id: Some(user_id.to_string()),
-            actor_role: Some("user".into()),
         };
-        amf_memory_core::build_context_for(backend.as_ref(), ctx_req)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))
+        let scope = crate::context_builder::MemoryContextScope {
+            actor_role: actor_role.clone(),
+            ..scope
+        };
+        let cfg = serde_json::json!({"include_preferences": true});
+        let history_before_last: Vec<serde_json::Value> = Vec::new();
+        let mut messages = crate::context_builder::build_enhanced_context(
+            backend.as_ref(),
+            &scope,
+            last_user,
+            &history_before_last,
+            req.system_prompt.as_deref().unwrap_or(""),
+            &cfg,
+        )
+        .await;
+        messages.push(serde_json::json!({"role": "user", "content": last_user}));
+        let content = messages
+            .iter()
+            .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+            .filter_map(|m| m.get("content").and_then(|c| c.as_str()).map(str::to_string))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Ok(amf_contract::ContextData {
+            messages,
+            content,
+            backend_calls: 0,
+            prefix_stable: false,
+            prompt_chars: 0,
+            degraded: false,
+            state: "ok".into(),
+        })
     }
 }

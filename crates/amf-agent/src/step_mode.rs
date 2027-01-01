@@ -8,6 +8,8 @@ static CANCEL_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)^\s*(cancel|取消|终止|停止)\s*$").unwrap());
 static STEP_LINE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\s*(\d+)\s*-\s*(.+?)\s*$").unwrap());
 
+pub const STEP_MODE_DECIDER_SYSTEM_PROMPT: &str = "You are a product assistant that decides whether a user request should be handled step-by-step.\n\nIf the request is a multi-step task (implementation, debugging, refactor, long workflow, or anything that benefits from a checklist), propose a short step plan.\n\nReturn STRICT JSON only (no markdown, no code fences):\n{\n  \"offer\": true,\n  \"goal\": \"short goal\",\n  \"steps\": [\"step 1\", \"step 2\", \"...\"]\n}\n\nRules:\n- If NOT needed, return: {\"offer\": false}\n- Keep steps concise and actionable.\n- Maximum 10 steps.\n";
+
 pub fn is_yes(text: &str) -> bool {
     YES_RE.is_match(text)
 }
@@ -75,6 +77,17 @@ pub fn normalize_steps(steps: &[String], max_steps: usize) -> Vec<String> {
         .collect()
 }
 
+pub fn normalize_steps_from_value(value: Option<&Value>, max_steps: usize) -> Vec<String> {
+    let Some(arr) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|v| crate::util::py_str(Some(v)).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(max_steps)
+        .collect()
+}
+
 pub fn build_confirmation_message(goal: &str, steps: &[String], max_steps: usize) -> String {
     let mut lines = Vec::new();
     let g = goal.trim();
@@ -94,7 +107,7 @@ pub fn build_confirmation_message(goal: &str, steps: &[String], max_steps: usize
     lines.push(
         "- 或用 `1- ...` `2- ...` 的格式发你认可的步骤（最多10条），我将按你的步骤开始".into(),
     );
-    lines.join("\n")
+    lines.join("\n").trim().to_string()
 }
 
 pub fn build_wm_state_for_steps(
@@ -120,7 +133,7 @@ pub fn build_wm_state_for_steps(
         "wm_id": conversation_id,
         "conversation_id": conversation_id,
         "user_id": user_id,
-        "mode": mode,
+        "mode": if mode.trim().is_empty() { "step_mode" } else { mode },
         "status": "active",
         "goal": goal.trim(),
         "steps": norm_steps,
