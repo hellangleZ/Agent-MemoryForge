@@ -98,9 +98,10 @@ pub fn build_mcp_client(namespace: &str, config: &McpServerConfig) -> Arc<dyn Mc
             namespace.to_string(),
             config.clone(),
         )),
-        McpServerConfig::StreamableHttp { .. } => Arc::new(
-            StreamableHttpMcpClient::from_config(namespace.to_string(), config.clone()),
-        ),
+        McpServerConfig::StreamableHttp { .. } => Arc::new(StreamableHttpMcpClient::from_config(
+            namespace.to_string(),
+            config.clone(),
+        )),
     }
 }
 
@@ -157,11 +158,11 @@ pub fn normalize_mcp_input_schema(schema: &Map<String, Value>) -> Map<String, Va
 }
 
 /// Python `discover_tools_from_mcp`: returns `(full_name, description, mcp_tool_name, parameters, category)`.
-pub fn mcp_tool_definitions(
-    namespace: &str,
-    tools: &[McpToolSpec],
-) -> Vec<(String, String, String, Map<String, Value>, String)> {
-    tools.iter()
+type McpToolDefinition = (String, String, String, Map<String, Value>, String);
+
+pub fn mcp_tool_definitions(namespace: &str, tools: &[McpToolSpec]) -> Vec<McpToolDefinition> {
+    tools
+        .iter()
         .map(|t| {
             let full_name = if namespace.is_empty() {
                 t.name.clone()
@@ -204,7 +205,11 @@ impl Drop for StdioSession {
 }
 
 impl StdioMcpClient {
-    pub fn new(namespace: impl Into<String>, command: impl Into<String>, args: Vec<String>) -> Self {
+    pub fn new(
+        namespace: impl Into<String>,
+        command: impl Into<String>,
+        args: Vec<String>,
+    ) -> Self {
         Self::from_config(namespace.into(), McpServerConfig::stdio(command, args))
     }
 
@@ -272,7 +277,8 @@ impl StdioMcpClient {
         let res = write_and_read(guard.as_mut().unwrap(), id, &init_msg).await;
         match res {
             Ok(result) => {
-                let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}});
+                let note =
+                    json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}});
                 let mut line = serde_json::to_string(&note)?;
                 line.push('\n');
                 let s = guard.as_mut().unwrap();
@@ -317,11 +323,7 @@ fn json_rpc_request(id: i64, method: &str, params: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 }
 
-async fn write_and_read(
-    sess: &mut StdioSession,
-    id: i64,
-    msg: &Value,
-) -> anyhow::Result<Value> {
+async fn write_and_read(sess: &mut StdioSession, id: i64, msg: &Value) -> anyhow::Result<Value> {
     let mut line = serde_json::to_string(msg)?;
     line.push('\n');
     sess.stdin.write_all(line.as_bytes()).await?;
@@ -470,7 +472,10 @@ impl StreamableHttpMcpClient {
             req = req.header(k, v);
         }
         if !is_init {
-            req = req.header("MCP-Protocol-Version", protocol_version.unwrap_or("2025-03-26"));
+            req = req.header(
+                "MCP-Protocol-Version",
+                protocol_version.unwrap_or("2025-03-26"),
+            );
         }
         if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
             req = req.header("Mcp-Session-Id", sid);
@@ -492,8 +497,13 @@ impl StreamableHttpMcpClient {
         let resp = self
             .send_raw(&body, session_id, protocol_version, false)
             .await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND || resp.status() == reqwest::StatusCode::NOT_ACCEPTABLE {
-            anyhow::bail!("MCP HTTP session expired or not found ({})", resp.status().as_u16());
+        if resp.status() == reqwest::StatusCode::NOT_FOUND
+            || resp.status() == reqwest::StatusCode::NOT_ACCEPTABLE
+        {
+            anyhow::bail!(
+                "MCP HTTP session expired or not found ({})",
+                resp.status().as_u16()
+            );
         }
         parse_http_rpc_response(resp, id).await
     }
@@ -590,7 +600,11 @@ async fn parse_http_rpc_response(
     if !status.is_success() {
         anyhow::bail!("MCP HTTP {}: {}", status.as_u16(), truncate(&text, 500));
     }
-    if ctype.contains("text/event-stream") || text.starts_with("event:") || text.contains("\nevent:") || text.starts_with("data:") {
+    if ctype.contains("text/event-stream")
+        || text.starts_with("event:")
+        || text.contains("\nevent:")
+        || text.starts_with("data:")
+    {
         let mut best: Option<Value> = None;
         for line in text.lines() {
             let Some(data) = line.trim().strip_prefix("data:") else {
@@ -603,7 +617,10 @@ async fn parse_http_rpc_response(
             if let Ok(val) = serde_json::from_str::<Value>(payload) {
                 let matches = val
                     .get("id")
-                    .map(|rid| rid.as_i64() == Some(expected_id) || rid.as_str() == Some(&expected_id.to_string()))
+                    .map(|rid| {
+                        rid.as_i64() == Some(expected_id)
+                            || rid.as_str() == Some(&expected_id.to_string())
+                    })
                     .unwrap_or(false);
                 if matches || best.is_none() {
                     if matches {
@@ -675,10 +692,13 @@ impl McpClient for StreamableHttpMcpClient {
 // Workspace MCP configuration resolution (Python portal_helpers parity)
 // ---------------------------------------------------------------------------
 
-static ENV_REF_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").unwrap());
-static SECRET_NAME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$").unwrap());
+static ENV_REF_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").unwrap());
+static SECRET_NAME_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$").unwrap());
 static INLINE_SECRET_NAME_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(^|_)(API_KEY|ACCESS_TOKEN|TOKEN|SECRET|PASSWORD|PRIVATE_KEY|ACCESS_KEY)$").unwrap()
+    Regex::new(r"(?i)(^|_)(API_KEY|ACCESS_TOKEN|TOKEN|SECRET|PASSWORD|PRIVATE_KEY|ACCESS_KEY)$")
+        .unwrap()
 });
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -711,7 +731,11 @@ impl WorkspaceMcpConfigError {
     }
 }
 
-pub fn expand_refs(value: &str, source: &HashMap<String, String>, missing: &mut Vec<String>) -> String {
+pub fn expand_refs(
+    value: &str,
+    source: &HashMap<String, String>,
+    missing: &mut Vec<String>,
+) -> String {
     ENV_REF_RE
         .replace_all(value, |caps: &regex::Captures<'_>| {
             let name = caps[1].trim();
@@ -810,11 +834,7 @@ fn string_list(v: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn workspace_secrets(
-    cfg: &Value,
-    tenant_id: &str,
-    workspace_id: &str,
-) -> HashMap<String, String> {
+fn workspace_secrets(cfg: &Value, tenant_id: &str, workspace_id: &str) -> HashMap<String, String> {
     let key = amf_store::secrets_key_from_env_pub(false)
         .or_else(|_| amf_store::secrets_key_from_env_pub(true))
         .unwrap_or_else(|_| amf_store::derive_secrets_key("dev-secret"));
@@ -841,7 +861,10 @@ fn workspace_secrets(
     out
 }
 
-fn reject_secret_args(server: &Value, secrets: &HashMap<String, String>) -> Result<(), WorkspaceMcpConfigError> {
+fn reject_secret_args(
+    server: &Value,
+    secrets: &HashMap<String, String>,
+) -> Result<(), WorkspaceMcpConfigError> {
     let raw_args: Vec<String> = match server.get("args") {
         Some(Value::String(s)) => vec![s.clone()],
         Some(Value::Array(arr)) => arr.iter().map(|v| crate::util::py_str(Some(v))).collect(),
@@ -956,7 +979,11 @@ fn host_matches_allowlist(host: &str, allowlist: &[String]) -> bool {
 }
 
 fn is_private_mcp_host(host: &str) -> bool {
-    let value = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let value = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
     if value.is_empty() || value == "localhost" || value == "localhost.localdomain" {
         return true;
     }
@@ -1060,9 +1087,9 @@ pub fn build_workspace_mcp_configs(
         if cmd.is_empty() {
             return Ok(());
         }
-        reject_secret_args(server, &secret_env)?;
-        let (args, missing_args) = resolve_mcp_server_args(server, &secret_env);
-        let (env, missing_env) = resolve_mcp_server_env(server, &secret_env);
+        reject_secret_args(server, secret_env)?;
+        let (args, missing_args) = resolve_mcp_server_args(server, secret_env);
+        let (env, missing_env) = resolve_mcp_server_env(server, secret_env);
         if !missing_args.is_empty() || !missing_env.is_empty() {
             return Ok(());
         }
@@ -1100,7 +1127,11 @@ pub fn build_workspace_mcp_configs(
             .unwrap_or(default_ns)
             .trim()
             .to_string();
-        let namespace = if namespace.is_empty() { "mcp".into() } else { namespace };
+        let namespace = if namespace.is_empty() {
+            "mcp".into()
+        } else {
+            namespace
+        };
         let url = server
             .get("url")
             .and_then(Value::as_str)
@@ -1111,11 +1142,14 @@ pub fn build_workspace_mcp_configs(
             return Ok(());
         }
         validate_workspace_mcp_http_url(&url)?;
-        let (headers, missing_headers) = resolve_mcp_server_headers(server, &secret_env);
+        let (headers, missing_headers) = resolve_mcp_server_headers(server, secret_env);
         if !missing_headers.is_empty() {
             return Ok(());
         }
-        let timeout_s = server.get("timeout_s").and_then(Value::as_f64).unwrap_or(30.0);
+        let timeout_s = server
+            .get("timeout_s")
+            .and_then(Value::as_f64)
+            .unwrap_or(30.0);
         out.clients.insert(
             namespace.clone(),
             McpServerConfig::StreamableHttp {
@@ -1131,8 +1165,9 @@ pub fn build_workspace_mcp_configs(
     if let Some(raw_servers) = raw.get("mcp_servers_json").and_then(Value::as_str) {
         let raw_servers = raw_servers.trim();
         if !raw_servers.is_empty() {
-            let parsed: Value = serde_json::from_str(raw_servers)
-                .map_err(|e| WorkspaceMcpConfigError::bad_request(format!("invalid mcp_servers_json: {e}")))?;
+            let parsed: Value = serde_json::from_str(raw_servers).map_err(|e| {
+                WorkspaceMcpConfigError::bad_request(format!("invalid mcp_servers_json: {e}"))
+            })?;
             if let Some(arr) = parsed.as_array() {
                 for server in arr.iter().filter(|s| s.is_object()) {
                     let transport = server
@@ -1143,7 +1178,10 @@ pub fn build_workspace_mcp_configs(
                         .to_ascii_lowercase();
                     if transport == "stdio" {
                         push_stdio_client(&mut out, &secret_env, server, "mcp")?;
-                    } else if matches!(transport.as_str(), "http" | "streamable-http" | "streamable_http") {
+                    } else if matches!(
+                        transport.as_str(),
+                        "http" | "streamable-http" | "streamable_http"
+                    ) {
                         push_http_client(&mut out, &secret_env, server, "mcp")?;
                     }
                 }
@@ -1154,15 +1192,21 @@ pub fn build_workspace_mcp_configs(
     if let Some(raw_stdio) = raw.get("mcp_stdio_json").and_then(Value::as_str) {
         let raw_stdio = raw_stdio.trim();
         if !raw_stdio.is_empty() && !out.clients.contains_key("mcp") {
-            let obj: Value = serde_json::from_str(raw_stdio)
-                .map_err(|e| WorkspaceMcpConfigError::bad_request(format!("invalid mcp_stdio_json: {e}")))?;
+            let obj: Value = serde_json::from_str(raw_stdio).map_err(|e| {
+                WorkspaceMcpConfigError::bad_request(format!("invalid mcp_stdio_json: {e}"))
+            })?;
             if obj.is_object() {
                 push_stdio_client(&mut out, &secret_env, &obj, "mcp")?;
             }
         }
     }
 
-    if let Some(http_url) = raw.get("mcp_http_url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(http_url) = raw
+        .get("mcp_http_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let namespace = raw
             .get("mcp_http_namespace")
             .and_then(Value::as_str)
@@ -1172,7 +1216,12 @@ pub fn build_workspace_mcp_configs(
             .to_string();
         if !out.clients.contains_key(&namespace) {
             let mut obj = json!({"url": http_url, "namespace": namespace, "transport": "http"});
-            if let Some(headers_json) = raw.get("mcp_http_headers_json").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(headers_json) = raw
+                .get("mcp_http_headers_json")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if let Ok(h) = serde_json::from_str::<Value>(headers_json) {
                     obj["headers"] = h;
                 }
@@ -1200,7 +1249,11 @@ pub fn build_workspace_mcp_configs(
                         .unwrap_or("")
                         .to_ascii_lowercase();
                     if transport == "stdio" {
-                        if let Some(cmd) = server.get("command").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                        if let Some(cmd) = server
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
                             let (args, ma) = resolve_mcp_server_args(server, &op_env);
                             let (env, me) = resolve_mcp_server_env(server, &op_env);
                             if ma.is_empty() && me.is_empty() {
@@ -1216,11 +1269,21 @@ pub fn build_workspace_mcp_configs(
                                 out.names.insert(namespace, "stdio".into());
                             }
                         }
-                    } else if matches!(transport.as_str(), "http" | "streamable-http" | "streamable_http") {
-                        if let Some(url) = server.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    } else if matches!(
+                        transport.as_str(),
+                        "http" | "streamable-http" | "streamable_http"
+                    ) {
+                        if let Some(url) = server
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
                             let (headers, mh) = resolve_mcp_server_headers(server, &op_env);
                             if mh.is_empty() {
-                                let timeout_s = server.get("timeout_s").and_then(Value::as_f64).unwrap_or(30.0);
+                                let timeout_s = server
+                                    .get("timeout_s")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(30.0);
                                 out.clients.insert(
                                     namespace.clone(),
                                     McpServerConfig::StreamableHttp {
@@ -1245,7 +1308,13 @@ pub fn workspace_mcp_cache_key(tenant_id: &str, workspace_id: &str) -> String {
     let w_hash = &crate::util::sha256_hex(workspace_id.as_bytes())[..16];
     let raw: String = tenant_id
         .chars()
-        .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
         .take(40)
         .collect();
     let prefix = raw.trim_matches(|c| c == '.' || c == '_');

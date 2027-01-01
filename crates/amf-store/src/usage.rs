@@ -169,9 +169,7 @@ pub fn estimate_tokens(text: &str) -> i64 {
     let is_word_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut i = 0usize;
     while i < chars.len() {
-        if chars[i].is_ascii_alphabetic()
-            && (i == 0 || !is_word_char(chars[i - 1]))
-        {
+        if chars[i].is_ascii_alphabetic() && (i == 0 || !is_word_char(chars[i - 1])) {
             let mut j = i;
             while j < chars.len() && chars[j].is_ascii_alphabetic() {
                 j += 1;
@@ -515,10 +513,7 @@ impl UsageStore for SqliteUsageStore {
                 ))
             })?;
             for row in mapped.flatten() {
-                by_key.insert(
-                    (row.0.clone(), row.1.clone()),
-                    (row.2, row.3, row.4, row.5),
-                );
+                by_key.insert((row.0.clone(), row.1.clone()), (row.2, row.3, row.4, row.5));
             }
         }
         // Python includes configured quotas even when no usage was recorded in the month.
@@ -538,9 +533,12 @@ impl UsageStore for SqliteUsageStore {
             quota_map.insert((q.workspace_id.clone(), q.user_id.clone()), q);
         }
         let mut out = Vec::with_capacity(by_key.len());
-        for ((workspace_id, user_id), (request_count, input_tokens, output_tokens, total_tokens)) in by_key
+        for ((workspace_id, user_id), (request_count, input_tokens, output_tokens, total_tokens)) in
+            by_key
         {
-            let quota = quota_map.get(&(workspace_id.clone(), user_id.clone())).cloned();
+            let quota = quota_map
+                .get(&(workspace_id.clone(), user_id.clone()))
+                .cloned();
             let (quota_enabled, monthly_token_quota, remaining_tokens, blocked, updated_at) =
                 match quota {
                     Some(ref q) if q.enabled => {

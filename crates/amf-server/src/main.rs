@@ -45,7 +45,7 @@ enum Commands {
         #[arg(long, env = "AGENT_MEMORY_FILE_ROOT")]
         file_root: Option<PathBuf>,
         /// Optional upstream Python/HTTP memory service URL to proxy gateway calls to
-        #[arg(long, env = "MEMORY_SERVICE_URL")]
+        #[arg(long, env = "AMF_GATEWAY_UPSTREAM")]
         upstream_url: Option<String>,
         /// Auth mode: unified | service | gateway
         #[arg(long, env = "AMF_AUTH_MODE")]
@@ -214,13 +214,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 amf_clients::build_http_client(1, 16),
             ));
             state = state.with_context_planner(planner);
-            if let Some(upstream) =
-                upstream_url.or_else(|| std::env::var("AMF_GATEWAY_UPSTREAM").ok())
-            {
+            if let Some(upstream) = upstream_url.as_ref() {
                 let client = amf_clients::build_http_client(30, 64);
+                let base_url = upstream.trim_end_matches('/').to_string();
+                api_cfg.default_memory_service_url = base_url.clone();
+                state.config.default_memory_service_url = base_url.clone();
                 state.upstream = Some(GatewayUpstream::Http {
                     client,
-                    base_url: upstream.trim_end_matches('/').to_string(),
+                    base_url,
                     service_key: api_cfg.service_api_key.clone(),
                     timeout: api_cfg.request_timeout,
                 });
@@ -234,12 +235,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             .parse()?;
             let listener = tokio::net::TcpListener::bind(addr).await?;
             let actual_addr = listener.local_addr()?;
-            // In single-binary mode (no explicit MEMORY_SERVICE_URL override), portal memory proxy
-            // calls target this very process's bound listener rather than hardcoded port 8001.
-            if std::env::var("MEMORY_SERVICE_URL")
-                .ok()
-                .map(|v| v.trim().is_empty())
-                .unwrap_or(true)
+            // When neither an explicit upstream nor MEMORY_SERVICE_URL is set, portal memory proxy
+            // targets this process's bound listener rather than hardcoded port 8001.
+            if upstream_url.is_none()
+                && std::env::var("MEMORY_SERVICE_URL")
+                    .ok()
+                    .map(|v| v.trim().is_empty())
+                    .unwrap_or(true)
             {
                 let self_base = format!("http://{}", actual_addr);
                 api_cfg.default_memory_service_url = self_base.clone();

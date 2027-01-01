@@ -5,14 +5,12 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::mcp::{
-    build_mcp_client, build_workspace_mcp_configs, mcp_tool_definitions, McpClient,
-};
+use crate::mcp::{build_mcp_client, build_workspace_mcp_configs, mcp_tool_definitions, McpClient};
 use crate::models::ChatRequest;
 use crate::runtime::{AgentRuntime, ChatCallContext};
 use crate::tool_intent::{should_discover_namespace, should_expose_tool};
 use crate::tools::{tool_policy_allows, ToolDefinition};
-use crate::util::{env_bool, now_s};
+use crate::util::env_bool;
 
 pub const CORE_MEMORY_TOOL_NAMES: [&str; 4] = [
     "retrieve_stm_summaries",
@@ -24,15 +22,49 @@ pub const CORE_MEMORY_TOOL_NAMES: [&str; 4] = [
 pub const WORKING_MEMORY_TOOL_NAME: &str = "manage_working_memory";
 
 const MEMORY_LOOKUP_HINTS: &[&str] = &[
-    "remember", "remembered", "memory", "memories", "preference", "preferences", "stored", "saved",
-    "previous", "earlier", "history", "what did we", "what do you remember", "记忆", "记得", "记住",
-    "偏好", "之前", "以前", "历史", "上次", "刚才", "长期记忆", "短期记忆", "知识图谱", "图谱",
-    "关系", "沉淀",
+    "remember",
+    "remembered",
+    "memory",
+    "memories",
+    "preference",
+    "preferences",
+    "stored",
+    "saved",
+    "previous",
+    "earlier",
+    "history",
+    "what did we",
+    "what do you remember",
+    "记忆",
+    "记得",
+    "记住",
+    "偏好",
+    "之前",
+    "以前",
+    "历史",
+    "上次",
+    "刚才",
+    "长期记忆",
+    "短期记忆",
+    "知识图谱",
+    "图谱",
+    "关系",
+    "沉淀",
 ];
 
 const WORKING_MEMORY_HINTS: &[&str] = &[
-    "working memory", "step mode", "long-running task", "long task", "multi-step task", "工作记忆",
-    "长期任务", "多步骤任务", "按步骤执行", "继续任务", "取消任务", "完成任务",
+    "working memory",
+    "step mode",
+    "long-running task",
+    "long task",
+    "multi-step task",
+    "工作记忆",
+    "长期任务",
+    "多步骤任务",
+    "按步骤执行",
+    "继续任务",
+    "取消任务",
+    "完成任务",
 ];
 
 pub fn is_explicit_memory_lookup(query: &str) -> bool {
@@ -139,7 +171,8 @@ pub fn core_memory_tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {"key": {"type": "string"}, "value": {}},
                 "required": ["key", "value"]
-            })).unwrap(),
+            }))
+            .unwrap(),
             namespace: "memory".into(),
         });
     }
@@ -208,6 +241,7 @@ impl AgentRuntime {
         out
     }
 
+    #[allow(clippy::type_complexity)]
     fn workspace_mcp_cache_read(
         &self,
         key: &str,
@@ -228,6 +262,7 @@ impl AgentRuntime {
 }
 
 impl AgentRuntime {
+    #[allow(clippy::too_many_arguments)]
     pub async fn build_turn_tools(
         &self,
         cfg: &Value,
@@ -260,12 +295,12 @@ impl AgentRuntime {
                 .cloned()
                 .collect();
             for ns in &selected {
-                let Some(client) = mcp_clients.get(ns) else { continue };
-                let tools = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    client.list_tools(),
-                )
-                .await;
+                let Some(client) = mcp_clients.get(ns) else {
+                    continue;
+                };
+                let tools =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), client.list_tools())
+                        .await;
                 if let Ok(Ok(list)) = tools {
                     for (full_name, desc, tool_name, params, category) in
                         mcp_tool_definitions(ns, &list)
@@ -309,7 +344,10 @@ impl AgentRuntime {
         for def in self.tools.list() {
             if !bindings.contains_key(&def.name) {
                 ordered_defs.push(def.clone());
-                bindings.insert(def.name.clone(), ToolBinding::Custom(self.tools.get_handler(&def.name).unwrap()));
+                bindings.insert(
+                    def.name.clone(),
+                    ToolBinding::Custom(self.tools.get_handler(&def.name).unwrap()),
+                );
             }
         }
 
@@ -327,7 +365,11 @@ impl AgentRuntime {
             if def.namespace == "memory" {
                 if def.name == WORKING_MEMORY_TOOL_NAME {
                     // WM tool is exposed when explicit working memory hints exist or active WM exists.
-                    if !wm_expose && !WORKING_MEMORY_HINTS.iter().any(|h| last_user.to_lowercase().contains(h)) {
+                    if !wm_expose
+                        && !WORKING_MEMORY_HINTS
+                            .iter()
+                            .any(|h| last_user.to_lowercase().contains(h))
+                    {
                         continue;
                     }
                 } else if CORE_MEMORY_TOOL_NAMES.contains(&def.name.as_str()) && !memory_lookup {
@@ -340,10 +382,12 @@ impl AgentRuntime {
             if !tool_policy_allows(&def.name, &policy, extra_allow) {
                 continue;
             }
-            if !def.name.contains('.') {
-                payloads.push(def.to_responses_tool());
-                visible_names.push(def.name.clone());
-            } else if should_expose_tool(&json!({"name": def.name, "description": def.description}), last_user) {
+            if !def.name.contains('.')
+                || should_expose_tool(
+                    &json!({"name": def.name, "description": def.description}),
+                    last_user,
+                )
+            {
                 payloads.push(def.to_responses_tool());
                 visible_names.push(def.name.clone());
             }
@@ -356,11 +400,17 @@ impl AgentRuntime {
                 if !tool_policy_allows_custom_name(name, &policy) {
                     continue;
                 }
-                if !payloads.iter().any(|p| p.get("name").and_then(Value::as_str) == Some(name.as_str())) {
+                if !payloads
+                    .iter()
+                    .any(|p| p.get("name").and_then(Value::as_str) == Some(name.as_str()))
+                {
                     if let Some((def, _)) = self.tools.get(name) {
                         payloads.push(def.to_responses_tool());
                         visible_names.push(name.clone());
-                        bindings.insert(name.clone(), ToolBinding::Custom(self.tools.get_handler(name).unwrap()));
+                        bindings.insert(
+                            name.clone(),
+                            ToolBinding::Custom(self.tools.get_handler(name).unwrap()),
+                        );
                     }
                 }
             }
@@ -395,6 +445,7 @@ fn tool_policy_allows_custom_name(name: &str, policy: &amf_store::ToolPolicy) ->
     tool_policy_allows(name, policy, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_core_memory_tool(
     backend: &dyn amf_contract::MemoryBackend,
     tenant_id: &str,
@@ -407,7 +458,11 @@ pub async fn execute_core_memory_tool(
 ) -> anyhow::Result<Value> {
     match name {
         "retrieve_stm_summaries" => {
-            let last_k = args.get("last_k").and_then(Value::as_i64).unwrap_or(15).clamp(1, 200);
+            let last_k = args
+                .get("last_k")
+                .and_then(Value::as_i64)
+                .unwrap_or(15)
+                .clamp(1, 200);
             let res = backend
                 .read(ReadRequest {
                     tenant_id: tenant_id.into(),
@@ -429,8 +484,16 @@ pub async fn execute_core_memory_tool(
             Ok(json!({"status": "success", "data": res}))
         }
         "retrieve_ltm_preferences" => {
-            let key = args.get("key").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-            let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(50).clamp(1, 500);
+            let key = args
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_i64)
+                .unwrap_or(50)
+                .clamp(1, 500);
             let res = backend
                 .read(ReadRequest {
                     tenant_id: tenant_id.into(),
@@ -450,15 +513,25 @@ pub async fn execute_core_memory_tool(
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e.detail))?;
             if let Some(k) = key {
-                Ok(json!({"status": "success", "data": if res.is_null() { json!({}) } else { json!({ k: res }) }}))
+                Ok(
+                    json!({"status": "success", "data": if res.is_null() { json!({}) } else { json!({ k: res }) }}),
+                )
             } else {
                 Ok(json!({"status": "success", "data": res}))
             }
         }
         "search_semantic_memories" | "search_graph_memories" => {
             let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-            let top_k = args.get("top_k").and_then(Value::as_i64).unwrap_or(5).clamp(1, 100);
-            let tier = if name == "search_graph_memories" { "graph" } else { "semantic" };
+            let top_k = args
+                .get("top_k")
+                .and_then(Value::as_i64)
+                .unwrap_or(5)
+                .clamp(1, 100);
+            let tier = if name == "search_graph_memories" {
+                "graph"
+            } else {
+                "semantic"
+            };
             let res = backend
                 .search(SearchRequest {
                     tenant_id: tenant_id.into(),
@@ -479,9 +552,16 @@ pub async fn execute_core_memory_tool(
         }
         "store_ltm_preference" => {
             if !env_bool("AGENT_EXPOSE_PREFERENCE_TOOL", false) {
-                return Ok(json!({"status": "error", "message": "preference write tool is disabled"}));
+                return Ok(
+                    json!({"status": "error", "message": "preference write tool is disabled"}),
+                );
             }
-            let key = args.get("key").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let key = args
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
             if key.is_empty() {
                 return Ok(json!({"status": "error", "message": "key is required"}));
             }
@@ -516,19 +596,17 @@ pub async fn execute_core_memory_tool(
                 .map_err(|e| anyhow::anyhow!("{}", e.detail))?;
             Ok(json!({"status": "success", "data": res}))
         }
-        WORKING_MEMORY_TOOL_NAME => {
-            Ok(crate::wm::manage_working_memory(
-                backend,
-                tenant_id,
-                workspace_id,
-                actor_user_id,
-                actor_user_id,
-                actor_role,
-                conversation_id,
-                args,
-            )
-            .await)
-        }
+        WORKING_MEMORY_TOOL_NAME => Ok(crate::wm::manage_working_memory(
+            backend,
+            tenant_id,
+            workspace_id,
+            actor_user_id,
+            actor_user_id,
+            actor_role,
+            conversation_id,
+            args,
+        )
+        .await),
         _ => Err(anyhow::anyhow!("Unknown memory tool: {name}")),
     }
 }

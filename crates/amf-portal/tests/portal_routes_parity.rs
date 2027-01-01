@@ -10,11 +10,11 @@ use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tower::ServiceExt;
 
-use amf_store::{
-    AuthStore, FileConfigStore, InMemoryAuthStore, InMemoryConversationStore,
-    InMemoryObsStore, SqliteUsageStore,
-};
 use amf_portal::{portal_router, PortalState, PORTAL_V1_ENDPOINTS};
+use amf_store::{
+    AuthStore, FileConfigStore, InMemoryAuthStore, InMemoryConversationStore, InMemoryObsStore,
+    SqliteUsageStore,
+};
 
 struct Harness {
     app: axum::Router,
@@ -31,9 +31,8 @@ async fn harness_with_url(url: &str, service_key: Option<&str>) -> Harness {
         .unwrap();
     let usage = Arc::new(SqliteUsageStore::open_in_memory().unwrap());
     let obs = Arc::new(InMemoryObsStore::default());
-    let config = Arc::new(
-        FileConfigStore::new(dir.path().join("portal_config.json"), [9u8; 32]).unwrap(),
-    );
+    let config =
+        Arc::new(FileConfigStore::new(dir.path().join("portal_config.json"), [9u8; 32]).unwrap());
     let state = Arc::new(PortalState {
         auth: auth.clone(),
         usage: usage.clone(),
@@ -188,7 +187,16 @@ async fn fastapi_compatible_error_codes_and_envelopes() {
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(body["detail"].is_array());
 
-    let (st, _, _, _) = req(&h.app, "GET", "/portal/v1/tools", Some("bad.jwt"), None, None, &[]).await;
+    let (st, _, _, _) = req(
+        &h.app,
+        "GET",
+        "/portal/v1/tools",
+        Some("bad.jwt"),
+        None,
+        None,
+        &[],
+    )
+    .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
     let (st, _, _, _) = req(
@@ -237,16 +245,8 @@ async fn fastapi_compatible_error_codes_and_envelopes() {
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    let (st, cookies, body, _) = req(
-        &h.app,
-        "POST",
-        "/portal/v1/logout",
-        None,
-        None,
-        None,
-        &[],
-    )
-    .await;
+    let (st, cookies, body, _) =
+        req(&h.app, "POST", "/portal/v1/logout", None, None, None, &[]).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cookies.len(), 2);
     assert!(cookies[0].contains("Max-Age=0"));
@@ -572,18 +572,21 @@ async fn memory_proxy_forwards_and_enforces_allowlist_and_scope() {
     let addr = listener.local_addr().unwrap();
     let upstream_app = Router::new().route(
         "/v1/memory/read",
-        post(|headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
-            let auth = headers
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            axum::Json(json!({"status": "success", "data": {"echo": val, "auth": auth}}))
-        }),
+        post(
+            |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                axum::Json(json!({"status": "success", "data": {"echo": val, "auth": auth}}))
+            },
+        ),
     );
     tokio::spawn(async move {
-        let _ = tokio::time::timeout(Duration::from_secs(30), axum::serve(listener, upstream_app)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(30), axum::serve(listener, upstream_app))
+            .await;
     });
     let url = format!("http://{addr}");
     let h = harness_with_url(&url, None).await;

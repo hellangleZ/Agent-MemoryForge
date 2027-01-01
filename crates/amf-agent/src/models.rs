@@ -119,7 +119,11 @@ pub struct ChatResponse {
 }
 
 impl ChatResponse {
-    pub fn error(conversation_id: impl Into<String>, trace_id: Option<String>, message: impl Into<String>) -> Self {
+    pub fn error(
+        conversation_id: impl Into<String>,
+        trace_id: Option<String>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             status: "error".into(),
             conversation_id: conversation_id.into(),
@@ -130,7 +134,12 @@ impl ChatResponse {
         }
     }
 
-    pub fn success(conversation_id: impl Into<String>, trace_id: impl Into<String>, answer: impl Into<String>, messages: Vec<ChatMessage>) -> Self {
+    pub fn success(
+        conversation_id: impl Into<String>,
+        trace_id: impl Into<String>,
+        answer: impl Into<String>,
+        messages: Vec<ChatMessage>,
+    ) -> Self {
         Self {
             status: "success".into(),
             conversation_id: conversation_id.into(),
@@ -144,11 +153,20 @@ impl ChatResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ChatStreamEvent {
-    Meta { conversation_id: String, trace_id: String },
-    Token { text: String },
+    Meta {
+        conversation_id: String,
+        trace_id: String,
+    },
+    Token {
+        text: String,
+    },
     Tool(Map<String, Value>),
     Step(Map<String, Value>),
-    Error { detail: Value, #[serde(default)] error: Option<String> },
+    Error {
+        detail: Value,
+        #[serde(default)]
+        error: Option<String>,
+    },
     Done,
 }
 
@@ -166,7 +184,10 @@ impl ChatStreamEvent {
 
     pub fn data_json(&self) -> Value {
         match self {
-            Self::Meta { conversation_id, trace_id } => {
+            Self::Meta {
+                conversation_id,
+                trace_id,
+            } => {
                 serde_json::json!({"conversation_id": conversation_id, "trace_id": trace_id})
             }
             Self::Token { text } => serde_json::json!({"text": text}),

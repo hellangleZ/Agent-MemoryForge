@@ -73,21 +73,21 @@ pub fn bearer_or_cookie_token(headers: &axum::http::HeaderMap) -> Result<String,
     if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
         let Ok(raw) = auth.to_str() else {
             return Err(StoreError::Unauthorized(
-                "Invalid Authorization header (expected: 'Authorization: Bearer <access_token>')".into(),
+                "Invalid Authorization header (expected: 'Authorization: Bearer <access_token>')"
+                    .into(),
             ));
         };
         // Python `if authorization:` is truthy for non-empty strings; `authorization.split(" ", 1)`.
         if raw.is_empty() {
             // FastAPI Header: `Authorization: ` (empty string) is falsy in Python so falls through to cookie.
             return cookie_access_token(headers).ok_or_else(|| {
-                StoreError::Unauthorized("Missing Authorization header or portal_access_token cookie".into())
+                StoreError::Unauthorized(
+                    "Missing Authorization header or portal_access_token cookie".into(),
+                )
             });
         }
         let parts: Vec<&str> = raw.splitn(2, ' ').collect();
-        if parts.len() != 2
-            || !parts[0].eq_ignore_ascii_case("bearer")
-            || parts[1].is_empty()
-        {
+        if parts.len() != 2 || !parts[0].eq_ignore_ascii_case("bearer") || parts[1].is_empty() {
             return Err(StoreError::Unauthorized(
                 "Invalid Authorization header (expected: 'Authorization: Bearer <access_token>')"
                     .into(),
@@ -96,7 +96,9 @@ pub fn bearer_or_cookie_token(headers: &axum::http::HeaderMap) -> Result<String,
         return Ok(parts[1].to_string());
     }
     cookie_access_token(headers).ok_or_else(|| {
-        StoreError::Unauthorized("Missing Authorization header or portal_access_token cookie".into())
+        StoreError::Unauthorized(
+            "Missing Authorization header or portal_access_token cookie".into(),
+        )
     })
 }
 
@@ -209,25 +211,29 @@ pub fn workspace_member_role_in_config(
     workspace_members_for_tenant(cfg, tenant_id, Some(ws))
         .into_iter()
         .find_map(|m| {
-        let raw_cand = m.get("user_id").or_else(|| m.get("id"));
-        let cand_str = raw_cand
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .or_else(|| raw_cand.map(|v| v.to_string()))
-            .unwrap_or_default();
-        let candidate = cand_str.trim();
-        if candidate == user_id {
-            let role = m
-                .get("role")
+            let raw_cand = m.get("user_id").or_else(|| m.get("id"));
+            let cand_str = raw_cand
                 .and_then(|v| v.as_str())
-                .unwrap_or("member")
-                .trim()
-                .to_ascii_lowercase();
-            Some(if role.is_empty() { "member".into() } else { role })
-        } else {
-            None
-        }
-    })
+                .map(str::to_string)
+                .or_else(|| raw_cand.map(|v| v.to_string()))
+                .unwrap_or_default();
+            let candidate = cand_str.trim();
+            if candidate == user_id {
+                let role = m
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("member")
+                    .trim()
+                    .to_ascii_lowercase();
+                Some(if role.is_empty() {
+                    "member".into()
+                } else {
+                    role
+                })
+            } else {
+                None
+            }
+        })
 }
 
 /// Python `validate_private_id` for `conversation_id`.

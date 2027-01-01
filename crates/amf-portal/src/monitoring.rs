@@ -31,13 +31,15 @@ pub fn query_params(req: &Request) -> HashMap<String, String> {
 
 fn form_urlencoded_pairs(query: &str) -> Vec<(String, String)> {
     reqwest::Url::parse(&format!("http://localhost/?{query}"))
-        .map(|u| {
-            u.query_pairs().into_owned().collect()
-        })
+        .map(|u| u.query_pairs().into_owned().collect())
         .unwrap_or_default()
 }
 
-fn int_query_param(params: &HashMap<String, String>, key: &str, default: i64) -> Result<i64, Response> {
+fn int_query_param(
+    params: &HashMap<String, String>,
+    key: &str,
+    default: i64,
+) -> Result<i64, Response> {
     match params.get(key) {
         None => Ok(default),
         Some(raw) => {
@@ -53,12 +55,14 @@ fn int_query_param(params: &HashMap<String, String>, key: &str, default: i64) ->
             } else {
                 Err(())
             };
-            parsed.map_err(|_| unprocessable_detail(
-                "int_parsing",
-                &format!("query.{key}"),
-                &format!("query.{key}"),
-                raw,
-            ))
+            parsed.map_err(|_| {
+                unprocessable_detail(
+                    "int_parsing",
+                    &format!("query.{key}"),
+                    &format!("query.{key}"),
+                    raw,
+                )
+            })
         }
     }
 }
@@ -66,7 +70,9 @@ fn int_query_param(params: &HashMap<String, String>, key: &str, default: i64) ->
 fn unprocessable_detail(kind: &str, loc: &str, field: &str, input: &str) -> Response {
     let msg = match kind {
         "missing" => "Field required".to_string(),
-        "int_parsing" => "Input should be a valid integer, unable to parse string as an integer".to_string(),
+        "int_parsing" => {
+            "Input should be a valid integer, unable to parse string as an integer".to_string()
+        }
         "string_type" => "Input should be a valid string".to_string(),
         "list_type" => "Input should be a valid list".to_string(),
         "dict_type" => "Input should be a valid dictionary".to_string(),
@@ -258,7 +264,11 @@ async fn query_audit_entries(
     let page = page_raw.max(1);
     let limit = limit_raw.clamp(1, 500);
     let start = (page - 1) * limit;
-    let mut slice: Vec<&amf_store::AuditEvent> = events.iter().skip(start as usize).take(limit as usize).collect();
+    let mut slice: Vec<&amf_store::AuditEvent> = events
+        .iter()
+        .skip(start as usize)
+        .take(limit as usize)
+        .collect();
     // Python slices `events[start:end]` in newest-first order and enumerates 0..n for id suffix.
     let mut audits = Vec::with_capacity(slice.len());
     for (i, e) in slice.drain(..).enumerate() {
@@ -317,7 +327,10 @@ pub async fn monitoring_metrics_export(
     let mut csv = csv_line(&["timestamp", "value", "unit"]);
     for m in &metrics {
         let ts = m["timestamp"].as_str().unwrap_or("");
-        let val = m["value"].as_f64().map(py_float_str).unwrap_or_else(|| "0.0".into());
+        let val = m["value"]
+            .as_f64()
+            .map(py_float_str)
+            .unwrap_or_else(|| "0.0".into());
         let unit = m["unit"].as_str().unwrap_or("unit");
         csv.push_str(&csv_line(&[ts, &val, unit]));
     }
@@ -369,7 +382,10 @@ pub async fn admin_usage(State(state): State<Arc<PortalState>>, req: Request) ->
         Ok(t) => t,
         Err(r) => return r,
     };
-    let workspace_id = params.get("workspace_id").cloned().filter(|s| !s.is_empty());
+    let workspace_id = params
+        .get("workspace_id")
+        .cloned()
+        .filter(|s| !s.is_empty());
     let user_id = params.get("user_id").cloned().filter(|s| !s.is_empty());
     let month_param = params.get("month").cloned();
     let rows = match state
@@ -460,7 +476,13 @@ fn pydantic_bool(v: &Value) -> Option<bool> {
     match v {
         Value::Bool(b) => Some(*b),
         Value::Number(n) => n.as_f64().and_then(|f| {
-            if f == 0.0 { Some(false) } else if f == 1.0 { Some(true) } else { None }
+            if f == 0.0 {
+                Some(false)
+            } else if f == 1.0 {
+                Some(true)
+            } else {
+                None
+            }
         }),
         Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "t" | "yes" | "y" | "on" => Some(true),
@@ -507,24 +529,55 @@ pub async fn set_admin_quota(State(state): State<Arc<PortalState>>, req: Request
     }
     let quota_val = val.get("monthly_token_quota");
     if quota_val.is_none() || quota_val.map(|v| v.is_null()).unwrap_or(false) {
-        return unprocessable_detail("missing", "body.monthly_token_quota", "monthly_token_quota", "");
+        return unprocessable_detail(
+            "missing",
+            "body.monthly_token_quota",
+            "monthly_token_quota",
+            "",
+        );
     }
     let quota = match quota_val {
         Some(Value::Number(n)) => match n.as_i64() {
             Some(v) => v,
             None => match n.as_f64() {
                 Some(f) if f.fract() == 0.0 => f as i64,
-                _ => return unprocessable_detail("int_parsing", "body.monthly_token_quota", "monthly_token_quota", ""),
+                _ => {
+                    return unprocessable_detail(
+                        "int_parsing",
+                        "body.monthly_token_quota",
+                        "monthly_token_quota",
+                        "",
+                    )
+                }
             },
         },
         Some(Value::String(s)) => match s.trim().parse::<i64>() {
             Ok(v) => v,
-            Err(_) => return unprocessable_detail("int_parsing", "body.monthly_token_quota", "monthly_token_quota", ""),
+            Err(_) => {
+                return unprocessable_detail(
+                    "int_parsing",
+                    "body.monthly_token_quota",
+                    "monthly_token_quota",
+                    "",
+                )
+            }
         },
-        _ => return unprocessable_detail("int_parsing", "body.monthly_token_quota", "monthly_token_quota", ""),
+        _ => {
+            return unprocessable_detail(
+                "int_parsing",
+                "body.monthly_token_quota",
+                "monthly_token_quota",
+                "",
+            )
+        }
     };
     if quota < 0 {
-        return unprocessable_detail("greater_than_equal", "body.monthly_token_quota", "monthly_token_quota", "");
+        return unprocessable_detail(
+            "greater_than_equal",
+            "body.monthly_token_quota",
+            "monthly_token_quota",
+            "",
+        );
     }
     let enabled = match val.get("enabled") {
         None | Some(Value::Null) => {
@@ -555,7 +608,9 @@ pub async fn set_admin_quota(State(state): State<Arc<PortalState>>, req: Request
         Err(r) => return r,
     };
     if enabled && quota <= 0 {
-        return bad_request("monthly_token_quota must be greater than 0 when quota enforcement is enabled");
+        return bad_request(
+            "monthly_token_quota must be greater than 0 when quota enforcement is enabled",
+        );
     }
     match state
         .usage
@@ -585,4 +640,3 @@ pub async fn set_admin_quota(State(state): State<Arc<PortalState>>, req: Request
         Err(e) => api_error(e),
     }
 }
-

@@ -1,4 +1,4 @@
-use amf_contract::{ContextData, ContextRequest, MemoryBackend};
+use amf_contract::{ContextData, MemoryBackend};
 use async_trait::async_trait;
 use serde_json::Map;
 use std::sync::Arc;
@@ -75,7 +75,11 @@ impl ContextAssemblyHook for DefaultContextAssembler {
         let content = messages
             .iter()
             .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
-            .filter_map(|m| m.get("content").and_then(|c| c.as_str()).map(str::to_string))
+            .filter_map(|m| {
+                m.get("content")
+                    .and_then(|c| c.as_str())
+                    .map(str::to_string)
+            })
             .collect::<Vec<_>>()
             .join("\n\n");
         Ok(amf_contract::ContextData {

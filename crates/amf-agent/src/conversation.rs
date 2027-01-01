@@ -215,7 +215,10 @@ impl RespRedisClient {
 
     async fn connect(
         &self,
-    ) -> anyhow::Result<(tokio::io::ReadHalf<TcpStream>, tokio::io::WriteHalf<TcpStream>)> {
+    ) -> anyhow::Result<(
+        tokio::io::ReadHalf<TcpStream>,
+        tokio::io::WriteHalf<TcpStream>,
+    )> {
         let stream = tokio::time::timeout(
             self.connect_timeout,
             TcpStream::connect((self.host.as_str(), self.port)),
@@ -233,7 +236,8 @@ impl RespRedisClient {
         if self.db != 0 {
             let dbs = self.db.to_string();
             let args = vec![b"SELECT".as_slice(), dbs.as_bytes()];
-            w.write_all(&resp_encode_command(args.as_slice()).await).await?;
+            w.write_all(&resp_encode_command(args.as_slice()).await)
+                .await?;
             w.flush().await?;
             let _ = tokio::time::timeout(self.io_timeout, read_resp_value(&mut r)).await??;
         }
@@ -367,7 +371,10 @@ impl CompatConversationStore {
         let len = len_val.as_i64().unwrap_or(0);
         if len > 0 {
             let meta_key = Self::meta_key(cid);
-            let meta_v = self.redis.command(&[b"HGETALL", meta_key.as_bytes()]).await?;
+            let meta_v = self
+                .redis
+                .command(&[b"HGETALL", meta_key.as_bytes()])
+                .await?;
             let mut meta_map = HashMap::new();
             if let RespValue::Array(items) = &meta_v {
                 for pair in items.chunks(2) {
@@ -431,7 +438,7 @@ impl CompatConversationStore {
                     messages = messages[messages.len() - n..].to_vec();
                 }
             }
-            let len = messages.len();
+            let _len = messages.len();
             let user_id = val
                 .get("user_id")
                 .and_then(|v| v.as_str())
@@ -456,25 +463,20 @@ impl CompatConversationStore {
         if let Ok(Some(rec)) = self.redis_get_raw(cid, max_messages).await {
             return Some(rec);
         }
-        self.local
-            .get(cid)
-            .await
-            .ok()
-            .flatten()
-            .map(|rec| {
-                let mut messages = rec.messages;
-                if let Some(n) = max_messages.filter(|n| *n > 0) {
-                    if messages.len() > n {
-                        messages = messages[messages.len() - n..].to_vec();
-                    }
+        self.local.get(cid).await.ok().flatten().map(|rec| {
+            let mut messages = rec.messages;
+            if let Some(n) = max_messages.filter(|n| *n > 0) {
+                if messages.len() > n {
+                    messages = messages[messages.len() - n..].to_vec();
                 }
-                RawConversation {
-                    conversation_id: rec.conversation_id,
-                    user_id: rec.user_id,
-                    messages,
-                    metadata: rec.metadata,
-                }
-            })
+            }
+            RawConversation {
+                conversation_id: rec.conversation_id,
+                user_id: rec.user_id,
+                messages,
+                metadata: rec.metadata,
+            }
+        })
     }
 
     pub async fn load_owned_raw(&self, cid: &str) -> Option<RawConversation> {

@@ -2,8 +2,8 @@ use amf_contract::MemoryBackend;
 use async_trait::async_trait;
 use futures::Stream;
 use serde_json::Value;
-use std::{pin::Pin, sync::Arc, time::Duration};
 use std::collections::HashMap;
+use std::{pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -18,6 +18,9 @@ pub const CHAT_LLM_NOT_CONFIGURED_MESSAGE: &str =
     "LLM provider is not configured for this deployment. Ask an administrator to configure provider credentials and restart the gateway.";
 
 pub type TokenStream = Pin<Box<dyn Stream<Item = anyhow::Result<String>> + Send>>;
+pub type WorkspaceMcpCacheEntry = (String, HashMap<String, Arc<dyn crate::mcp::McpClient>>);
+pub type WorkspaceMcpCacheMap = HashMap<String, WorkspaceMcpCacheEntry>;
+pub type RunOwnerCacheMap = HashMap<String, Vec<(String, String)>>;
 
 #[async_trait]
 pub trait LlmClient: Send + Sync {
@@ -69,18 +72,9 @@ pub struct AgentRuntime {
     pub llm: Option<Arc<dyn LlmClient>>,
     pub http: reqwest::Client,
     /// Workspace MCP server client cache keyed by `(tenant_id, workspace_id)` and config fingerprint.
-    pub workspace_mcp_cache: Arc<
-        parking_lot::Mutex<
-            HashMap<
-                String,
-                (String, HashMap<String, Arc<dyn crate::mcp::McpClient>>),
-            >,
-        >,
-    >,
+    pub workspace_mcp_cache: Arc<parking_lot::Mutex<WorkspaceMcpCacheMap>>,
     /// Custom workspace tool handlers registered programmatically (used by tests and custom callers).
-    pub run_owner_cache: Arc<
-        parking_lot::Mutex<HashMap<String, Vec<(String, String)>>>,
-    >,
+    pub run_owner_cache: Arc<parking_lot::Mutex<RunOwnerCacheMap>>,
     /// Non-streaming LLM invoker for explicit `run_turn_with_call` callers.
     pub conversation_store: Arc<crate::conversation::CompatConversationStore>,
 }
@@ -125,15 +119,6 @@ impl ChatExecution {
             response: resp,
             http_status: 200,
             error_detail: None,
-            streamed_tokens: false,
-        }
-    }
-
-    pub(crate) fn http_error(status: u16, detail: Value, message: &str, conv_id: &str, trace_id: &str) -> Self {
-        Self {
-            response: ChatResponse::error(conv_id, Some(trace_id.to_string()), message.to_string()),
-            http_status: status,
-            error_detail: Some(detail),
             streamed_tokens: false,
         }
     }
@@ -220,7 +205,11 @@ impl AgentRuntime {
                     .unwrap_or_else(|| Value::String("chat failed".into()));
                 let _ = tx
                     .send(ChatStreamEvent::Error {
-                        detail: if detail.is_string() { Value::String("chat failed".into()) } else { detail },
+                        detail: if detail.is_string() {
+                            Value::String("chat failed".into())
+                        } else {
+                            detail
+                        },
                         error: Some(err_text),
                     })
                     .await;

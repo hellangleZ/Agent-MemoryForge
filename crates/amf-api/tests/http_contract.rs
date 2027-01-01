@@ -839,13 +839,13 @@ async fn p0_client_actor_elevation_is_rejected_and_gateway_scope_overrides_deriv
         None,
         &json!({
             "tenant_id": "t", "workspace_id": "w", "tier": "semantic", "content": "x",
-            "actor_user_id": "alice"
+            "actor_user_id": "alice", "actor_role": "user"
         }),
     )
     .await;
     assert_eq!(
-        s, 403,
-        "service-key path must reject client actor_user_id: {body}"
+        s, 200,
+        "trusted service-key path must allow body actor_user_id with role clamped to user: {body}"
     );
 
     // Gateway scope always overrides derived tenant/workspace/actor fields.
@@ -994,7 +994,7 @@ async fn p0_all_routes_require_auth_and_propagate_401_403() {
     let (url, _dir) = spawn_server(base_config()).await;
     let c = reqwest::Client::new();
 
-    let get_paths = ["/health", "/readyz", "/v1/memory/status"];
+    let get_paths = ["/health", "/v1/memory/status"];
     for path in get_paths {
         let (s, body) = get(&c, &format!("{url}{path}"), None, None, None).await;
         assert_eq!(s, 401, "{path} must require auth: {body}");
@@ -1003,6 +1003,13 @@ async fn p0_all_routes_require_auth_and_propagate_401_403() {
         assert_ne!(body, json!({}), "{path} must not fail open as 200 {{}}");
         let (s, _) = get(&c, &format!("{url}{path}"), None, Some(SERVICE_KEY), None).await;
         assert_eq!(s, 200, "{path} with valid service key");
+    }
+    // Public /readyz (Python core_routes.py:493) is unauthenticated: returns 200 or 503, never 401.
+    {
+        let (s, body) = get(&c, &format!("{url}/readyz"), None, None, None).await;
+        assert!(s == 200 || s == 503, "/readyz must be public: {s} {body}");
+        let (s, _) = get(&c, &format!("{url}/readyz"), None, Some("wrong-key"), None).await;
+        assert_ne!(s, 401, "/readyz must not require auth: {s}");
     }
 
     let post_paths = [

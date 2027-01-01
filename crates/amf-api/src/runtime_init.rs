@@ -168,6 +168,7 @@ impl RuntimeStores {
         full_chain_inner.jwt_alg = config.jwt.algorithm.clone();
         full_chain_inner.jwt_audience = config.jwt.audience.clone();
         full_chain_inner.auth = Some(auth_store.clone());
+        full_chain_inner.obs = Some(obs_store.clone());
         let full_chain_state = Arc::new(full_chain_inner);
 
         Self {

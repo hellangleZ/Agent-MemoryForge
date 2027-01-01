@@ -11,11 +11,11 @@ use sha2::Sha256;
 use std::{collections::HashMap, path::Path, sync::Arc};
 use subtle::ConstantTimeEq;
 
+use crate::auth_redis::RedisAuthStore;
 use crate::{
     error::{StoreError, StoreResult},
     is_admin_tenant_id,
 };
-use crate::auth_redis::RedisAuthStore;
 
 const DEFAULT_PBKDF2_ITERATIONS: u32 = 150_000;
 const DEFAULT_REFRESH_TTL_S: i64 = 2_592_000;
@@ -971,11 +971,7 @@ impl SqliteAuthStore {
         }
     }
 
-    fn revoke_user_refresh_sqlite(
-        &self,
-        conn: &Connection,
-        username: &str,
-    ) -> StoreResult<u64> {
+    fn revoke_user_refresh_sqlite(&self, conn: &Connection, username: &str) -> StoreResult<u64> {
         let mut stmt =
             conn.prepare("SELECT DISTINCT family_id FROM portal_refresh_tokens WHERE username=?")?;
         let families: Vec<String> = stmt

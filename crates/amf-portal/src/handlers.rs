@@ -7,7 +7,11 @@ use axum::{
 use rand::RngCore;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::{collections::{BTreeMap, BTreeSet}, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use crate::{
     mcp::{
@@ -21,8 +25,9 @@ use crate::{
     PortalState, TokenResponse,
 };
 use amf_store::{
-    create_portal_access_token, ensure_workspace_record_value, redact_value, resolve_portal_identity,
-    save_workspace_members_value, workspace_members_value, PortalIdentity, StoreError, ToolPolicy,
+    create_portal_access_token, ensure_workspace_record_value, redact_value,
+    resolve_portal_identity, save_workspace_members_value, workspace_members_value, PortalIdentity,
+    StoreError, ToolPolicy,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,7 +153,10 @@ fn check_string_field(
                     loc_body(field),
                     &json!(s),
                     min_len,
-                    &format!("String should have at least {min_len} character{}", if min_len == 1 { "" } else { "s" }),
+                    &format!(
+                        "String should have at least {min_len} character{}",
+                        if min_len == 1 { "" } else { "s" }
+                    ),
                 ));
                 return None;
             }
@@ -176,7 +184,13 @@ fn pydantic_bool(v: &Value) -> Option<bool> {
     match v {
         Value::Bool(b) => Some(*b),
         Value::Number(n) => n.as_f64().and_then(|f| {
-            if f == 0.0 { Some(false) } else if f == 1.0 { Some(true) } else { None }
+            if f == 0.0 {
+                Some(false)
+            } else if f == 1.0 {
+                Some(true)
+            } else {
+                None
+            }
         }),
         Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "t" | "yes" | "y" | "on" => Some(true),
@@ -248,7 +262,8 @@ pub async fn workspace_and_identity(
         return Ok((id, ws_trim.to_string()));
     }
     let cfg = state.config.load().await.unwrap_or_else(|_| json!({}));
-    let member_role = amf_store::workspace_member_role_in_config(&cfg, &id.tenant_id, ws_trim, &id.sub);
+    let member_role =
+        amf_store::workspace_member_role_in_config(&cfg, &id.tenant_id, ws_trim, &id.sub);
     let is_default = ws_trim == "ws_default";
     if is_default && !write {
         return Ok((id, ws_trim.to_string()));
@@ -302,7 +317,10 @@ fn is_platform_admin(id: &PortalIdentity) -> bool {
 
 fn cookie_secure_flag(is_prod: bool) -> bool {
     if let Ok(raw) = std::env::var("AUTH_COOKIE_SECURE") {
-        return matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        return matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        );
     }
     is_prod
 }
@@ -371,21 +389,37 @@ fn ensure_nested(root: &mut Value, path: &[&str]) {
 }
 
 fn mcp_error_response(e: PortalHttpError) -> Response {
-    (StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({"detail": e.detail}))).into_response()
+    (
+        StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST),
+        Json(json!({"detail": e.detail})),
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
 // Auth routes
 // ---------------------------------------------------------------------------
 
-pub async fn signup(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
-    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap_or_default();
+pub async fn signup(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let body = match body_to_json(&bytes) {
         Ok(Some(Value::Object(m))) => Value::Object(m),
         Ok(Some(v)) => {
-            return validation_error_response(vec![perr("model_type", vec![json!("body")], "Input should be a valid dictionary or object to extract fields from", &v)]);
+            return validation_error_response(vec![perr(
+                "model_type",
+                vec![json!("body")],
+                "Input should be a valid dictionary or object to extract fields from",
+                &v,
+            )]);
         }
-        Ok(None) => return validation_error_response(vec![err_missing(vec![json!("body")], &Value::Null)]),
+        Ok(None) => {
+            return validation_error_response(vec![err_missing(vec![json!("body")], &Value::Null)])
+        }
         Err(r) => return r,
     };
     let obj = body.as_object().cloned().unwrap_or_default();
@@ -407,7 +441,11 @@ pub async fn signup(State(state): State<Arc<PortalState>>, req: axum::extract::R
         return forbidden("signup disabled");
     };
     let tenant_id = format!("t_{username}");
-    match state.auth.create_user(&username, &password, &tenant_id, None).await {
+    match state
+        .auth
+        .create_user(&username, &password, &tenant_id, None)
+        .await
+    {
         Ok(_) => Json(json!({"status": "success"})).into_response(),
         Err(StoreError::Conflict(_)) => bad_request("user already exists"),
         Err(e) => {
@@ -448,11 +486,22 @@ async fn issue_token_pair(
 }
 
 pub async fn login(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
-    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap_or_default();
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let body = match body_to_json(&bytes) {
         Ok(Some(Value::Object(m))) => Value::Object(m),
-        Ok(Some(v)) => return validation_error_response(vec![perr("model_type", vec![json!("body")], "Input should be a valid dictionary or object to extract fields from", &v)]),
-        Ok(None) => return validation_error_response(vec![err_missing(vec![json!("body")], &Value::Null)]),
+        Ok(Some(v)) => {
+            return validation_error_response(vec![perr(
+                "model_type",
+                vec![json!("body")],
+                "Input should be a valid dictionary or object to extract fields from",
+                &v,
+            )])
+        }
+        Ok(None) => {
+            return validation_error_response(vec![err_missing(vec![json!("body")], &Value::Null)])
+        }
         Err(r) => return r,
     };
     let obj = body.as_object().cloned().unwrap_or_default();
@@ -470,7 +519,12 @@ pub async fn login(State(state): State<Arc<PortalState>>, req: axum::extract::Re
             let family_id = hex::encode(fam);
             match issue_token_pair(&state, &user.username, &user.tenant_id, &family_id).await {
                 Ok(tokens) => {
-                    let cookies = cookie_headers(&tokens.access_token, &tokens.refresh_token, tokens.expires_in, state.is_production);
+                    let cookies = cookie_headers(
+                        &tokens.access_token,
+                        &tokens.refresh_token,
+                        tokens.expires_in,
+                        state.is_production,
+                    );
                     (cookies, Json(tokens)).into_response()
                 }
                 Err(resp) => resp,
@@ -481,9 +535,14 @@ pub async fn login(State(state): State<Arc<PortalState>>, req: axum::extract::Re
     }
 }
 
-pub async fn token_refresh(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn token_refresh(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
-    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap_or_default();
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
     // Python: req: Optional[TokenRefreshRequest] = None, Cookie portal_refresh_token.
     // When body is None/empty/literal null -> req is None -> cookie used.
     // When body is an object: refresh_token is REQUIRED Field(min_length=1) -> 422 if missing/null/empty.
@@ -493,7 +552,14 @@ pub async fn token_refresh(State(state): State<Arc<PortalState>>, req: axum::ext
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Null) => None,
             Ok(Value::Object(m)) => Some(Value::Object(m)),
-            Ok(other) => return validation_error_response(vec![perr("model_type", vec![json!("body")], "Input should be a valid dictionary or object to extract fields from", &other)]),
+            Ok(other) => {
+                return validation_error_response(vec![perr(
+                    "model_type",
+                    vec![json!("body")],
+                    "Input should be a valid dictionary or object to extract fields from",
+                    &other,
+                )])
+            }
             Err(_) => return unprocessable("Invalid JSON body"),
         }
     };
@@ -501,13 +567,33 @@ pub async fn token_refresh(State(state): State<Arc<PortalState>>, req: axum::ext
         let obj = body.as_object().cloned().unwrap_or_default();
         let input = Value::Object(obj.clone());
         match obj.get("refresh_token") {
-            None => return validation_error_response(vec![err_missing(loc_body("refresh_token"), &input)]),
-            Some(Value::Null) => return validation_error_response(vec![err_string_type(loc_body("refresh_token"), &Value::Null)]),
+            None => {
+                return validation_error_response(vec![err_missing(
+                    loc_body("refresh_token"),
+                    &input,
+                )])
+            }
+            Some(Value::Null) => {
+                return validation_error_response(vec![err_string_type(
+                    loc_body("refresh_token"),
+                    &Value::Null,
+                )])
+            }
             Some(Value::String(s)) if s.is_empty() => {
-                return validation_error_response(vec![err_too_short(loc_body("refresh_token"), &json!(s), 1, "String should have at least 1 character")]);
+                return validation_error_response(vec![err_too_short(
+                    loc_body("refresh_token"),
+                    &json!(s),
+                    1,
+                    "String should have at least 1 character",
+                )]);
             }
             Some(Value::String(s)) => s.clone(),
-            Some(other) => return validation_error_response(vec![err_string_type(loc_body("refresh_token"), other)]),
+            Some(other) => {
+                return validation_error_response(vec![err_string_type(
+                    loc_body("refresh_token"),
+                    other,
+                )])
+            }
         }
     } else {
         match cookie_value(&headers, "portal_refresh_token") {
@@ -521,16 +607,26 @@ pub async fn token_refresh(State(state): State<Arc<PortalState>>, req: axum::ext
     };
     match issue_token_pair(&state, &rec.username, &rec.tenant_id, &rec.family_id).await {
         Ok(tokens) => {
-            let cookies = cookie_headers(&tokens.access_token, &tokens.refresh_token, tokens.expires_in, state.is_production);
+            let cookies = cookie_headers(
+                &tokens.access_token,
+                &tokens.refresh_token,
+                tokens.expires_in,
+                state.is_production,
+            );
             (cookies, Json(tokens)).into_response()
         }
         Err(resp) => resp,
     }
 }
 
-pub async fn logout(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn logout(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
-    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap_or_default();
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let body_rt: Option<String> = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         None
     } else {
@@ -539,12 +635,29 @@ pub async fn logout(State(state): State<Arc<PortalState>>, req: axum::extract::R
             Ok(Value::Object(obj)) => match obj.get("refresh_token") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) if s.is_empty() => {
-                    return validation_error_response(vec![err_too_short(loc_body("refresh_token"), &json!(s), 1, "String should have at least 1 character")]);
+                    return validation_error_response(vec![err_too_short(
+                        loc_body("refresh_token"),
+                        &json!(s),
+                        1,
+                        "String should have at least 1 character",
+                    )]);
                 }
                 Some(Value::String(s)) => Some(s.clone()),
-                Some(other) => return validation_error_response(vec![err_string_type(loc_body("refresh_token"), other)]),
+                Some(other) => {
+                    return validation_error_response(vec![err_string_type(
+                        loc_body("refresh_token"),
+                        other,
+                    )])
+                }
             },
-            Ok(other) => return validation_error_response(vec![perr("model_type", vec![json!("body")], "Input should be a valid dictionary or object to extract fields from", &other)]),
+            Ok(other) => {
+                return validation_error_response(vec![perr(
+                    "model_type",
+                    vec![json!("body")],
+                    "Input should be a valid dictionary or object to extract fields from",
+                    &other,
+                )])
+            }
             Err(_) => return unprocessable("Invalid JSON body"),
         }
     };
@@ -556,9 +669,14 @@ pub async fn logout(State(state): State<Arc<PortalState>>, req: axum::extract::R
     (clear_cookie_headers(), Json(json!({"status": "success"}))).into_response()
 }
 
-pub async fn password_change(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn password_change(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
-    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap_or_default();
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
     // Python PasswordChangeRequest Pydantic validation produces RequestValidationError (collected, not short-circuiting);
     // `_bearer_token_from_headers` + `_me_from_access_token` raise HTTPException which short-circuits body validation errors.
     let body_val = match body_to_json(&bytes) {
@@ -570,11 +688,17 @@ pub async fn password_change(State(state): State<Arc<PortalState>>, req: axum::e
     match &body_val {
         None => errors.push(err_missing(vec![json!("body")], &Value::Null)),
         Some(Value::Object(obj)) => {
-            let cur = check_string_field(obj, "current_password", true, 1, None, false, &mut errors);
+            let cur =
+                check_string_field(obj, "current_password", true, 1, None, false, &mut errors);
             let new_pw = check_string_field(obj, "new_password", true, 8, None, false, &mut errors);
             creds = (cur, new_pw);
         }
-        Some(v) => errors.push(perr("model_type", vec![json!("body")], "Input should be a valid dictionary or object to extract fields from", v)),
+        Some(v) => errors.push(perr(
+            "model_type",
+            vec![json!("body")],
+            "Input should be a valid dictionary or object to extract fields from",
+            v,
+        )),
     }
     let id = match identity(&state, &headers).await {
         Ok(i) => i,
@@ -605,8 +729,18 @@ pub async fn me(State(state): State<Arc<PortalState>>, headers: HeaderMap) -> Re
         .as_ref()
         .filter(|u| u.created_at != 0)
         .map(|u| amf_store::iso_from_ts(u.created_at as f64));
-    let email = if id.sub.contains('@') { id.sub.clone() } else { format!("{}@local", id.sub) };
-    Json(PortalMeResponse { id: id.sub, email, role: id.role, created_at }).into_response()
+    let email = if id.sub.contains('@') {
+        id.sub.clone()
+    } else {
+        format!("{}@local", id.sub)
+    };
+    Json(PortalMeResponse {
+        id: id.sub,
+        email,
+        role: id.role,
+        created_at,
+    })
+    .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -617,8 +751,9 @@ type ToolCacheMap = BTreeMap<String, (Value, Option<String>, f64)>;
 static TOOLS_DISCOVERY_CACHE: std::sync::LazyLock<parking_lot::Mutex<ToolCacheMap>> =
     std::sync::LazyLock::new(|| parking_lot::Mutex::new(BTreeMap::new()));
 
-static APPLIED_MCP_NAMESPACES: std::sync::LazyLock<parking_lot::Mutex<BTreeMap<String, Vec<String>>>> =
-    std::sync::LazyLock::new(|| parking_lot::Mutex::new(BTreeMap::new()));
+static APPLIED_MCP_NAMESPACES: std::sync::LazyLock<
+    parking_lot::Mutex<BTreeMap<String, Vec<String>>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(BTreeMap::new()));
 
 fn tools_cache_ttl_s() -> f64 {
     std::env::var("PORTAL_TOOLS_DISCOVERY_CACHE_TTL_S")
@@ -633,12 +768,19 @@ fn tools_cache_entry(cache_key: &str) -> Option<(Value, Option<String>, Option<S
     let ttl_s = tools_cache_ttl_s();
     let now = amf_store::now_ts_s();
     let stale = ttl_s > 0.0 && cached_at_s > 0.0 && now - cached_at_s > ttl_s;
-    Some((payload, warning, Some(amf_store::iso_from_ts(cached_at_s)), stale))
+    Some((
+        payload,
+        warning,
+        Some(amf_store::iso_from_ts(cached_at_s)),
+        stale,
+    ))
 }
 
 fn tools_discovery_meta(cache_key: &str) -> Value {
     match tools_cache_entry(cache_key) {
-        None => json!({"cached": false, "updated_at": null, "stale": false, "refresh_required": true}),
+        None => {
+            json!({"cached": false, "updated_at": null, "stale": false, "refresh_required": true})
+        }
         Some((_, _, updated_at, stale)) => json!({
             "cached": true,
             "updated_at": updated_at,
@@ -648,7 +790,10 @@ fn tools_discovery_meta(cache_key: &str) -> Value {
     }
 }
 
-pub async fn list_tools(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn list_tools(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
     let params = query_params(&req);
     let refresh = match params.get("refresh") {
@@ -672,8 +817,15 @@ pub async fn list_tools(State(state): State<Arc<PortalState>>, req: axum::extrac
     let cache_key = workspace_mcp_cache_key(&id.tenant_id, &ws);
     let cached = tools_cache_entry(&cache_key);
     if !refresh {
-        let payload = cached.as_ref().map(|c| c.0.clone()).unwrap_or_else(|| json!({}));
-        let warning = cached.as_ref().and_then(|c| c.1.clone()).map(Value::String).unwrap_or(Value::Null);
+        let payload = cached
+            .as_ref()
+            .map(|c| c.0.clone())
+            .unwrap_or_else(|| json!({}));
+        let warning = cached
+            .as_ref()
+            .and_then(|c| c.1.clone())
+            .map(Value::String)
+            .unwrap_or(Value::Null);
         return Json(json!({
             "status": "success",
             "data": payload,
@@ -685,12 +837,16 @@ pub async fn list_tools(State(state): State<Arc<PortalState>>, req: axum::extrac
     }
 
     let cfg = state.config.load().await.unwrap_or_else(|_| json!({}));
-    let (grouped, warn_detail) = discover_tools_grouped_for_workspace(&cfg, &id.tenant_id, &ws, state.is_production).await;
+    let (grouped, warn_detail) =
+        discover_tools_grouped_for_workspace(&cfg, &id.tenant_id, &ws, state.is_production).await;
     let payload = serde_json::to_value(grouped).unwrap_or_else(|_| json!({}));
     let warning = warn_detail.map(|d| format!("Tool discovery unavailable: {d}"));
     {
         let mut cache = TOOLS_DISCOVERY_CACHE.lock();
-        cache.insert(cache_key.clone(), (payload.clone(), warning.clone(), amf_store::now_ts_s()));
+        cache.insert(
+            cache_key.clone(),
+            (payload.clone(), warning.clone(), amf_store::now_ts_s()),
+        );
     }
     Json(json!({
         "status": "success",
@@ -702,7 +858,10 @@ pub async fn list_tools(State(state): State<Arc<PortalState>>, req: axum::extrac
     .into_response()
 }
 
-pub async fn tools_status(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn tools_status(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
     let (id, ws) = match workspace_and_identity(&state, &headers, false, true).await {
         Ok(v) => v,
@@ -714,7 +873,8 @@ pub async fn tools_status(State(state): State<Arc<PortalState>>, req: axum::extr
         .get_tool_policy(&id.tenant_id, &ws)
         .await
         .unwrap_or_default();
-    let policy_val = serde_json::to_value(&policy).unwrap_or_else(|_| json!({"allowlist": [], "denylist": [], "overrides": {}}));
+    let policy_val = serde_json::to_value(&policy)
+        .unwrap_or_else(|_| json!({"allowlist": [], "denylist": [], "overrides": {}}));
 
     let env_names = [
         "AGENT_MEMORY_MCP_SERVERS",
@@ -726,12 +886,19 @@ pub async fn tools_status(State(state): State<Arc<PortalState>>, req: axum::extr
     ];
     let mut env_map = Map::new();
     for name in env_names {
-        let set = std::env::var(name).ok().map(|v| !v.trim().is_empty()).unwrap_or(false);
+        let set = std::env::var(name)
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
         env_map.insert(name.into(), Value::Bool(set));
     }
-    let env_configured = ["AGENT_MEMORY_MCP_SERVERS", "AGENT_MEMORY_MCP_STDIO", "MCP_STDIO_COMMAND"]
-        .iter()
-        .any(|k| env_map.get(*k).and_then(|v| v.as_bool()).unwrap_or(false));
+    let env_configured = [
+        "AGENT_MEMORY_MCP_SERVERS",
+        "AGENT_MEMORY_MCP_STDIO",
+        "MCP_STDIO_COMMAND",
+    ]
+    .iter()
+    .any(|k| env_map.get(*k).and_then(|v| v.as_bool()).unwrap_or(false));
 
     let saved_mcp = cfg
         .get("tenant_workspace_mcp")
@@ -741,12 +908,22 @@ pub async fn tools_status(State(state): State<Arc<PortalState>>, req: axum::extr
         .unwrap_or_else(|| json!({}));
     let workspace_saved = has_workspace_mcp_connection(&saved_mcp);
     let secrets_status = secret_names_map(&cfg, &id.tenant_id, &ws);
-    let secrets_any = secrets_status.as_object().map(|m| !m.is_empty()).unwrap_or(false);
+    let secrets_any = secrets_status
+        .as_object()
+        .map(|m| !m.is_empty())
+        .unwrap_or(false);
     let cache_key = workspace_mcp_cache_key(&id.tenant_id, &ws);
     let workspace_applied = APPLIED_MCP_NAMESPACES.lock().contains_key(&cache_key)
-        && !APPLIED_MCP_NAMESPACES.lock().get(&cache_key).map(|v| v.is_empty()).unwrap_or(true);
+        && !APPLIED_MCP_NAMESPACES
+            .lock()
+            .get(&cache_key)
+            .map(|v| v.is_empty())
+            .unwrap_or(true);
     let cached = tools_cache_entry(&cache_key);
-    let tools_payload = cached.as_ref().map(|c| c.0.clone()).unwrap_or_else(|| json!({}));
+    let tools_payload = cached
+        .as_ref()
+        .map(|c| c.0.clone())
+        .unwrap_or_else(|| json!({}));
     let tools_list = tool_status_list(&tools_payload, &policy_val);
     let discovery_meta = tools_discovery_meta(&cache_key);
 
@@ -773,7 +950,12 @@ pub async fn tools_status(State(state): State<Arc<PortalState>>, req: axum::extr
 }
 
 fn has_workspace_mcp_connection(mcp: &Value) -> bool {
-    let servers_json = mcp.get("mcp_servers_json").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let servers_json = mcp
+        .get("mcp_servers_json")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if !servers_json.is_empty() {
         match serde_json::from_str::<Value>(&servers_json) {
             Ok(Value::Array(arr)) => {
@@ -791,21 +973,37 @@ fn has_workspace_mcp_connection(mcp: &Value) -> bool {
             _ => return true,
         }
     }
-    let stdio_json = mcp.get("mcp_stdio_json").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let stdio_json = mcp
+        .get("mcp_stdio_json")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if !stdio_json.is_empty() {
         match serde_json::from_str::<Value>(&stdio_json) {
             Ok(Value::Object(obj)) => {
-                if obj.get("command").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                if obj
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+                {
                     return true;
                 }
             }
             _ => return true,
         }
     }
-    mcp.get("mcp_http_url").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false)
+    mcp.get("mcp_http_url")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
 }
 
-pub async fn get_tool_policy(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn get_tool_policy(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
     let (id, ws) = match workspace_and_identity(&state, &headers, false, true).await {
         Ok(v) => v,
@@ -817,17 +1015,31 @@ pub async fn get_tool_policy(State(state): State<Arc<PortalState>>, req: axum::e
     }
 }
 
-pub async fn set_tool_policy(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn set_tool_policy(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
-    let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap_or_default();
+    let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let (id, ws) = match workspace_and_identity(&state, &headers, true, true).await {
         Ok(v) => v,
         Err(r) => return r,
     };
     let val = match body_to_json(&body_bytes) {
         Ok(Some(Value::Object(m))) => Value::Object(m),
-        Ok(Some(v)) => return validation_error_response(vec![perr("model_type", vec![json!("body")], "Input should be a valid dictionary or object to extract fields from", &v)]),
-        Ok(None) => return validation_error_response(vec![err_missing(vec![json!("body")], &Value::Null)]),
+        Ok(Some(v)) => {
+            return validation_error_response(vec![perr(
+                "model_type",
+                vec![json!("body")],
+                "Input should be a valid dictionary or object to extract fields from",
+                &v,
+            )])
+        }
+        Ok(None) => {
+            return validation_error_response(vec![err_missing(vec![json!("body")], &Value::Null)])
+        }
         Err(r) => return r,
     };
     let obj = val.as_object().cloned().unwrap_or_default();
@@ -835,18 +1047,30 @@ pub async fn set_tool_policy(State(state): State<Arc<PortalState>>, req: axum::e
     let mut allowlist = Vec::new();
     let mut denylist = Vec::new();
     for field in ["allowlist", "denylist"] {
-        let target = if field == "allowlist" { &mut allowlist } else { &mut denylist };
+        let target = if field == "allowlist" {
+            &mut allowlist
+        } else {
+            &mut denylist
+        };
         if let Some(v) = obj.get(field).filter(|v| !v.is_null()) {
             match v.as_array() {
                 Some(arr) => {
                     for (i, item) in arr.iter().enumerate() {
                         match item.as_str() {
                             Some(s) => target.push(s.to_string()),
-                            None => errors.push(err_string_type(vec![json!("body"), json!(field), json!(i)], item)),
+                            None => errors.push(err_string_type(
+                                vec![json!("body"), json!(field), json!(i)],
+                                item,
+                            )),
                         }
                     }
                 }
-                None => errors.push(perr("list_type", loc_body(field), "Input should be a valid list", v)),
+                None => errors.push(perr(
+                    "list_type",
+                    loc_body(field),
+                    "Input should be a valid list",
+                    v,
+                )),
             }
         }
     }
@@ -856,19 +1080,39 @@ pub async fn set_tool_policy(State(state): State<Arc<PortalState>>, req: axum::e
             Some(map) => {
                 for (k, bv) in map {
                     match pydantic_bool(bv) {
-                        Some(b) => { overrides.insert(k.clone(), Value::Bool(b)); }
-                        None => errors.push(perr("bool_parsing", vec![json!("body"), json!("overrides"), json!(k)], "Input should be a valid boolean, unable to interpret input", bv)),
+                        Some(b) => {
+                            overrides.insert(k.clone(), Value::Bool(b));
+                        }
+                        None => errors.push(perr(
+                            "bool_parsing",
+                            vec![json!("body"), json!("overrides"), json!(k)],
+                            "Input should be a valid boolean, unable to interpret input",
+                            bv,
+                        )),
                     }
                 }
             }
-            None => errors.push(perr("dict_type", loc_body("overrides"), "Input should be a valid dictionary", v)),
+            None => errors.push(perr(
+                "dict_type",
+                loc_body("overrides"),
+                "Input should be a valid dictionary",
+                v,
+            )),
         }
     }
     if !errors.is_empty() {
         return validation_error_response(errors);
     }
-    let policy = ToolPolicy { allowlist, denylist, overrides };
-    match state.config.set_tool_policy(&id.tenant_id, &ws, &policy).await {
+    let policy = ToolPolicy {
+        allowlist,
+        denylist,
+        overrides,
+    };
+    match state
+        .config
+        .set_tool_policy(&id.tenant_id, &ws, &policy)
+        .await
+    {
         Ok(()) => Json(json!({"status": "success", "data": policy})).into_response(),
         Err(e) => api_error(e),
     }
@@ -880,7 +1124,11 @@ pub async fn set_tool_policy(State(state): State<Arc<PortalState>>, req: axum::e
 
 fn custom_agents_in_cfg(cfg: &Value, tenant: &str, ws: &str) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
-    if let Some(map) = cfg.get("custom_agents").and_then(|v| v.get(tenant)).and_then(|v| v.as_object()) {
+    if let Some(map) = cfg
+        .get("custom_agents")
+        .and_then(|v| v.get(tenant))
+        .and_then(|v| v.as_object())
+    {
         if let Some(by_ws) = map.get(ws).and_then(|v| v.as_object()) {
             for (k, v) in by_ws {
                 if v.is_object() {
@@ -891,7 +1139,8 @@ fn custom_agents_in_cfg(cfg: &Value, tenant: &str, ws: &str) -> BTreeMap<String,
         }
         for (k, v) in map {
             if let Some(obj) = v.as_object() {
-                let is_nested_ws = obj.values().any(|val| val.is_object()) && obj.get("id").is_none();
+                let is_nested_ws =
+                    obj.values().any(|val| val.is_object()) && obj.get("id").is_none();
                 let ws_match = obj
                     .get("workspace_id")
                     .and_then(|w| w.as_str())
@@ -906,7 +1155,10 @@ fn custom_agents_in_cfg(cfg: &Value, tenant: &str, ws: &str) -> BTreeMap<String,
     out
 }
 
-pub async fn list_agents(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn list_agents(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
     let (id, ws) = match workspace_and_identity(&state, &headers, false, true).await {
         Ok(v) => v,
@@ -933,33 +1185,58 @@ pub async fn list_agents(State(state): State<Arc<PortalState>>, req: axum::extra
     });
     if let Some(obj) = agents.as_object_mut() {
         for (k, v) in custom_agents_in_cfg(&cfg, &id.tenant_id, &ws) {
-            let name = v.get("name").filter(|n| !n.is_null() && n.as_str() != Some("")).cloned().unwrap_or_else(|| json!(k));
-            let tools = v.get("tools").and_then(|t| t.as_array()).cloned().unwrap_or_default();
-            obj.insert(k.clone(), json!({
-                "id": k,
-                "name": name,
-                "description": v.get("description").cloned().unwrap_or(Value::Null),
-                "system_prompt": v.get("system_prompt").cloned().unwrap_or(Value::Null),
-                "tools": tools,
-                "custom": true,
-                "workspace_id": v.get("workspace_id").cloned().unwrap_or(Value::Null),
-            }));
+            let name = v
+                .get("name")
+                .filter(|n| !n.is_null() && n.as_str() != Some(""))
+                .cloned()
+                .unwrap_or_else(|| json!(k));
+            let tools = v
+                .get("tools")
+                .and_then(|t| t.as_array())
+                .cloned()
+                .unwrap_or_default();
+            obj.insert(
+                k.clone(),
+                json!({
+                    "id": k,
+                    "name": name,
+                    "description": v.get("description").cloned().unwrap_or(Value::Null),
+                    "system_prompt": v.get("system_prompt").cloned().unwrap_or(Value::Null),
+                    "tools": tools,
+                    "custom": true,
+                    "workspace_id": v.get("workspace_id").cloned().unwrap_or(Value::Null),
+                }),
+            );
         }
     }
     Json(json!({"status": "success", "agents": agents})).into_response()
 }
 
-pub async fn upsert_agent(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn upsert_agent(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
-    let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap_or_default();
+    let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let (id, ws) = match workspace_and_identity(&state, &headers, true, true).await {
         Ok(v) => v,
         Err(r) => return r,
     };
     let val = match body_to_json(&body_bytes) {
         Ok(Some(Value::Object(m))) => Value::Object(m),
-        Ok(Some(v)) => return validation_error_response(vec![perr("model_type", vec![json!("body")], "Input should be a valid dictionary or object to extract fields from", &v)]),
-        Ok(None) => return validation_error_response(vec![err_missing(vec![json!("body")], &Value::Null)]),
+        Ok(Some(v)) => {
+            return validation_error_response(vec![perr(
+                "model_type",
+                vec![json!("body")],
+                "Input should be a valid dictionary or object to extract fields from",
+                &v,
+            )])
+        }
+        Ok(None) => {
+            return validation_error_response(vec![err_missing(vec![json!("body")], &Value::Null)])
+        }
         Err(r) => return r,
     };
     let obj = val.as_object().cloned().unwrap_or_default();
@@ -967,24 +1244,39 @@ pub async fn upsert_agent(State(state): State<Arc<PortalState>>, req: axum::extr
     let agent_id_raw = check_string_field(&obj, "id", true, 0, None, false, &mut errors);
     let name = check_string_field(&obj, "name", false, 0, None, true, &mut errors);
     let description = check_string_field(&obj, "description", false, 0, None, true, &mut errors);
-    let system_prompt = check_string_field(&obj, "system_prompt", false, 0, None, true, &mut errors);
-    let workspace_id_body = check_string_field(&obj, "workspace_id", false, 0, None, true, &mut errors);
+    let system_prompt =
+        check_string_field(&obj, "system_prompt", false, 0, None, true, &mut errors);
+    let workspace_id_body =
+        check_string_field(&obj, "workspace_id", false, 0, None, true, &mut errors);
     let mut tools: Vec<String> = Vec::new();
     if let Some(v) = obj.get("tools") {
         match v {
             Value::Null => {
                 // Python PortalAgentUpsertRequest.tools: List[str] = Field(default_factory=list) rejects explicit None!
-                errors.push(perr("list_type", loc_body("tools"), "Input should be a valid list", v));
+                errors.push(perr(
+                    "list_type",
+                    loc_body("tools"),
+                    "Input should be a valid list",
+                    v,
+                ));
             }
             Value::Array(arr) => {
                 for (i, item) in arr.iter().enumerate() {
                     match item.as_str() {
                         Some(s) => tools.push(s.to_string()),
-                        None => errors.push(err_string_type(vec![json!("body"), json!("tools"), json!(i)], item)),
+                        None => errors.push(err_string_type(
+                            vec![json!("body"), json!("tools"), json!(i)],
+                            item,
+                        )),
                     }
                 }
             }
-            other => errors.push(perr("list_type", loc_body("tools"), "Input should be a valid list", other)),
+            other => errors.push(perr(
+                "list_type",
+                loc_body("tools"),
+                "Input should be a valid list",
+                other,
+            )),
         }
     }
     if !errors.is_empty() {
@@ -1009,26 +1301,29 @@ pub async fn upsert_agent(State(state): State<Arc<PortalState>>, req: axum::extr
     let ws_c = target_workspace.clone();
     let aid = agent_id.clone();
     let now = amf_store::iso_from_ts(amf_store::now_ts_s());
-    let res = state.config.update(Box::new(move |cfg| {
-        ensure_workspace_record_value(cfg, &tenant, &ws_c);
-        let existing_created = custom_agents_in_cfg(cfg, &tenant, &ws_c)
-            .get(&aid)
-            .and_then(|v| v.get("created_at").and_then(|t| t.as_str()))
-            .map(str::to_string)
-            .unwrap_or_else(|| now.clone());
-        let payload = json!({
-            "id": aid,
-            "name": name.filter(|n| !n.is_empty()).unwrap_or_else(|| aid.clone()),
-            "description": description,
-            "system_prompt": system_prompt,
-            "tools": tools,
-            "workspace_id": ws_c,
-            "created_at": existing_created,
-            "updated_at": now,
-        });
-        ensure_nested(cfg, &["custom_agents", &tenant, &ws_c]);
-        cfg["custom_agents"][&tenant][&ws_c][&aid] = payload;
-    })).await;
+    let res = state
+        .config
+        .update(Box::new(move |cfg| {
+            ensure_workspace_record_value(cfg, &tenant, &ws_c);
+            let existing_created = custom_agents_in_cfg(cfg, &tenant, &ws_c)
+                .get(&aid)
+                .and_then(|v| v.get("created_at").and_then(|t| t.as_str()))
+                .map(str::to_string)
+                .unwrap_or_else(|| now.clone());
+            let payload = json!({
+                "id": aid,
+                "name": name.filter(|n| !n.is_empty()).unwrap_or_else(|| aid.clone()),
+                "description": description,
+                "system_prompt": system_prompt,
+                "tools": tools,
+                "workspace_id": ws_c,
+                "created_at": existing_created,
+                "updated_at": now,
+            });
+            ensure_nested(cfg, &["custom_agents", &tenant, &ws_c]);
+            cfg["custom_agents"][&tenant][&ws_c][&aid] = payload;
+        }))
+        .await;
     match res {
         Ok(cfg) => {
             let saved = custom_agents_in_cfg(&cfg, &id.tenant_id, &target_workspace)
@@ -1053,7 +1348,8 @@ pub async fn delete_agent(
     };
     let existed = {
         let cfg_before = state.config.load().await.unwrap_or_else(|_| json!({}));
-        let ws_exists = custom_agents_in_cfg(&cfg_before, &id.tenant_id, &ws).contains_key(&agent_id);
+        let ws_exists =
+            custom_agents_in_cfg(&cfg_before, &id.tenant_id, &ws).contains_key(&agent_id);
         let flat_exists = cfg_before
             .get("custom_agents")
             .and_then(|v| v.get(&id.tenant_id))
@@ -1066,16 +1362,28 @@ pub async fn delete_agent(
         return not_found("agent not found");
     }
     let tenant = id.tenant_id.clone();
-    let res = state.config.update(Box::new(move |cfg| {
-        if let Some(map) = cfg.get_mut("custom_agents").and_then(|v| v.get_mut(&tenant)).and_then(|v| v.get_mut(&ws)).and_then(|v| v.as_object_mut()) {
-            map.remove(&agent_id);
-        }
-        if let Some(tmap) = cfg.get_mut("custom_agents").and_then(|v| v.get_mut(&tenant)).and_then(|v| v.as_object_mut()) {
-            if tmap.get(&agent_id).map(|v| v.is_object()).unwrap_or(false) {
-                tmap.remove(&agent_id);
+    let res = state
+        .config
+        .update(Box::new(move |cfg| {
+            if let Some(map) = cfg
+                .get_mut("custom_agents")
+                .and_then(|v| v.get_mut(&tenant))
+                .and_then(|v| v.get_mut(&ws))
+                .and_then(|v| v.as_object_mut())
+            {
+                map.remove(&agent_id);
             }
-        }
-    })).await;
+            if let Some(tmap) = cfg
+                .get_mut("custom_agents")
+                .and_then(|v| v.get_mut(&tenant))
+                .and_then(|v| v.as_object_mut())
+            {
+                if tmap.get(&agent_id).map(|v| v.is_object()).unwrap_or(false) {
+                    tmap.remove(&agent_id);
+                }
+            }
+        }))
+        .await;
     match res {
         Ok(_) => Json(json!({"status": "success"})).into_response(),
         Err(e) => api_error(e),
@@ -1091,7 +1399,16 @@ fn workspace_prompt_for_tenant(cfg: &Value, tenant: &str, ws: &str) -> Value {
         .and_then(|v| v.get(tenant))
         .and_then(|v| v.get(ws))
         .cloned()
-        .map(|v| if v.is_null() { Value::Null } else { json!(v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())) })
+        .map(|v| {
+            if v.is_null() {
+                Value::Null
+            } else {
+                json!(v
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.to_string()))
+            }
+        })
         .unwrap_or(Value::Null)
 }
 
@@ -1104,7 +1421,10 @@ fn workspace_mcp_for_tenant(cfg: &Value, tenant: &str, ws: &str) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-pub async fn get_workspace_config(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn get_workspace_config(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
     let (id, ws) = match workspace_and_identity(&state, &headers, false, true).await {
         Ok(v) => v,
@@ -1139,7 +1459,11 @@ fn secret_names_map(cfg: &Value, tenant: &str, ws: &str) -> Value {
                 Value::String(s) => !s.is_empty(),
                 Value::Object(o) => {
                     let alg_ok = o.get("alg").and_then(|v| v.as_str()) == Some("fernet-sha256");
-                    let ct_ok = o.get("ciphertext").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
+                    let ct_ok = o
+                        .get("ciphertext")
+                        .and_then(|v| v.as_str())
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false);
                     alg_ok && ct_ok
                 }
                 _ => false,
@@ -1155,7 +1479,10 @@ fn secret_names_map(cfg: &Value, tenant: &str, ws: &str) -> Value {
 static SECRET_NAME_RE: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$").unwrap());
 static SECRET_SUFFIX_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"(?i)(^|_)(API_KEY|ACCESS_TOKEN|TOKEN|SECRET|PASSWORD|PRIVATE_KEY|ACCESS_KEY)$").unwrap()
+    regex::Regex::new(
+        r"(?i)(^|_)(API_KEY|ACCESS_TOKEN|TOKEN|SECRET|PASSWORD|PRIVATE_KEY|ACCESS_KEY)$",
+    )
+    .unwrap()
 });
 static SECRET_PLACEHOLDER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"^\$\{[A-Za-z_][A-Za-z0-9_]{0,127}\}$").unwrap()
@@ -1194,7 +1521,11 @@ fn extract_inline_workspace_mcp_secrets(
                         nv
                     })
                     .collect();
-                if changed { (Value::Array(next), true) } else { (v.clone(), false) }
+                if changed {
+                    (Value::Array(next), true)
+                } else {
+                    (v.clone(), false)
+                }
             }
             Value::Object(map) => {
                 let mut changed = false;
@@ -1213,15 +1544,28 @@ fn extract_inline_workspace_mcp_secrets(
                     next.insert(k.clone(), nv);
                     changed |= ch;
                 }
-                if changed { (Value::Object(next), true) } else { (v.clone(), false) }
+                if changed {
+                    (Value::Object(next), true)
+                } else {
+                    (v.clone(), false)
+                }
             }
             _ => (v.clone(), false),
         }
     }
 
     let mut values = BTreeMap::new();
-    for field in ["mcp_servers_json", "mcp_stdio_json", "mcp_http_headers_json"] {
-        let raw = entry.get(field).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    for field in [
+        "mcp_servers_json",
+        "mcp_stdio_json",
+        "mcp_http_headers_json",
+    ] {
+        let raw = entry
+            .get(field)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
         if raw.is_empty() {
             continue;
         }
@@ -1237,16 +1581,26 @@ fn extract_inline_workspace_mcp_secrets(
     (entry, values)
 }
 
-fn validate_secret_updates(values: &Value, clear: &Value) -> Result<(BTreeMap<String, String>, Vec<String>), Response> {
+fn validate_secret_updates(
+    values: &Value,
+    clear: &Value,
+) -> Result<(BTreeMap<String, String>, Vec<String>), Response> {
     let mut kv: BTreeMap<String, String> = BTreeMap::new();
     if let Some(obj) = values.as_object() {
         for (k, v) in obj {
             if !valid_secret_name(k) {
-                return Err(bad_request("secret names must be environment-style identifiers such as NEON_API_KEY"));
+                return Err(bad_request(
+                    "secret names must be environment-style identifiers such as NEON_API_KEY",
+                ));
             }
             let s = match v {
                 Value::String(s) => s.clone(),
-                _ => return Err(validation_error_response(vec![err_string_type(vec![json!("body"), json!("values"), json!(k)], v)])),
+                _ => {
+                    return Err(validation_error_response(vec![err_string_type(
+                        vec![json!("body"), json!("values"), json!(k)],
+                        v,
+                    )]))
+                }
             };
             if s.len() > 8192 {
                 return Err(bad_request(&format!("secret {k} is too large")));
@@ -1254,16 +1608,26 @@ fn validate_secret_updates(values: &Value, clear: &Value) -> Result<(BTreeMap<St
             kv.insert(k.clone(), s);
         }
     } else if !values.is_null() {
-        return Err(validation_error_response(vec![perr("dict_type", loc_body("values"), "Input should be a valid dictionary", values)]));
+        return Err(validation_error_response(vec![perr(
+            "dict_type",
+            loc_body("values"),
+            "Input should be a valid dictionary",
+            values,
+        )]));
     }
     let mut clear_list = Vec::new();
     if let Some(arr) = clear.as_array() {
         for (i, item) in arr.iter().enumerate() {
             let Some(s) = item.as_str() else {
-                return Err(validation_error_response(vec![err_string_type(vec![json!("body"), json!("clear"), json!(i)], item)]));
+                return Err(validation_error_response(vec![err_string_type(
+                    vec![json!("body"), json!("clear"), json!(i)],
+                    item,
+                )]));
             };
             if !valid_secret_name(s) {
-                return Err(bad_request("secret names must be environment-style identifiers such as NEON_API_KEY"));
+                return Err(bad_request(
+                    "secret names must be environment-style identifiers such as NEON_API_KEY",
+                ));
             }
             clear_list.push(s.to_string());
         }
@@ -1294,7 +1658,11 @@ fn apply_secret_changes(
         }
     }
     if current.is_empty() {
-        if let Some(tmap) = cfg.get_mut("tenant_workspace_mcp_secrets").and_then(|v| v.get_mut(tenant)).and_then(|v| v.as_object_mut()) {
+        if let Some(tmap) = cfg
+            .get_mut("tenant_workspace_mcp_secrets")
+            .and_then(|v| v.get_mut(tenant))
+            .and_then(|v| v.as_object_mut())
+        {
             tmap.remove(ws);
         }
     } else {
@@ -1302,7 +1670,10 @@ fn apply_secret_changes(
     }
 }
 
-pub async fn get_workspace_secrets(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn get_workspace_secrets(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
     let (id, ws) = match workspace_and_identity(&state, &headers, false, true).await {
         Ok(v) => v,
@@ -1310,7 +1681,10 @@ pub async fn get_workspace_secrets(State(state): State<Arc<PortalState>>, req: a
     };
     let cfg = state.config.load().await.unwrap_or_else(|_| json!({}));
     let configured = secret_names_map(&cfg, &id.tenant_id, &ws);
-    let mut names: Vec<String> = configured.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    let mut names: Vec<String> = configured
+        .as_object()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
     names.sort();
     Json(json!({"status": "success", "data": {
         "tenant_id": id.tenant_id, "workspace_id": ws, "configured": configured, "names": names
@@ -1318,17 +1692,31 @@ pub async fn get_workspace_secrets(State(state): State<Arc<PortalState>>, req: a
     .into_response()
 }
 
-pub async fn set_workspace_secrets(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn set_workspace_secrets(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
-    let bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024).await.unwrap_or_default();
+    let bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let (id, ws) = match workspace_and_identity(&state, &headers, true, true).await {
         Ok(v) => v,
         Err(r) => return r,
     };
     let val = match body_to_json(&bytes) {
         Ok(Some(Value::Object(m))) => Value::Object(m),
-        Ok(None) => return validation_error_response(vec![err_missing(vec![json!("body")], &Value::Null)]),
-        Ok(Some(v)) => return validation_error_response(vec![perr("model_type", vec![json!("body")], "Input should be a valid dictionary or object to extract fields from", &v)]),
+        Ok(None) => {
+            return validation_error_response(vec![err_missing(vec![json!("body")], &Value::Null)])
+        }
+        Ok(Some(v)) => {
+            return validation_error_response(vec![perr(
+                "model_type",
+                vec![json!("body")],
+                "Input should be a valid dictionary or object to extract fields from",
+                &v,
+            )])
+        }
         Err(r) => return r,
     };
     let obj = val.as_object().cloned().unwrap_or_default();
@@ -1344,14 +1732,22 @@ pub async fn set_workspace_secrets(State(state): State<Arc<PortalState>>, req: a
     };
     let t = id.tenant_id.clone();
     let w = ws.clone();
-    let res = state.config.update(Box::new(move |cfg| {
-        apply_secret_changes(cfg, &t, &w, &values, &clear, &key);
-    })).await;
+    let res = state
+        .config
+        .update(Box::new(move |cfg| {
+            apply_secret_changes(cfg, &t, &w, &values, &clear, &key);
+        }))
+        .await;
     match res {
         Ok(cfg) => {
-            APPLIED_MCP_NAMESPACES.lock().remove(&workspace_mcp_cache_key(&id.tenant_id, &ws));
+            APPLIED_MCP_NAMESPACES
+                .lock()
+                .remove(&workspace_mcp_cache_key(&id.tenant_id, &ws));
             let configured = secret_names_map(&cfg, &id.tenant_id, &ws);
-            let mut names: Vec<String> = configured.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+            let mut names: Vec<String> = configured
+                .as_object()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
             names.sort();
             Json(json!({"status": "success", "data": {
                 "tenant_id": id.tenant_id, "workspace_id": ws, "configured": configured, "names": names
@@ -1361,9 +1757,14 @@ pub async fn set_workspace_secrets(State(state): State<Arc<PortalState>>, req: a
     }
 }
 
-pub async fn set_workspace_config(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn set_workspace_config(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
-    let bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024).await.unwrap_or_default();
+    let bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let (id, ws) = match workspace_and_identity(&state, &headers, true, true).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -1371,14 +1772,28 @@ pub async fn set_workspace_config(State(state): State<Arc<PortalState>>, req: ax
     let val = match body_to_json(&bytes) {
         Ok(Some(Value::Object(m))) => Value::Object(m),
         Ok(None) => Value::Object(Map::new()),
-        Ok(Some(v)) => return validation_error_response(vec![perr("model_type", vec![json!("body")], "Input should be a valid dictionary or object to extract fields from", &v)]),
+        Ok(Some(v)) => {
+            return validation_error_response(vec![perr(
+                "model_type",
+                vec![json!("body")],
+                "Input should be a valid dictionary or object to extract fields from",
+                &v,
+            )])
+        }
         Err(r) => return r,
     };
     let obj = val.as_object().cloned().unwrap_or_default();
     let mut errors = Vec::new();
-    let system_prompt = check_string_field(&obj, "system_prompt", false, 0, None, true, &mut errors);
+    let system_prompt =
+        check_string_field(&obj, "system_prompt", false, 0, None, true, &mut errors);
     let mut top_fields: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for f in ["mcp_servers_json", "mcp_stdio_json", "mcp_http_url", "mcp_http_namespace", "mcp_http_headers_json"] {
+    for f in [
+        "mcp_servers_json",
+        "mcp_stdio_json",
+        "mcp_http_url",
+        "mcp_http_namespace",
+        "mcp_http_headers_json",
+    ] {
         let v = check_string_field(&obj, f, false, 0, None, true, &mut errors);
         top_fields.insert(f.to_string(), v);
     }
@@ -1387,14 +1802,25 @@ pub async fn set_workspace_config(State(state): State<Arc<PortalState>>, req: ax
         match mv {
             Value::Null => {}
             Value::Object(m) => mcp_obj = m.clone(),
-            other => errors.push(perr("dict_type", loc_body("mcp"), "Input should be a valid dictionary", other)),
+            other => errors.push(perr(
+                "dict_type",
+                loc_body("mcp"),
+                "Input should be a valid dictionary",
+                other,
+            )),
         }
     }
     if !errors.is_empty() {
         return validation_error_response(errors);
     }
     let mut entry = Map::new();
-    for f in ["mcp_servers_json", "mcp_stdio_json", "mcp_http_url", "mcp_http_namespace", "mcp_http_headers_json"] {
+    for f in [
+        "mcp_servers_json",
+        "mcp_stdio_json",
+        "mcp_http_url",
+        "mcp_http_namespace",
+        "mcp_http_headers_json",
+    ] {
         let chosen = match top_fields.get(f).cloned().flatten() {
             Some(s) => Value::String(s),
             None => mcp_obj.get(f).cloned().unwrap_or(Value::Null),
@@ -1417,22 +1843,25 @@ pub async fn set_workspace_config(State(state): State<Arc<PortalState>>, req: ax
     let sp = system_prompt.clone();
     let ev = entry_val.clone();
     let iv = inline_values.clone();
-    let res = state.config.update(Box::new(move |cfg| {
-        if !iv.is_empty() {
-            let mut str_map: BTreeMap<String, String> = BTreeMap::new();
-            for (k, v) in &iv {
-                str_map.insert(k.clone(), v.clone());
+    let res = state
+        .config
+        .update(Box::new(move |cfg| {
+            if !iv.is_empty() {
+                let mut str_map: BTreeMap<String, String> = BTreeMap::new();
+                for (k, v) in &iv {
+                    str_map.insert(k.clone(), v.clone());
+                }
+                apply_secret_changes(cfg, &t, &w, &str_map, &[], &key);
             }
-            apply_secret_changes(cfg, &t, &w, &str_map, &[], &key);
-        }
-        ensure_workspace_record_value(cfg, &t, &w);
-        ensure_nested(cfg, &["tenant_workspace_mcp", &t, &w]);
-        cfg["tenant_workspace_mcp"][&t][&w] = ev;
-        if let Some(prompt) = sp {
-            ensure_nested(cfg, &["tenant_workspace_system_prompts", &t, &w]);
-            cfg["tenant_workspace_system_prompts"][&t][&w] = Value::String(prompt);
-        }
-    })).await;
+            ensure_workspace_record_value(cfg, &t, &w);
+            ensure_nested(cfg, &["tenant_workspace_mcp", &t, &w]);
+            cfg["tenant_workspace_mcp"][&t][&w] = ev;
+            if let Some(prompt) = sp {
+                ensure_nested(cfg, &["tenant_workspace_system_prompts", &t, &w]);
+                cfg["tenant_workspace_system_prompts"][&t][&w] = Value::String(prompt);
+            }
+        }))
+        .await;
     match res {
         Ok(_) => Json(json!({
             "status": "success",
@@ -1447,7 +1876,10 @@ pub async fn set_workspace_config(State(state): State<Arc<PortalState>>, req: ax
     }
 }
 
-pub async fn apply_workspace_config(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn apply_workspace_config(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
     let (id, ws) = match workspace_and_identity(&state, &headers, true, true).await {
         Ok(v) => v,
@@ -1461,9 +1893,12 @@ pub async fn apply_workspace_config(State(state): State<Arc<PortalState>>, req: 
     let mut namespaces: Vec<String> = specs.keys().cloned().collect();
     namespaces.sort();
     let cache_key = workspace_mcp_cache_key(&id.tenant_id, &ws);
-    APPLIED_MCP_NAMESPACES.lock().insert(cache_key.clone(), namespaces.clone());
+    APPLIED_MCP_NAMESPACES
+        .lock()
+        .insert(cache_key.clone(), namespaces.clone());
     TOOLS_DISCOVERY_CACHE.lock().remove(&cache_key);
-    Json(json!({"status": "success", "data": {"workspace_id": ws, "namespaces": namespaces}})).into_response()
+    Json(json!({"status": "success", "data": {"workspace_id": ws, "namespaces": namespaces}}))
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -1473,9 +1908,14 @@ pub async fn apply_workspace_config(State(state): State<Arc<PortalState>>, req: 
 fn normalize_base_url_py(raw: &str, field_name: &str) -> Result<String, Response> {
     let s = raw.trim();
     if s.is_empty() {
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": format!("{field_name} is not configured")}))).into_response());
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail": format!("{field_name} is not configured")})),
+        )
+            .into_response());
     }
-    let parsed = reqwest::Url::parse(s).map_err(|_| bad_request(&format!("Invalid {field_name}")))?;
+    let parsed =
+        reqwest::Url::parse(s).map_err(|_| bad_request(&format!("Invalid {field_name}")))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(bad_request(&format!("Invalid {field_name}")));
     }
@@ -1484,11 +1924,22 @@ fn normalize_base_url_py(raw: &str, field_name: &str) -> Result<String, Response
     }
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
     let port_part = match parsed.port() {
-        Some(p) if !((parsed.scheme() == "http" && p == 80) || (parsed.scheme() == "https" && p == 443)) => format!(":{p}"),
+        Some(p)
+            if !((parsed.scheme() == "http" && p == 80)
+                || (parsed.scheme() == "https" && p == 443)) =>
+        {
+            format!(":{p}")
+        }
         _ => String::new(),
     };
     let path = parsed.path().trim_end_matches('/');
-    Ok(format!("{}://{}{}{}", parsed.scheme().to_ascii_lowercase(), host, port_part, path))
+    Ok(format!(
+        "{}://{}{}{}",
+        parsed.scheme().to_ascii_lowercase(),
+        host,
+        port_part,
+        path
+    ))
 }
 
 fn resolve_memory_url(state: &PortalState, requested: Option<&str>) -> Result<String, Response> {
@@ -1516,7 +1967,11 @@ fn resolve_memory_url(state: &PortalState, requested: Option<&str>) -> Result<St
         }
     }
     if let Ok(env_allow) = std::env::var("AGENT_GATEWAY_MEMORY_URL_ALLOWLIST") {
-        for item in env_allow.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        for item in env_allow
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if let Ok(n) = normalize_base_url_py(item, "AGENT_GATEWAY_MEMORY_URL_ALLOWLIST") {
                 allowed.insert(n);
             }
@@ -1530,22 +1985,42 @@ fn resolve_memory_url(state: &PortalState, requested: Option<&str>) -> Result<St
     ))
 }
 
-pub async fn memory_read(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn memory_read(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     proxy_memory(&state, "/v1/memory/read", "read", req).await
 }
 
-pub async fn memory_stats(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn memory_stats(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     proxy_memory(&state, "/v1/memory/stats", "stats", req).await
 }
 
-pub async fn memory_index_rebuild(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn memory_index_rebuild(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     proxy_memory(&state, "/v1/memory/index/rebuild", "rebuild", req).await
 }
 
-async fn proxy_memory(state: &PortalState, upstream_path: &str, kind: &str, req: axum::extract::Request) -> Response {
+async fn proxy_memory(
+    state: &PortalState,
+    upstream_path: &str,
+    kind: &str,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
-    let host_header = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024).await.unwrap_or_default();
+    let host_header = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let parsed_body: Option<Value> = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         None
     } else {
@@ -1564,12 +2039,22 @@ async fn proxy_memory(state: &PortalState, upstream_path: &str, kind: &str, req:
     let body_obj: Map<String, Value> = match &parsed_body {
         None => {
             if kind == "read" {
-                return validation_error_response(vec![err_missing(loc_body("tier"), &Value::Null)]);
+                return validation_error_response(vec![err_missing(
+                    loc_body("tier"),
+                    &Value::Null,
+                )]);
             }
             Map::new()
         }
         Some(Value::Object(m)) => m.clone(),
-        Some(v) => return validation_error_response(vec![perr("model_type", vec![json!("body")], "Input should be a valid dictionary or object to extract fields from", v)]),
+        Some(v) => {
+            return validation_error_response(vec![perr(
+                "model_type",
+                vec![json!("body")],
+                "Input should be a valid dictionary or object to extract fields from",
+                v,
+            )])
+        }
     };
     let mut errors = Vec::new();
     if kind == "read" {
@@ -1585,7 +2070,12 @@ async fn proxy_memory(state: &PortalState, upstream_path: &str, kind: &str, req:
     }
     if let Some(sc) = body_obj.get("scopes") {
         if !sc.is_null() && !sc.is_array() {
-            errors.push(perr("list_type", loc_body("scopes"), "Input should be a valid list", sc));
+            errors.push(perr(
+                "list_type",
+                loc_body("scopes"),
+                "Input should be a valid list",
+                sc,
+            ));
         }
     }
     if !errors.is_empty() {
@@ -1600,9 +2090,18 @@ async fn proxy_memory(state: &PortalState, upstream_path: &str, kind: &str, req:
     // Build server-scoped upstream payload. Never forward client actor_user_id / actor_role.
     let mut payload = Map::new();
     if kind == "read" {
-        let tier = body_obj.get("tier").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let tier = body_obj
+            .get("tier")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let tier_lc = tier.trim().to_ascii_lowercase();
-        let mut user_id = body_obj.get("user_id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let mut user_id = body_obj
+            .get("user_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
         if matches!(tier_lc.as_str(), "preferences" | "stm" | "wm") {
             if !user_id.is_empty() && user_id != id.sub && id.role != "admin" {
                 return forbidden("preference user scope denied");
@@ -1614,17 +2113,34 @@ async fn proxy_memory(state: &PortalState, upstream_path: &str, kind: &str, req:
         payload.insert("tenant_id".into(), json!(id.tenant_id));
         payload.insert("workspace_id".into(), json!(ws));
         payload.insert("tier".into(), json!(tier));
-        for f in ["conversation_id", "task_id", "key", "query", "limit", "top_k", "scopes"] {
+        for f in [
+            "conversation_id",
+            "task_id",
+            "key",
+            "query",
+            "limit",
+            "top_k",
+            "scopes",
+        ] {
             payload.insert(f.into(), body_obj.get(f).cloned().unwrap_or(Value::Null));
         }
-        payload.insert("user_id".into(), if user_id.is_empty() { Value::Null } else { json!(user_id) });
+        payload.insert(
+            "user_id".into(),
+            if user_id.is_empty() {
+                Value::Null
+            } else {
+                json!(user_id)
+            },
+        );
         payload.insert("actor_user_id".into(), json!(id.sub));
         payload.insert("actor_role".into(), json!(id.role));
     } else {
         payload.insert("tenant_id".into(), json!(id.tenant_id));
         payload.insert("workspace_id".into(), json!(ws));
     }
-    let Value::Object(payload) = Value::Object(payload) else { unreachable!() };
+    let Value::Object(payload) = Value::Object(payload) else {
+        unreachable!()
+    };
     proxy_memory_http(
         state,
         &target_url,
@@ -1658,7 +2174,11 @@ async fn proxy_memory_http(
     // route's upstream also points back to this same bound address.
     let self_hostport = if !host_header.is_empty() {
         let h = host_header.trim().to_ascii_lowercase();
-        if h.starts_with("localhost:") { h.replacen("localhost", "127.0.0.1", 1) } else { h }
+        if h.starts_with("localhost:") {
+            h.replacen("localhost", "127.0.0.1", 1)
+        } else {
+            h
+        }
     } else {
         String::new()
     };
@@ -1689,9 +2209,13 @@ async fn proxy_memory_http(
     let mut r = client.post(&url).json(&body).header("x-workspace-id", ws);
 
     // Forward caller JWT/cookie when in JWT mode; else service key with server-derived actor.
-    let auth_mode = std::env::var("AMF_AUTH_MODE").unwrap_or_default().to_ascii_lowercase();
+    let auth_mode = std::env::var("AMF_AUTH_MODE")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let jwt_mode = !matches!(auth_mode.as_str(), "service" | "service_key");
-    let auth_hdr = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    let auth_hdr = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
     if jwt_mode {
         if let Some(a) = auth_hdr {
             r = r.header(header::AUTHORIZATION, a);
@@ -1716,7 +2240,10 @@ async fn proxy_memory_http(
             if let Some(ct) = ct {
                 out_headers.insert(header::CONTENT_TYPE, ct);
             } else {
-                out_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                out_headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
             }
             (
                 StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -1746,7 +2273,11 @@ fn workspace_ids_for_tenant(cfg: &Value, tenant: &str) -> Vec<String> {
         "tenant_workspace_mcp",
         "tenant_workspace_mcp_secrets",
     ] {
-        if let Some(map) = cfg.get(key).and_then(|v| v.get(tenant)).and_then(|v| v.as_object()) {
+        if let Some(map) = cfg
+            .get(key)
+            .and_then(|v| v.get(tenant))
+            .and_then(|v| v.as_object())
+        {
             for k in map.keys() {
                 if !k.trim().is_empty() {
                     set.insert(k.clone());
@@ -1754,7 +2285,11 @@ fn workspace_ids_for_tenant(cfg: &Value, tenant: &str) -> Vec<String> {
             }
         }
     }
-    if let Some(map) = cfg.get("workspace_members").and_then(|v| v.get(tenant)).and_then(|v| v.as_object()) {
+    if let Some(map) = cfg
+        .get("workspace_members")
+        .and_then(|v| v.get(tenant))
+        .and_then(|v| v.as_object())
+    {
         for k in map.keys() {
             if !k.trim().is_empty() {
                 set.insert(k.clone());
@@ -1772,17 +2307,39 @@ fn workspace_record_for_tenant(cfg: &Value, tenant: &str, ws: &str) -> Map<Strin
         .filter(|v| v.is_object())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    let default_name = if ws == "ws_default" { "Default Workspace".to_string() } else { format!("Workspace {ws}") };
-    let id_val = out.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    out.insert("id".into(), json!(if id_val.is_empty() { ws.to_string() } else { id_val }));
-    out.entry("name".to_string()).or_insert_with(|| json!(default_name.clone()));
-    out.entry("owner".to_string()).or_insert_with(|| json!(tenant));
-    out.entry("created_at".to_string()).or_insert_with(|| json!(amf_store::iso_from_ts(amf_store::now_ts_s())));
-    out.entry("status".to_string()).or_insert_with(|| json!("active"));
+    let default_name = if ws == "ws_default" {
+        "Default Workspace".to_string()
+    } else {
+        format!("Workspace {ws}")
+    };
+    let id_val = out
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    out.insert(
+        "id".into(),
+        json!(if id_val.is_empty() {
+            ws.to_string()
+        } else {
+            id_val
+        }),
+    );
+    out.entry("name".to_string())
+        .or_insert_with(|| json!(default_name.clone()));
+    out.entry("owner".to_string())
+        .or_insert_with(|| json!(tenant));
+    out.entry("created_at".to_string())
+        .or_insert_with(|| json!(amf_store::iso_from_ts(amf_store::now_ts_s())));
+    out.entry("status".to_string())
+        .or_insert_with(|| json!("active"));
     out
 }
 
-pub async fn list_workspaces(State(state): State<Arc<PortalState>>, headers: HeaderMap) -> Response {
+pub async fn list_workspaces(
+    State(state): State<Arc<PortalState>>,
+    headers: HeaderMap,
+) -> Response {
     let id = match require_admin(&state, &headers).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -1796,12 +2353,36 @@ pub async fn list_workspaces(State(state): State<Arc<PortalState>>, headers: Hea
         let mcp = workspace_mcp_for_tenant(&cfg, &id.tenant_id, &ws_id);
         let configured = (!prompt.is_null() && prompt.as_str() != Some(""))
             || mcp.as_object().map(|m| !m.is_empty()).unwrap_or(false);
-        let name = rec.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| format!("Workspace {ws_id}"));
-        let owner = rec.get("owner").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| id.tenant_id.clone());
-        let created_at = rec.get("created_at").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| now_iso.clone());
-        let status = rec.get("status").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| {
-            if configured || ws_id == "ws_default" { "active".into() } else { "inactive".into() }
-        });
+        let name = rec
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Workspace {ws_id}"));
+        let owner = rec
+            .get("owner")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| id.tenant_id.clone());
+        let created_at = rec
+            .get("created_at")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| now_iso.clone());
+        let status = rec
+            .get("status")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if configured || ws_id == "ws_default" {
+                    "active".into()
+                } else {
+                    "inactive".into()
+                }
+            });
         items.push(json!({"id": ws_id, "name": name, "owner": owner, "created_at": created_at, "status": status}));
     }
     let total = items.len();
@@ -1823,10 +2404,36 @@ pub async fn get_workspace(
     let configured = (!prompt.is_null() && prompt.as_str() != Some(""))
         || mcp.as_object().map(|m| !m.is_empty()).unwrap_or(false);
     let rec = workspace_record_for_tenant(&cfg, &id.tenant_id, &workspace_id);
-    let name = rec.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| format!("Workspace {workspace_id}"));
-    let owner = rec.get("owner").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| id.tenant_id.clone());
-    let created_at = rec.get("created_at").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| amf_store::iso_from_ts(amf_store::now_ts_s()));
-    let status = rec.get("status").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| if configured { "active".into() } else { "inactive".into() });
+    let name = rec
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Workspace {workspace_id}"));
+    let owner = rec
+        .get("owner")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| id.tenant_id.clone());
+    let created_at = rec
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| amf_store::iso_from_ts(amf_store::now_ts_s()));
+    let status = rec
+        .get("status")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if configured {
+                "active".into()
+            } else {
+                "inactive".into()
+            }
+        });
     Json(json!({
         "id": workspace_id,
         "name": name,
@@ -1835,7 +2442,8 @@ pub async fn get_workspace(
         "status": status,
         "config": {"system_prompt": prompt, "mcp": mcp},
         "agents": [],
-    })).into_response()
+    }))
+    .into_response()
 }
 
 pub async fn delete_workspace(
@@ -1856,23 +2464,33 @@ pub async fn delete_workspace(
     }
     let t = id.tenant_id.clone();
     let w = workspace_id.clone();
-    let res = state.config.update(Box::new(move |cfg| {
-        for key in [
-            "workspaces",
-            "tenant_workspace_system_prompts",
-            "tenant_workspace_mcp",
-            "tenant_workspace_mcp_secrets",
-            "workspace_tool_policies",
-            "custom_agents",
-            "workspace_members",
-        ] {
-            if let Some(map) = cfg.get_mut(key).and_then(|v| v.get_mut(&t)).and_then(|v| v.as_object_mut()) {
-                map.remove(&w);
+    let res = state
+        .config
+        .update(Box::new(move |cfg| {
+            for key in [
+                "workspaces",
+                "tenant_workspace_system_prompts",
+                "tenant_workspace_mcp",
+                "tenant_workspace_mcp_secrets",
+                "workspace_tool_policies",
+                "custom_agents",
+                "workspace_members",
+            ] {
+                if let Some(map) = cfg
+                    .get_mut(key)
+                    .and_then(|v| v.get_mut(&t))
+                    .and_then(|v| v.as_object_mut())
+                {
+                    map.remove(&w);
+                }
             }
-        }
-    })).await;
+        }))
+        .await;
     match res {
-        Ok(_) => Json(json!({"status": "success", "message": format!("Workspace {workspace_id} deleted")})).into_response(),
+        Ok(_) => Json(
+            json!({"status": "success", "message": format!("Workspace {workspace_id} deleted")}),
+        )
+        .into_response(),
         Err(e) => api_error(e),
     }
 }
@@ -1897,15 +2515,26 @@ pub async fn add_workspace_member(
     req: axum::extract::Request,
 ) -> Response {
     let headers = req.headers().clone();
-    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap_or_default();
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let id = match require_admin(&state, &headers).await {
         Ok(v) => v,
         Err(r) => return r,
     };
     let val = match body_to_json(&bytes) {
         Ok(Some(Value::Object(m))) => Value::Object(m),
-        Ok(None) => return validation_error_response(vec![err_missing(vec![json!("body")], &Value::Null)]),
-        Ok(Some(v)) => return validation_error_response(vec![perr("model_type", vec![json!("body")], "Input should be a valid dictionary or object to extract fields from", &v)]),
+        Ok(None) => {
+            return validation_error_response(vec![err_missing(vec![json!("body")], &Value::Null)])
+        }
+        Ok(Some(v)) => {
+            return validation_error_response(vec![perr(
+                "model_type",
+                vec![json!("body")],
+                "Input should be a valid dictionary or object to extract fields from",
+                &v,
+            )])
+        }
         Err(r) => return r,
     };
     let obj = val.as_object().cloned().unwrap_or_default();
@@ -1919,30 +2548,42 @@ pub async fn add_workspace_member(
     if user_id.is_empty() {
         return bad_request("user_id required");
     }
-    let role = role_raw.filter(|s| !s.is_empty()).unwrap_or_else(|| "member".into());
+    let role = role_raw
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "member".into());
     let t = id.tenant_id.clone();
     let w = workspace_id.clone();
-    let res = state.config.update(Box::new(move |cfg| {
-        ensure_workspace_record_value(cfg, &t, &w);
-        let mut members = workspace_members_value(cfg, &t, Some(&w));
-        let now = amf_store::iso_from_ts(amf_store::now_ts_s());
-        let mut updated = false;
-        for entry in members.iter_mut() {
-            let entry_uid = entry.get("user_id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default();
-            if entry_uid == user_id {
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert("role".into(), json!(role));
-                    obj.insert("updated_at".into(), json!(now));
+    let res = state
+        .config
+        .update(Box::new(move |cfg| {
+            ensure_workspace_record_value(cfg, &t, &w);
+            let mut members = workspace_members_value(cfg, &t, Some(&w));
+            let now = amf_store::iso_from_ts(amf_store::now_ts_s());
+            let mut updated = false;
+            for entry in members.iter_mut() {
+                let entry_uid = entry
+                    .get("user_id")
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| v.to_string())
+                    })
+                    .unwrap_or_default();
+                if entry_uid == user_id {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("role".into(), json!(role));
+                        obj.insert("updated_at".into(), json!(now));
+                    }
+                    updated = true;
+                    break;
                 }
-                updated = true;
-                break;
             }
-        }
-        if !updated {
-            members.push(json!({"user_id": user_id, "role": role, "added_at": now}));
-        }
-        save_workspace_members_value(cfg, &t, &w, members);
-    })).await;
+            if !updated {
+                members.push(json!({"user_id": user_id, "role": role, "added_at": now}));
+            }
+            save_workspace_members_value(cfg, &t, &w, members);
+        }))
+        .await;
     match res {
         Ok(cfg) => {
             let members = workspace_members_value(&cfg, &id.tenant_id, Some(&workspace_id));
@@ -1957,7 +2598,11 @@ pub async fn add_workspace_member(
 // ---------------------------------------------------------------------------
 
 fn admin_user_item(u: &amf_store::UserRecord) -> Value {
-    let email = if u.username.contains('@') { u.username.clone() } else { format!("{}@local", u.username) };
+    let email = if u.username.contains('@') {
+        u.username.clone()
+    } else {
+        format!("{}@local", u.username)
+    };
     json!({
         "id": u.username,
         "email": email,
@@ -1987,19 +2632,30 @@ async fn record_admin_audit(
     target: &str,
     detail: Map<String, Value>,
 ) {
-    let _ = state.obs.record_audit(amf_store::AuditEvent {
-        ts_s: amf_store::now_ts_s(),
-        tenant_id: tenant_id.to_string(),
-        workspace_id: "admin".into(),
-        actor: actor.to_string(),
-        action: action.to_string(),
-        resource: format!("user:{target}"),
-        ok: true,
-        detail: Some(redact_value(&Value::Object(detail), 5000).as_object().cloned().unwrap_or_default()),
-    }).await;
+    let _ = state
+        .obs
+        .record_audit(amf_store::AuditEvent {
+            ts_s: amf_store::now_ts_s(),
+            tenant_id: tenant_id.to_string(),
+            workspace_id: "admin".into(),
+            actor: actor.to_string(),
+            action: action.to_string(),
+            resource: format!("user:{target}"),
+            ok: true,
+            detail: Some(
+                redact_value(&Value::Object(detail), 5000)
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        })
+        .await;
 }
 
-pub async fn list_admin_users(State(state): State<Arc<PortalState>>, headers: HeaderMap) -> Response {
+pub async fn list_admin_users(
+    State(state): State<Arc<PortalState>>,
+    headers: HeaderMap,
+) -> Response {
     let id = match require_admin(&state, &headers).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -2017,9 +2673,14 @@ pub async fn list_admin_users(State(state): State<Arc<PortalState>>, headers: He
     Json(json!({"users": users, "total": total})).into_response()
 }
 
-pub async fn create_admin_user(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn create_admin_user(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     let headers = req.headers().clone();
-    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap_or_default();
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let id = match require_admin(&state, &headers).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -2043,15 +2704,25 @@ pub async fn create_admin_user(State(state): State<Arc<PortalState>>, req: axum:
             let t = check_string_field(obj, "tenant_id", false, 0, None, true, &mut errors);
             vals = (u, p, r, t);
         }
-        Some(v) => errors.push(perr("model_type", vec![json!("body")], "Input should be a valid dictionary or object to extract fields from", v)),
+        Some(v) => errors.push(perr(
+            "model_type",
+            vec![json!("body")],
+            "Input should be a valid dictionary or object to extract fields from",
+            v,
+        )),
     }
     if !errors.is_empty() {
         return validation_error_response(errors);
     }
     let username = vals.0.unwrap_or_default().trim().to_string();
     let password = vals.1.unwrap_or_default();
-    let role = vals.2.unwrap_or_else(|| "user".into()).trim().to_ascii_lowercase();
-    let tenant_raw = vals.3
+    let role = vals
+        .2
+        .unwrap_or_else(|| "user".into())
+        .trim()
+        .to_ascii_lowercase();
+    let tenant_raw = vals
+        .3
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2061,7 +2732,12 @@ pub async fn create_admin_user(State(state): State<Arc<PortalState>>, req: axum:
         return bad_request("username required");
     }
     if password.chars().count() < 8 {
-        return validation_error_response(vec![err_too_short(loc_body("password"), &json!(password), 8, "String should have at least 8 characters")]);
+        return validation_error_response(vec![err_too_short(
+            loc_body("password"),
+            &json!(password),
+            8,
+            "String should have at least 8 characters",
+        )]);
     }
     if !matches!(role.as_str(), "admin" | "user") {
         return bad_request("role must be admin or user");
@@ -2073,7 +2749,11 @@ pub async fn create_admin_user(State(state): State<Arc<PortalState>>, req: axum:
         Ok(t) => t,
         Err(r) => return r,
     };
-    match state.auth.create_user(&username, &password, &tenant, Some(&role)).await {
+    match state
+        .auth
+        .create_user(&username, &password, &tenant, Some(&role))
+        .await
+    {
         Ok(u) => {
             record_admin_audit(
                 &state,
@@ -2081,8 +2761,12 @@ pub async fn create_admin_user(State(state): State<Arc<PortalState>>, req: axum:
                 &id.sub,
                 "admin.user.create",
                 &username,
-                Map::from_iter([("tenant_id".into(), json!(tenant)), ("role".into(), json!(role))]),
-            ).await;
+                Map::from_iter([
+                    ("tenant_id".into(), json!(tenant)),
+                    ("role".into(), json!(role)),
+                ]),
+            )
+            .await;
             Json(json!({"status": "success", "data": admin_user_item(&u)})).into_response()
         }
         Err(StoreError::Conflict(_)) => bad_request("user already exists"),
@@ -2102,7 +2786,9 @@ pub async fn update_admin_user(
     req: axum::extract::Request,
 ) -> Response {
     let headers = req.headers().clone();
-    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap_or_default();
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let id = match require_admin(&state, &headers).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -2124,7 +2810,14 @@ pub async fn update_admin_user(
     let obj = match &body_val {
         Some(Value::Object(m)) => m.clone(),
         None => Map::new(),
-        Some(v) => return validation_error_response(vec![perr("model_type", vec![json!("body")], "Input should be a valid dictionary or object to extract fields from", v)]),
+        Some(v) => {
+            return validation_error_response(vec![perr(
+                "model_type",
+                vec![json!("body")],
+                "Input should be a valid dictionary or object to extract fields from",
+                v,
+            )])
+        }
     };
     let mut errors = Vec::new();
     let role_raw = check_string_field(&obj, "role", false, 0, None, true, &mut errors);
@@ -2157,7 +2850,11 @@ pub async fn update_admin_user(
         if role.as_deref().map(|r| r != current_role).unwrap_or(false) {
             return bad_request("cannot change your own role");
         }
-        if tenant.as_deref().map(|t| t != current.tenant_id).unwrap_or(false) {
+        if tenant
+            .as_deref()
+            .map(|t| t != current.tenant_id)
+            .unwrap_or(false)
+        {
             return bad_request("cannot change your own tenant");
         }
     }
@@ -2167,7 +2864,11 @@ pub async fn update_admin_user(
     {
         return bad_request("cannot demote the last admin");
     }
-    match state.auth.update_user(&target_username, tenant.as_deref(), role.as_deref()).await {
+    match state
+        .auth
+        .update_user(&target_username, tenant.as_deref(), role.as_deref())
+        .await
+    {
         Ok(u) => {
             record_admin_audit(
                 &state,
@@ -2175,8 +2876,12 @@ pub async fn update_admin_user(
                 &id.sub,
                 "admin.user.update",
                 &target_username,
-                Map::from_iter([("tenant_id".into(), json!(u.tenant_id)), ("role".into(), json!(u.role))]),
-            ).await;
+                Map::from_iter([
+                    ("tenant_id".into(), json!(u.tenant_id)),
+                    ("role".into(), json!(u.role)),
+                ]),
+            )
+            .await;
             Json(json!({"status": "success", "data": admin_user_item(&u)})).into_response()
         }
         Err(e) => bad_request(&e.to_string()),
@@ -2189,7 +2894,9 @@ pub async fn reset_admin_user_password(
     req: axum::extract::Request,
 ) -> Response {
     let headers = req.headers().clone();
-    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap_or_default();
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let id = match require_admin(&state, &headers).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -2218,24 +2925,41 @@ pub async fn reset_admin_user_password(
         Some(Value::Object(obj)) => {
             pw = check_string_field(obj, "new_password", true, 8, Some(256), false, &mut errors);
         }
-        Some(v) => errors.push(perr("model_type", vec![json!("body")], "Input should be a valid dictionary or object to extract fields from", v)),
+        Some(v) => errors.push(perr(
+            "model_type",
+            vec![json!("body")],
+            "Input should be a valid dictionary or object to extract fields from",
+            v,
+        )),
     }
     if !errors.is_empty() {
         return validation_error_response(errors);
     }
     let new_password = pw.unwrap_or_default();
-    if let Err(e) = state.auth.update_password(&target_username, &new_password).await {
+    if let Err(e) = state
+        .auth
+        .update_password(&target_username, &new_password)
+        .await
+    {
         return bad_request(&e.to_string());
     }
-    let revoked = state.auth.revoke_refresh_tokens_for_user(&target_username).await.unwrap_or(0);
+    let revoked = state
+        .auth
+        .revoke_refresh_tokens_for_user(&target_username)
+        .await
+        .unwrap_or(0);
     record_admin_audit(
         &state,
         &id.tenant_id,
         &id.sub,
         "admin.user.password_reset",
         &target_username,
-        Map::from_iter([("tenant_id".into(), json!(user.tenant_id)), ("role".into(), json!(user.role))]),
-    ).await;
+        Map::from_iter([
+            ("tenant_id".into(), json!(user.tenant_id)),
+            ("role".into(), json!(user.role)),
+        ]),
+    )
+    .await;
     Json(json!({"status": "success", "data": {"id": target_username, "revoked_refresh_tokens": revoked}})).into_response()
 }
 
@@ -2267,12 +2991,42 @@ pub async fn delete_admin_user(
     if let Err(e) = state.auth.delete_user(&target_username).await {
         return bad_request(&e.to_string());
     }
-    let removed_quotas = state.usage.delete_quotas_for_user(&user.tenant_id, &target_username).await.unwrap_or(0);
+    let removed_quotas = state
+        .usage
+        .delete_quotas_for_user(&user.tenant_id, &target_username)
+        .await
+        .unwrap_or(0);
     let t = user.tenant_id.clone();
     let count_for_user = |cfg: &Value, uid: &str| -> usize {
         match cfg.get("workspace_members").and_then(|v| v.get(&t)) {
-            Some(Value::Array(list)) => list.iter().filter(|m| m.get("user_id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).as_deref() == Some(uid)).count(),
-            Some(Value::Object(map)) => map.values().filter_map(|v| v.as_array()).flat_map(|arr| arr.iter()).filter(|m| m.get("user_id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).as_deref() == Some(uid)).count(),
+            Some(Value::Array(list)) => list
+                .iter()
+                .filter(|m| {
+                    m.get("user_id")
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| v.to_string())
+                        })
+                        .as_deref()
+                        == Some(uid)
+                })
+                .count(),
+            Some(Value::Object(map)) => map
+                .values()
+                .filter_map(|v| v.as_array())
+                .flat_map(|arr| arr.iter())
+                .filter(|m| {
+                    m.get("user_id")
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| v.to_string())
+                        })
+                        .as_deref()
+                        == Some(uid)
+                })
+                .count(),
             _ => 0,
         }
     };
@@ -2280,19 +3034,42 @@ pub async fn delete_admin_user(
     let removed_members = count_for_user(&before_cfg, &target_username);
     if removed_members > 0 {
         let target_for_cfg = target_username.clone();
-        let _ = state.config.update(Box::new(move |cfg| {
-            if let Some(tenant_members) = cfg.get_mut("workspace_members").and_then(|v| v.get_mut(&t)) {
-                if let Some(arr) = tenant_members.as_array_mut() {
-                    arr.retain(|m| m.get("user_id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).as_deref() != Some(target_for_cfg.as_str()));
-                } else if let Some(map) = tenant_members.as_object_mut() {
-                    for (_ws, list_val) in map.iter_mut() {
-                        if let Some(arr) = list_val.as_array_mut() {
-                            arr.retain(|m| m.get("user_id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).as_deref() != Some(target_for_cfg.as_str()));
+        let _ = state
+            .config
+            .update(Box::new(move |cfg| {
+                if let Some(tenant_members) =
+                    cfg.get_mut("workspace_members").and_then(|v| v.get_mut(&t))
+                {
+                    if let Some(arr) = tenant_members.as_array_mut() {
+                        arr.retain(|m| {
+                            m.get("user_id")
+                                .map(|v| {
+                                    v.as_str()
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| v.to_string())
+                                })
+                                .as_deref()
+                                != Some(target_for_cfg.as_str())
+                        });
+                    } else if let Some(map) = tenant_members.as_object_mut() {
+                        for (_ws, list_val) in map.iter_mut() {
+                            if let Some(arr) = list_val.as_array_mut() {
+                                arr.retain(|m| {
+                                    m.get("user_id")
+                                        .map(|v| {
+                                            v.as_str()
+                                                .map(str::to_string)
+                                                .unwrap_or_else(|| v.to_string())
+                                        })
+                                        .as_deref()
+                                        != Some(target_for_cfg.as_str())
+                                });
+                            }
                         }
                     }
                 }
-            }
-        })).await;
+            }))
+            .await;
     }
     record_admin_audit(
         &state,
@@ -2306,31 +3083,53 @@ pub async fn delete_admin_user(
             ("removed_quotas".into(), json!(removed_quotas)),
             ("removed_members".into(), json!(removed_members)),
         ]),
-    ).await;
+    )
+    .await;
     Json(json!({"status": "success", "data": {
         "id": target_username, "tenant_id": user.tenant_id, "removed_quotas": removed_quotas, "removed_members": removed_members
     }})).into_response()
 }
 
-pub async fn monitoring_metrics_req(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn monitoring_metrics_req(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     monitoring_metrics(State(state), req).await
 }
-pub async fn monitoring_audit_req(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn monitoring_audit_req(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     monitoring_audit(State(state), req).await
 }
-pub async fn monitoring_metrics_export_req(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn monitoring_metrics_export_req(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     monitoring_metrics_export(State(state), req).await
 }
-pub async fn monitoring_audit_export_req(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn monitoring_audit_export_req(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     monitoring_audit_export(State(state), req).await
 }
-pub async fn admin_usage_req(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn admin_usage_req(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     admin_usage(State(state), req).await
 }
-pub async fn list_admin_quotas_req(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn list_admin_quotas_req(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     list_admin_quotas(State(state), req).await
 }
-pub async fn set_admin_quota_req(State(state): State<Arc<PortalState>>, req: axum::extract::Request) -> Response {
+pub async fn set_admin_quota_req(
+    State(state): State<Arc<PortalState>>,
+    req: axum::extract::Request,
+) -> Response {
     set_admin_quota(State(state), req).await
 }
 
@@ -2349,19 +3148,39 @@ pub async fn delete_workspace_member(
     let exists = {
         let cfg = state.config.load().await.unwrap_or_else(|_| json!({}));
         workspace_members_value(&cfg, &t, Some(&w)).iter().any(|m| {
-            m.get("user_id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).as_deref() == Some(uid_for_check.as_str())
+            m.get("user_id")
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .as_deref()
+                == Some(uid_for_check.as_str())
         })
     };
     if !exists {
         return not_found("member not found");
     }
-    let res = state.config.update(Box::new(move |cfg| {
-        let members = workspace_members_value(cfg, &t, Some(&w));
-        let next: Vec<Value> = members.into_iter().filter(|m| {
-            m.get("user_id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).as_deref() != Some(user_id.as_str())
-        }).collect();
-        save_workspace_members_value(cfg, &t, &w, next);
-    })).await;
+    let res = state
+        .config
+        .update(Box::new(move |cfg| {
+            let members = workspace_members_value(cfg, &t, Some(&w));
+            let next: Vec<Value> = members
+                .into_iter()
+                .filter(|m| {
+                    m.get("user_id")
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| v.to_string())
+                        })
+                        .as_deref()
+                        != Some(user_id.as_str())
+                })
+                .collect();
+            save_workspace_members_value(cfg, &t, &w, next);
+        }))
+        .await;
     match res {
         Ok(cfg) => {
             let members = workspace_members_value(&cfg, &id.tenant_id, Some(&workspace_id));

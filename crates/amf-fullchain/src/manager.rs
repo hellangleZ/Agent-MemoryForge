@@ -112,12 +112,8 @@ impl FullChainConfig {
             slug_fragment(workspace_id)
         );
         let mut out = self.clone();
-        let log_root = Self::log_root_from(None);
-        out.logs_dir = log_root.join("logs").join("full_chain").join(&scope);
-        // Pid files track processes spawned by THIS running server: keep them under its own cwd
-        // so temp-cwd servers never create `.runtime` inside the source checkout root.
-        let pid_root = std::env::current_dir().unwrap_or_else(|_| self.repo_root.clone());
-        out.pid_dir = pid_root.join(".runtime/full_chain").join(&scope);
+        out.logs_dir = self.logs_dir.join(&scope);
+        out.pid_dir = self.pid_dir.join(&scope);
         out
     }
 
@@ -207,7 +203,9 @@ pub struct FullChainManager {
 
 impl FullChainManager {
     pub fn new(config: FullChainConfig) -> Arc<Self> {
-        // Lazily create directories only when spawning (never on read-only status/logs calls).
+        // Python FullChainManager.__init__ creates logs_dir and pid_dir (mkdir parents=True, exist_ok=True).
+        let _ = std::fs::create_dir_all(&config.logs_dir);
+        let _ = std::fs::create_dir_all(&config.pid_dir);
         Arc::new(Self {
             config,
             inner: Mutex::new(HashMap::new()),

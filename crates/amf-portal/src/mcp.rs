@@ -5,7 +5,12 @@
 //! and `plugins.discover_tools_from_mcp` / `discover_tools_grouped`.
 
 use serde_json::{json, Value};
-use std::{collections::{BTreeMap, BTreeSet}, net::IpAddr, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+    path::PathBuf,
+    time::Duration,
+};
 
 use amf_store::{decrypt_secret_value, secrets_key_from_env_pub};
 
@@ -17,7 +22,10 @@ pub struct PortalHttpError {
 
 impl PortalHttpError {
     pub fn bad_request(msg: impl Into<String>) -> Self {
-        Self { status: 400, detail: msg.into() }
+        Self {
+            status: 400,
+            detail: msg.into(),
+        }
     }
 }
 
@@ -47,10 +55,15 @@ pub struct McpClientSpec {
 }
 
 pub fn default_mcp_http_allowed_hosts() -> BTreeSet<String> {
-    ["mcp.context7.com", "mcp.neon.tech", "mcp.supabase.com", "supabase.com"]
-        .into_iter()
-        .map(str::to_string)
-        .collect()
+    [
+        "mcp.context7.com",
+        "mcp.neon.tech",
+        "mcp.supabase.com",
+        "supabase.com",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
 }
 
 pub fn workspace_mcp_http_allowed_hosts() -> BTreeSet<String> {
@@ -109,7 +122,10 @@ fn ipv4_is_private_like(ip: std::net::Ipv4Addr) -> bool {
 }
 
 pub fn is_private_mcp_host(host: &str) -> bool {
-    let value = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let value = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
     if value.is_empty() || value == "localhost" || value == "localhost.localdomain" {
         return true;
     }
@@ -120,7 +136,8 @@ pub fn is_private_mcp_host(host: &str) -> bool {
                 || v6.is_multicast()
                 || v6.is_unspecified()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link local fe80::/10
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+            // link local fe80::/10
             {
                 return true;
             }
@@ -141,7 +158,9 @@ pub fn validate_workspace_mcp_http_url(url: &str) -> Result<String, PortalHttpEr
         return Err(PortalHttpError::bad_request("invalid MCP HTTP URL"));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(PortalHttpError::bad_request("MCP HTTP URL must not include credentials"));
+        return Err(PortalHttpError::bad_request(
+            "MCP HTTP URL must not include credentials",
+        ));
     }
     let host = parsed.host_str().unwrap_or("").trim().to_ascii_lowercase();
     let allow_private = std::env::var("AGENT_WORKSPACE_MCP_HTTP_ALLOW_PRIVATE")
@@ -209,7 +228,9 @@ pub fn validate_workspace_mcp_stdio_command(command: &str) -> Result<(), PortalH
     }
     let cmd = command.trim();
     if cmd.is_empty() {
-        return Err(PortalHttpError::bad_request("Workspace stdio MCP command is required"));
+        return Err(PortalHttpError::bad_request(
+            "Workspace stdio MCP command is required",
+        ));
     }
     let mut path_allowlist: BTreeSet<PathBuf> = BTreeSet::new();
     let mut name_allowlist: BTreeSet<String> = BTreeSet::new();
@@ -227,7 +248,9 @@ pub fn validate_workspace_mcp_stdio_command(command: &str) -> Result<(), PortalH
         if path_allowlist.contains(&realpath_lossy(&PathBuf::from(cmd))) {
             return Ok(());
         }
-        return Err(PortalHttpError::bad_request("Workspace stdio MCP command is not allowed"));
+        return Err(PortalHttpError::bad_request(
+            "Workspace stdio MCP command is not allowed",
+        ));
     }
     if name_allowlist.contains(cmd) {
         return Ok(());
@@ -237,7 +260,9 @@ pub fn validate_workspace_mcp_stdio_command(command: &str) -> Result<(), PortalH
             return Ok(());
         }
     }
-    Err(PortalHttpError::bad_request("Workspace stdio MCP command is not allowed"))
+    Err(PortalHttpError::bad_request(
+        "Workspace stdio MCP command is not allowed",
+    ))
 }
 
 fn reject_workspace_secret_args(server: &Value) -> Result<(), PortalHttpError> {
@@ -245,7 +270,11 @@ fn reject_workspace_secret_args(server: &Value) -> Result<(), PortalHttpError> {
     match server.get("args") {
         Some(Value::Array(arr)) => {
             for a in arr {
-                args.push(a.as_str().map(str::to_string).unwrap_or_else(|| a.to_string()));
+                args.push(
+                    a.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| a.to_string()),
+                );
             }
         }
         Some(Value::String(s)) => args.push(s.clone()),
@@ -254,7 +283,10 @@ fn reject_workspace_secret_args(server: &Value) -> Result<(), PortalHttpError> {
     static ENV_REF_RE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").unwrap());
     static SUFFIX_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)(^|_)(API_KEY|ACCESS_TOKEN|TOKEN|SECRET|PASSWORD|PRIVATE_KEY|ACCESS_KEY)$").unwrap()
+        regex::Regex::new(
+            r"(?i)(^|_)(API_KEY|ACCESS_TOKEN|TOKEN|SECRET|PASSWORD|PRIVATE_KEY|ACCESS_KEY)$",
+        )
+        .unwrap()
     });
     for text in args {
         for caps in ENV_REF_RE.captures_iter(&text) {
@@ -270,7 +302,11 @@ fn reject_workspace_secret_args(server: &Value) -> Result<(), PortalHttpError> {
     Ok(())
 }
 
-fn expand_refs(value: &str, source: &BTreeMap<String, String>, missing: &mut Vec<String>) -> String {
+fn expand_refs(
+    value: &str,
+    source: &BTreeMap<String, String>,
+    missing: &mut Vec<String>,
+) -> String {
     let re = regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").unwrap();
     re.replace_all(value, |caps: &regex::Captures<'_>| {
         let name = caps[1].trim().to_string();
@@ -291,7 +327,12 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
         Some(Value::String(s)) => vec![s.clone()],
         Some(Value::Array(arr)) => arr
             .iter()
-            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .filter_map(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
             .collect(),
         _ => Vec::new(),
     }
@@ -308,7 +349,10 @@ fn resolve_args(server: &Value, source: &BTreeMap<String, String>) -> (Vec<Strin
     (args, missing)
 }
 
-fn resolve_env(server: &Value, source: &BTreeMap<String, String>) -> (BTreeMap<String, String>, Vec<String>) {
+fn resolve_env(
+    server: &Value,
+    source: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Vec<String>) {
     let mut out = BTreeMap::new();
     let mut missing = Vec::new();
     if let Some(obj) = server.get("env").and_then(|v| v.as_object()) {
@@ -317,7 +361,10 @@ fn resolve_env(server: &Value, source: &BTreeMap<String, String>) -> (BTreeMap<S
             if name.is_empty() || v.is_null() {
                 continue;
             }
-            let text = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+            let text = v
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| v.to_string());
             out.insert(name.to_string(), expand_refs(&text, source, &mut missing));
         }
     }
@@ -339,7 +386,10 @@ fn resolve_env(server: &Value, source: &BTreeMap<String, String>) -> (BTreeMap<S
     (out, missing)
 }
 
-fn resolve_headers(server: &Value, source: &BTreeMap<String, String>) -> (BTreeMap<String, String>, Vec<String>) {
+fn resolve_headers(
+    server: &Value,
+    source: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Vec<String>) {
     let mut out = BTreeMap::new();
     let mut missing = Vec::new();
     if let Some(obj) = server.get("headers").and_then(|v| v.as_object()) {
@@ -348,7 +398,10 @@ fn resolve_headers(server: &Value, source: &BTreeMap<String, String>) -> (BTreeM
             if name.is_empty() || v.is_null() {
                 continue;
             }
-            let text = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+            let text = v
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| v.to_string());
             out.insert(name.to_string(), expand_refs(&text, source, &mut missing));
         }
     }
@@ -357,7 +410,12 @@ fn resolve_headers(server: &Value, source: &BTreeMap<String, String>) -> (BTreeM
     (out, missing)
 }
 
-pub fn workspace_secret_map(cfg: &Value, tenant: &str, ws: &str, is_prod: bool) -> BTreeMap<String, String> {
+pub fn workspace_secret_map(
+    cfg: &Value,
+    tenant: &str,
+    ws: &str,
+    is_prod: bool,
+) -> BTreeMap<String, String> {
     static NAME_RE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$").unwrap());
     let mut out = BTreeMap::new();
@@ -386,7 +444,12 @@ pub fn workspace_secret_map(cfg: &Value, tenant: &str, ws: &str, is_prod: bool) 
 
 fn operator_fallback_enabled() -> bool {
     std::env::var("AGENT_WORKSPACE_MCP_USE_OPERATOR_FALLBACK")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -408,7 +471,12 @@ pub fn build_workspace_mcp_specs(
     let secret_env = workspace_secret_map(cfg, tenant_id, workspace_id, is_prod);
     let mut clients: BTreeMap<String, McpClientSpec> = BTreeMap::new();
 
-    let servers_json = raw.get("mcp_servers_json").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let servers_json = raw
+        .get("mcp_servers_json")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if !servers_json.is_empty() {
         let parsed: Value = serde_json::from_str(&servers_json)
             .map_err(|e| PortalHttpError::bad_request(format!("Invalid mcp_servers_json: {e}")))?;
@@ -417,7 +485,12 @@ pub fn build_workspace_mcp_specs(
                 if !server.is_object() {
                     continue;
                 }
-                let transport = server.get("transport").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+                let transport = server
+                    .get("transport")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
                 let namespace = server
                     .get("namespace")
                     .and_then(|v| v.as_str())
@@ -426,7 +499,12 @@ pub fn build_workspace_mcp_specs(
                     .unwrap_or("mcp")
                     .to_string();
                 if transport == "stdio" {
-                    let cmd = server.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    let cmd = server
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
                     if cmd.is_empty() {
                         continue;
                     }
@@ -447,12 +525,28 @@ pub fn build_workspace_mcp_specs(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    clients.insert(namespace.clone(), McpClientSpec {
-                        namespace,
-                        transport: McpTransportConfig::Stdio { command: cmd, args, env, cwd },
-                    });
-                } else if matches!(transport.as_str(), "http" | "streamable-http" | "streamable_http") {
-                    let url = server.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    clients.insert(
+                        namespace.clone(),
+                        McpClientSpec {
+                            namespace,
+                            transport: McpTransportConfig::Stdio {
+                                command: cmd,
+                                args,
+                                env,
+                                cwd,
+                            },
+                        },
+                    );
+                } else if matches!(
+                    transport.as_str(),
+                    "http" | "streamable-http" | "streamable_http"
+                ) {
+                    let url = server
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
                     if url.is_empty() {
                         continue;
                     }
@@ -461,22 +555,42 @@ pub fn build_workspace_mcp_specs(
                     if !missing_headers.is_empty() {
                         continue;
                     }
-                    let timeout_s = server.get("timeout_s").and_then(|v| v.as_f64()).unwrap_or(30.0);
-                    clients.insert(namespace.clone(), McpClientSpec {
-                        namespace,
-                        transport: McpTransportConfig::Http { url, headers, timeout_s },
-                    });
+                    let timeout_s = server
+                        .get("timeout_s")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(30.0);
+                    clients.insert(
+                        namespace.clone(),
+                        McpClientSpec {
+                            namespace,
+                            transport: McpTransportConfig::Http {
+                                url,
+                                headers,
+                                timeout_s,
+                            },
+                        },
+                    );
                 }
             }
         }
     }
 
-    let stdio_json = raw.get("mcp_stdio_json").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let stdio_json = raw
+        .get("mcp_stdio_json")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if !stdio_json.is_empty() && !clients.contains_key("mcp") {
         let obj: Value = serde_json::from_str(&stdio_json)
             .map_err(|e| PortalHttpError::bad_request(format!("Invalid mcp_stdio_json: {e}")))?;
         if obj.is_object() {
-            let cmd = obj.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let cmd = obj
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
             if !cmd.is_empty() {
                 reject_workspace_secret_args(&obj)?;
                 let (args, missing_args) = resolve_args(&obj, &secret_env);
@@ -488,16 +602,29 @@ pub fn build_workspace_mcp_specs(
                 if missing.is_empty() {
                     validate_workspace_mcp_stdio_command(&cmd)?;
                     let namespace = "mcp".to_string();
-                    clients.insert(namespace.clone(), McpClientSpec {
-                        namespace,
-                        transport: McpTransportConfig::Stdio { command: cmd, args, env, cwd: None },
-                    });
+                    clients.insert(
+                        namespace.clone(),
+                        McpClientSpec {
+                            namespace,
+                            transport: McpTransportConfig::Stdio {
+                                command: cmd,
+                                args,
+                                env,
+                                cwd: None,
+                            },
+                        },
+                    );
                 }
             }
         }
     }
 
-    let mut http_url = raw.get("mcp_http_url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let mut http_url = raw
+        .get("mcp_http_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if !http_url.is_empty() {
         http_url = validate_workspace_mcp_http_url(&http_url)?;
         let namespace = raw
@@ -509,12 +636,19 @@ pub fn build_workspace_mcp_specs(
             .to_string();
         if !clients.contains_key(&namespace) {
             let mut headers = BTreeMap::new();
-            let headers_json = raw.get("mcp_http_headers_json").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let headers_json = raw
+                .get("mcp_http_headers_json")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
             if !headers_json.is_empty() {
-                let obj: Value = serde_json::from_str(&headers_json)
-                    .map_err(|e| PortalHttpError::bad_request(format!("Invalid mcp_http_headers_json: {e}")))?;
+                let obj: Value = serde_json::from_str(&headers_json).map_err(|e| {
+                    PortalHttpError::bad_request(format!("Invalid mcp_http_headers_json: {e}"))
+                })?;
                 if obj.is_object() {
-                    let (resolved, missing) = resolve_headers(&json!({"headers": obj}), &secret_env);
+                    let (resolved, missing) =
+                        resolve_headers(&json!({"headers": obj}), &secret_env);
                     if !missing.is_empty() {
                         // Python logs and skips this HTTP server when secret placeholders are unresolved.
                         http_url.clear();
@@ -524,10 +658,17 @@ pub fn build_workspace_mcp_specs(
                 }
             }
             if !http_url.is_empty() {
-                clients.insert(namespace.clone(), McpClientSpec {
-                    namespace,
-                    transport: McpTransportConfig::Http { url: http_url, headers, timeout_s: 30.0 },
-                });
+                clients.insert(
+                    namespace.clone(),
+                    McpClientSpec {
+                        namespace,
+                        transport: McpTransportConfig::Http {
+                            url: http_url,
+                            headers,
+                            timeout_s: 30.0,
+                        },
+                    },
+                );
             }
         }
     }
@@ -550,26 +691,67 @@ pub fn build_workspace_mcp_specs(
                         .filter(|s| !s.is_empty())
                         .unwrap_or("mcp")
                         .to_string();
-                    let transport = server.get("transport").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+                    let transport = server
+                        .get("transport")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
                     if transport == "stdio" {
-                        let cmd = server.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                        if cmd.is_empty() { continue; }
+                        let cmd = server
+                            .get("command")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if cmd.is_empty() {
+                            continue;
+                        }
                         let (args, ma) = resolve_args(&server, &env_map);
                         let (env, me) = resolve_env(&server, &env_map);
-                        if !ma.is_empty() || !me.is_empty() { continue; }
-                        clients.insert(namespace.clone(), McpClientSpec {
-                            namespace,
-                            transport: McpTransportConfig::Stdio { command: cmd, args, env, cwd: None },
-                        });
-                    } else if matches!(transport.as_str(), "http" | "streamable-http" | "streamable_http") {
-                        let url = server.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                        if url.is_empty() { continue; }
+                        if !ma.is_empty() || !me.is_empty() {
+                            continue;
+                        }
+                        clients.insert(
+                            namespace.clone(),
+                            McpClientSpec {
+                                namespace,
+                                transport: McpTransportConfig::Stdio {
+                                    command: cmd,
+                                    args,
+                                    env,
+                                    cwd: None,
+                                },
+                            },
+                        );
+                    } else if matches!(
+                        transport.as_str(),
+                        "http" | "streamable-http" | "streamable_http"
+                    ) {
+                        let url = server
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if url.is_empty() {
+                            continue;
+                        }
                         let (headers, mh) = resolve_headers(&server, &env_map);
-                        if !mh.is_empty() { continue; }
-                        clients.insert(namespace.clone(), McpClientSpec {
-                            namespace,
-                            transport: McpTransportConfig::Http { url, headers, timeout_s: 30.0 },
-                        });
+                        if !mh.is_empty() {
+                            continue;
+                        }
+                        clients.insert(
+                            namespace.clone(),
+                            McpClientSpec {
+                                namespace,
+                                transport: McpTransportConfig::Http {
+                                    url,
+                                    headers,
+                                    timeout_s: 30.0,
+                                },
+                            },
+                        );
                     }
                 }
             }
@@ -597,19 +779,38 @@ pub fn workspace_mcp_cache_key(tenant_id: &str, workspace_id: &str) -> String {
     }
     let trimmed = out.trim_matches(|c| c == '.' || c == '_');
     let prefix: String = trimmed.chars().take(96).collect();
-    let prefix = if prefix.is_empty() { "unknown".to_string() } else { prefix };
+    let prefix = if prefix.is_empty() {
+        "unknown".to_string()
+    } else {
+        prefix
+    };
     let safe_t = format!("{}--{}", prefix, digest16(tenant_id));
     let t_short: String = safe_t.chars().take(40).collect();
-    format!("{}:{}:{}", t_short, digest16(tenant_id), digest16(workspace_id))
+    format!(
+        "{}:{}:{}",
+        t_short,
+        digest16(tenant_id),
+        digest16(workspace_id)
+    )
 }
 
 /// Convert a raw MCP `tools/list` item into Python `DiscoveredTool.to_metadata()` shape.
 pub fn mcp_tool_metadata(namespace: &str, raw: &Value) -> Option<Value> {
-    let name = raw.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let name = raw
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if name.is_empty() {
         return None;
     }
-    let description = raw.get("description").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let description = raw
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let input_schema = raw
         .get("inputSchema")
         .or_else(|| raw.get("input_schema"))
@@ -628,7 +829,11 @@ pub fn mcp_tool_metadata(namespace: &str, raw: &Value) -> Option<Value> {
     } else {
         format!("{namespace}.{name}")
     };
-    let desc = if description.is_empty() { format!("MCP tool: {name}") } else { description };
+    let desc = if description.is_empty() {
+        format!("MCP tool: {name}")
+    } else {
+        description
+    };
     Some(json!({
         "name": namespaced_name,
         "category": category,
@@ -702,7 +907,10 @@ async fn mcp_http_tools_list(
     }
 
     let list_req = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
-    let mut r = client.post(url).json(&list_req).header("accept", "application/json, text/event-stream");
+    let mut r = client
+        .post(url)
+        .json(&list_req)
+        .header("accept", "application/json, text/event-stream");
     if let Some(ref sid) = session_id {
         r = r.header("mcp-session-id", sid.as_str());
     }
@@ -725,7 +933,11 @@ async fn mcp_http_tools_list(
 /// Discover external MCP tools from a configured client spec (`tools/list`).
 pub async fn discover_client_tools(spec: &McpClientSpec) -> Result<Vec<Value>, String> {
     match &spec.transport {
-        McpTransportConfig::Http { url, headers, timeout_s } => {
+        McpTransportConfig::Http {
+            url,
+            headers,
+            timeout_s,
+        } => {
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs_f64(timeout_s.clamp(0.1, 30.0)))
                 .build()
@@ -765,7 +977,8 @@ fn mcp_style_metadata(name: &str, category: &str, desc: &str, params: Value, spe
 /// (core `DemoAgent._register_core_tools` memory tools + AMF memory MCP tools).
 pub fn builtin_memory_tools() -> BTreeMap<String, Vec<Value>> {
     let mut m: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    let obj_schema = |props: Value, req: Value| json!({"type": "object", "properties": props, "required": req});
+    let obj_schema =
+        |props: Value, req: Value| json!({"type": "object", "properties": props, "required": req});
     let core = vec![
         mcp_style_metadata(
             "retrieve_stm_summaries",
@@ -806,13 +1019,61 @@ pub fn builtin_memory_tools() -> BTreeMap<String, Vec<Value>> {
     m.insert("memory".into(), core);
 
     let memory_mcp = vec![
-        mcp_style_metadata("memory_context", "memory", "Build scoped memory context for a query", obj_schema(json!({"query": {"type": "string"}}), json!(["query"])), "mcp:memory_context"),
-        mcp_style_metadata("memory_write", "memory", "Write a memory entry to a tier through the AMF gateway", obj_schema(json!({"tier": {"type": "string"}, "content": {"type": "string"}}), json!(["tier", "content"])), "mcp:memory_write"),
-        mcp_style_metadata("memory_search", "memory", "Search memories across tiers and scopes", obj_schema(json!({"query": {"type": "string"}, "top_k": {"type": "integer"}}), json!(["query"])), "mcp:memory_search"),
-        mcp_style_metadata("memory_read", "memory", "Read entries from a specific memory tier", obj_schema(json!({"tier": {"type": "string"}}), json!(["tier"])), "mcp:memory_read"),
-        mcp_style_metadata("memory_get", "memory", "Read a file-backed memory by path and optional line range", obj_schema(json!({"path": {"type": "string"}}), json!(["path"])), "mcp:memory_get"),
-        mcp_style_metadata("memory_stats", "memory", "Return memory store statistics for the scoped workspace", obj_schema(json!({}), json!([])), "mcp:memory_stats"),
-        mcp_style_metadata("memory_status", "memory", "Return gateway and memory backend status (takes no arguments)", obj_schema(json!({}), json!([])), "mcp:memory_status"),
+        mcp_style_metadata(
+            "memory_context",
+            "memory",
+            "Build scoped memory context for a query",
+            obj_schema(json!({"query": {"type": "string"}}), json!(["query"])),
+            "mcp:memory_context",
+        ),
+        mcp_style_metadata(
+            "memory_write",
+            "memory",
+            "Write a memory entry to a tier through the AMF gateway",
+            obj_schema(
+                json!({"tier": {"type": "string"}, "content": {"type": "string"}}),
+                json!(["tier", "content"]),
+            ),
+            "mcp:memory_write",
+        ),
+        mcp_style_metadata(
+            "memory_search",
+            "memory",
+            "Search memories across tiers and scopes",
+            obj_schema(
+                json!({"query": {"type": "string"}, "top_k": {"type": "integer"}}),
+                json!(["query"]),
+            ),
+            "mcp:memory_search",
+        ),
+        mcp_style_metadata(
+            "memory_read",
+            "memory",
+            "Read entries from a specific memory tier",
+            obj_schema(json!({"tier": {"type": "string"}}), json!(["tier"])),
+            "mcp:memory_read",
+        ),
+        mcp_style_metadata(
+            "memory_get",
+            "memory",
+            "Read a file-backed memory by path and optional line range",
+            obj_schema(json!({"path": {"type": "string"}}), json!(["path"])),
+            "mcp:memory_get",
+        ),
+        mcp_style_metadata(
+            "memory_stats",
+            "memory",
+            "Return memory store statistics for the scoped workspace",
+            obj_schema(json!({}), json!([])),
+            "mcp:memory_stats",
+        ),
+        mcp_style_metadata(
+            "memory_status",
+            "memory",
+            "Return gateway and memory backend status (takes no arguments)",
+            obj_schema(json!({}), json!([])),
+            "mcp:memory_status",
+        ),
     ];
     m.insert("mcp".into(), memory_mcp);
     m
@@ -826,12 +1087,30 @@ pub async fn discover_operator_tools() -> BTreeMap<String, Vec<Value>> {
         if let Ok(Value::Array(servers)) = serde_json::from_str::<Value>(&raw) {
             let env_map: BTreeMap<String, String> = std::env::vars().collect();
             for s in servers {
-                let transport = s.get("transport").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
-                if matches!(transport.as_str(), "http" | "streamable-http" | "streamable_http") {
-                    let ns = s.get("namespace").and_then(|v| v.as_str()).unwrap_or("mcp").to_string();
-                    let url = s.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let transport = s
+                    .get("transport")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if matches!(
+                    transport.as_str(),
+                    "http" | "streamable-http" | "streamable_http"
+                ) {
+                    let ns = s
+                        .get("namespace")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("mcp")
+                        .to_string();
+                    let url = s
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let (headers, missing) = resolve_headers(&s, &env_map);
-                    if url.is_empty() || !missing.is_empty() { continue; }
+                    if url.is_empty() || !missing.is_empty() {
+                        continue;
+                    }
                     let timeout = s.get("timeout_s").and_then(|v| v.as_f64()).unwrap_or(30.0);
                     specs.push((ns, url, headers, timeout));
                 }
@@ -842,7 +1121,12 @@ pub async fn discover_operator_tools() -> BTreeMap<String, Vec<Value>> {
         if let Ok(cmd) = std::env::var("MCP_STDIO_COMMAND") {
             if !cmd.trim().is_empty() {
                 let enabled = std::env::var("MCP_ENABLED")
-                    .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+                    .map(|v| {
+                        !matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "0" | "false" | "no" | "off"
+                        )
+                    })
                     .unwrap_or(true);
                 if !enabled {
                     return out;
@@ -879,7 +1163,9 @@ pub async fn discover_tools_grouped_for_workspace(
         Ok(specs) if !specs.is_empty() => {
             let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
             for (ns, spec) in &specs {
-                match tokio::time::timeout(Duration::from_secs(5), discover_client_tools(spec)).await {
+                match tokio::time::timeout(Duration::from_secs(5), discover_client_tools(spec))
+                    .await
+                {
                     Ok(Ok(tools)) => {
                         out.insert(ns.clone(), tools);
                     }
@@ -910,12 +1196,24 @@ pub fn enabled_for_policy(policy: &Value, name: &str) -> bool {
     let allow: Vec<&str> = policy
         .get("allowlist")
         .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
     let deny: Vec<&str> = policy
         .get("denylist")
         .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
     if let Some(v) = policy.get("overrides").and_then(|o| o.get(name)) {
         return python_truthy(v);
@@ -946,7 +1244,11 @@ pub fn tool_status_list(tools_payload: &Value, policy: &Value) -> Vec<Value> {
         for (ns, arr) in obj {
             if let Some(list) = arr.as_array() {
                 for t in list {
-                    let Some(name) = t.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                    let Some(name) = t
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    else {
                         continue;
                     };
                     out.push(json!({
@@ -961,4 +1263,3 @@ pub fn tool_status_list(tools_payload: &Value, policy: &Value) -> Vec<Value> {
     }
     out
 }
-

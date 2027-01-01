@@ -2,14 +2,15 @@ use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-use crate::context_builder::{self, MemoryContextScope};
+use crate::context_builder;
 use crate::execution::{
     ExecutionLoopConfig, ExecutionLoopRunner, ToolExecCallback, ToolHookCallback, ToolHookEvent,
 };
 use crate::models::{ChatMessage, ChatRequest, ChatResponse, ChatStreamEvent};
 use crate::registry::AgentDefinition;
-use crate::runtime::{AgentRuntime, ChatCallContext, ChatExecution, CHAT_LLM_NOT_CONFIGURED_MESSAGE};
-use crate::tools_bridge::{execute_core_memory_tool, ToolBinding, TurnTools};
+use crate::runtime::{
+    AgentRuntime, ChatCallContext, ChatExecution, CHAT_LLM_NOT_CONFIGURED_MESSAGE,
+};
 use crate::util::{env_bool, now_s, py_str, sha256_hex};
 
 use crate::turn_support::{
@@ -42,31 +43,8 @@ fn redact_detail(detail: &Value) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-fn custom_streaming_enabled() -> bool {
-    env_bool("AGENT_GATEWAY_LLM_STREAMING", true)
-}
-
-fn chat_streaming_enabled(stream_req: bool, tools_non_empty: bool) -> bool {
-    if !stream_req || !custom_streaming_enabled() {
-        return false;
-    }
-    if tools_non_empty {
-        return env_bool("AGENT_GATEWAY_STREAM_WITH_TOOLS", false);
-    }
-    true
-}
-
 fn chat_pref_confirm_required() -> bool {
     env_bool("PREFERENCE_REQUIRE_CONFIRMATION", false)
-}
-
-fn distill_every_n_rounds() -> i64 {
-    std::env::var("MEMORY_DISTILL_EVERY_N_ROUNDS")
-        .ok()
-        .or_else(|| std::env::var("MEMORY_DISTILL_STM_CHECKPOINT_ROUNDS").ok())
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        .unwrap_or(1)
-        .max(1)
 }
 
 fn chat_history_rounds() -> i64 {
@@ -89,12 +67,6 @@ fn is_step_decline_no(text: &str) -> bool {
         text.trim().to_ascii_lowercase().as_str(),
         "no" | "n" | "否" | "不" | "不要"
     )
-}
-
-struct PersistedChatOutcome {
-    answer: String,
-    metadata: Map<String, Value>,
-    messages: Vec<Value>,
 }
 
 impl AgentRuntime {
@@ -163,13 +135,14 @@ impl AgentRuntime {
         // Python `chat()` returns empty-string conversation_id and `messages must not be empty`
         // before minting a fresh conv id when `messages` is empty. `/chat/stream` mints conv id first.
         let raw_conv_in = req.conversation_id.clone().unwrap_or_default();
-        let conv_id_initial = if !is_stream && raw_conv_in.is_empty() {
-            raw_conv_in
-        } else if raw_conv_in.trim().is_empty() {
-            format!("conv_{}", uuid::Uuid::new_v4().simple())
-        } else {
-            raw_conv_in.trim().to_string()
-        };
+        let conv_id_initial =
+            if req.messages.is_empty() && !is_stream && raw_conv_in.trim().is_empty() {
+                String::new()
+            } else if raw_conv_in.trim().is_empty() {
+                format!("conv_{}", uuid::Uuid::new_v4().simple())
+            } else {
+                raw_conv_in.trim().to_string()
+            };
         let trace_id = self.trace_or_new(&ctx);
         req.user_id = if req.user_id.trim().is_empty() {
             ctx.tenant_id.clone()
@@ -320,13 +293,7 @@ impl AgentRuntime {
         if let Ok(decision) = self
             .deps
             .usage_store
-            .check_quota(
-                &ctx.tenant_id,
-                &ctx.workspace_id,
-                &user_id,
-                est_input,
-                None,
-            )
+            .check_quota(&ctx.tenant_id, &ctx.workspace_id, &user_id, est_input, None)
             .await
         {
             if !decision.allowed {
@@ -397,7 +364,7 @@ impl AgentRuntime {
                 system_prompt = sp.trim().to_string();
             }
         }
-        let base_prompt = system_prompt.clone();
+        let _base_prompt = system_prompt.clone();
 
         let llm_client = match self.resolve_llm_client().await {
             Some(c) => c,
@@ -442,7 +409,10 @@ impl AgentRuntime {
 
         // ---- Step-mode gating ----
         if env_bool("AGENT_STEP_MODE", false) || env_bool("AGENT_STEP_MODE_ENABLED", false) {
-            let meta_sm = metadata.get("step_mode").and_then(Value::as_object).cloned();
+            let meta_sm = metadata
+                .get("step_mode")
+                .and_then(Value::as_object)
+                .cloned();
             let status = meta_sm
                 .as_ref()
                 .and_then(|m| m.get("status"))
@@ -472,12 +442,20 @@ impl AgentRuntime {
                     .unwrap_or_else(|| last_user.clone());
                 if crate::step_mode::is_cancel(&last_user) {
                     metadata.remove("step_mode");
-                    let answer = "好的，已取消按步骤推进。你可以继续描述你想要我直接回答的问题。".to_string();
+                    let answer = "好的，已取消按步骤推进。你可以继续描述你想要我直接回答的问题。"
+                        .to_string();
                     return self
                         .finish_local_answer(
-                            &ctx, &req, &conv_id, &store_conv_id, &trace_id,
-                            &mut merged_messages, &mut metadata, &answer,
-                            None, None,
+                            &ctx,
+                            &req,
+                            &conv_id,
+                            &store_conv_id,
+                            &trace_id,
+                            &mut merged_messages,
+                            &mut metadata,
+                            &answer,
+                            None,
+                            None,
                         )
                         .await;
                 }
@@ -485,7 +463,11 @@ impl AgentRuntime {
                     let chosen_steps = draft_steps.clone();
                     if !chosen_steps.is_empty() {
                         let wm_state = crate::step_mode::build_wm_state_for_steps(
-                            &conv_id, &user_id, &draft_goal, &chosen_steps, "step_mode",
+                            &conv_id,
+                            &user_id,
+                            &draft_goal,
+                            &chosen_steps,
+                            "step_mode",
                         );
                         let _ = crate::wm::put_wm(
                             self.deps.memory_backend.as_ref(),
@@ -503,10 +485,16 @@ impl AgentRuntime {
                     } else {
                         metadata.remove("step_mode");
                     }
-                } else if let Some(user_steps) = crate::step_mode::parse_numbered_steps(&last_user, 10) {
+                } else if let Some(user_steps) =
+                    crate::step_mode::parse_numbered_steps(&last_user, 10)
+                {
                     if !user_steps.is_empty() {
                         let wm_state = crate::step_mode::build_wm_state_for_steps(
-                            &conv_id, &user_id, &draft_goal, &user_steps, "step_mode",
+                            &conv_id,
+                            &user_id,
+                            &draft_goal,
+                            &user_steps,
+                            "step_mode",
                         );
                         let _ = crate::wm::put_wm(
                             self.deps.memory_backend.as_ref(),
@@ -530,9 +518,16 @@ impl AgentRuntime {
                     let answer: String = "请回复 `yes` 直接开始，或用以下强制格式发送你认可的步骤（最多10条）：\n1- ...\n2- ...\n3- ...".to_string();
                     return self
                         .finish_local_answer(
-                            &ctx, &req, &conv_id, &store_conv_id, &trace_id,
-                            &mut merged_messages, &mut metadata, &answer,
-                            None, None,
+                            &ctx,
+                            &req,
+                            &conv_id,
+                            &store_conv_id,
+                            &trace_id,
+                            &mut merged_messages,
+                            &mut metadata,
+                            &answer,
+                            None,
+                            None,
                         )
                         .await;
                 }
@@ -605,33 +600,72 @@ impl AgentRuntime {
 
         // ---- Preference confirmation gating ----
         if chat_pref_confirm_required() {
-            if let Some(pref_meta) = metadata.get("preference_confirmation").and_then(Value::as_object).cloned() {
-                let status = pref_meta.get("status").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+            if let Some(pref_meta) = metadata
+                .get("preference_confirmation")
+                .and_then(Value::as_object)
+                .cloned()
+            {
+                let status = pref_meta
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
                 if status == "awaiting_confirmation" {
-                    let items = pref_meta.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let items = pref_meta
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
                     if crate::step_mode::is_yes(&last_user) || is_confirm_no(&last_user) {
                         let answer = if crate::step_mode::is_yes(&last_user) {
                             let mut stored = 0usize;
                             for it in &items {
                                 let Some(io) = it.as_object() else { continue };
-                                let k = io.get("key").and_then(Value::as_str).unwrap_or("").trim().to_string();
-                                if k.is_empty() { continue; }
+                                let k = io
+                                    .get("key")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                if k.is_empty() {
+                                    continue;
+                                }
                                 let v = io.get("value").cloned().unwrap_or(Value::Null);
-                                if self.store_preference_for_user(&ctx, &user_id, &k, &v, &trace_id, io).await.is_ok() {
+                                if self
+                                    .store_preference_for_user(
+                                        &ctx, &user_id, &k, &v, &trace_id, io,
+                                    )
+                                    .await
+                                    .is_ok()
+                                {
                                     stored += 1;
                                 }
                             }
-                            if stored > 0 { crate::preference::PREFERENCE_CONFIRM_YES_MESSAGE } else { crate::preference::PREFERENCE_CONFIRM_YES_EMPTY_MESSAGE }.to_string()
+                            if stored > 0 {
+                                crate::preference::PREFERENCE_CONFIRM_YES_MESSAGE
+                            } else {
+                                crate::preference::PREFERENCE_CONFIRM_YES_EMPTY_MESSAGE
+                            }
+                            .to_string()
                         } else {
                             crate::preference::PREFERENCE_CONFIRM_NO_MESSAGE.to_string()
                         };
                         metadata.remove("preference_confirmation");
-                        return self.finish_local_answer(
-                            &ctx, &req, &conv_id, &store_conv_id, &trace_id,
-                            &mut merged_messages, &mut metadata, &answer,
-                            None, None,
-                        )
-                        .await;
+                        return self
+                            .finish_local_answer(
+                                &ctx,
+                                &req,
+                                &conv_id,
+                                &store_conv_id,
+                                &trace_id,
+                                &mut merged_messages,
+                                &mut metadata,
+                                &answer,
+                                None,
+                                None,
+                            )
+                            .await;
                     }
                 }
             }
@@ -640,7 +674,10 @@ impl AgentRuntime {
         let agent_def = if let Some(cs) = custom_spec.clone() {
             Some(cs)
         } else {
-            match self.agents.resolve(&agent_id, &cfg, &ctx.tenant_id, &ctx.workspace_id) {
+            match self
+                .agents
+                .resolve(&agent_id, &cfg, &ctx.tenant_id, &ctx.workspace_id)
+            {
                 Some(def) if !def.custom || self.agents.is_loadable_product_agent(&agent_id) => {
                     if def.custom {
                         None
@@ -748,7 +785,10 @@ impl AgentRuntime {
             let model_for_turn = model_name.clone();
             let temperature = req.temperature;
 
-            if crate::turn_support::chat_streaming_for_turn(is_stream, turn_tools.payloads.is_empty()) {
+            if crate::turn_support::chat_streaming_for_turn(
+                is_stream,
+                turn_tools.payloads.is_empty(),
+            ) {
                 if let Some(client) = self.resolve_streaming_client(&model_for_turn) {
                     match client
                         .stream(
@@ -781,10 +821,8 @@ impl AgentRuntime {
                                     }
                                 }
                             }
-                            if !had_error || !collected.is_empty() {
-                                if !collected.is_empty() {
-                                    answer_opt = Some(collected);
-                                }
+                            if (!had_error || !collected.is_empty()) && !collected.is_empty() {
+                                answer_opt = Some(collected);
                             }
                         }
                         Err(_) => {
@@ -821,7 +859,8 @@ impl AgentRuntime {
                 let hook_agent = agent_id.clone();
                 let hook_store_conv = store_conv_id.clone();
                 let sse_tx = events_tx.clone();
-                let pending_audits = Arc::new(std::sync::Mutex::new(Vec::<amf_store::AuditEvent>::new()));
+                let pending_audits =
+                    Arc::new(std::sync::Mutex::new(Vec::<amf_store::AuditEvent>::new()));
                 let pending_c = pending_audits.clone();
 
                 let on_hook: ToolHookCallback = Arc::new(move |ev: &ToolHookEvent| {
@@ -835,7 +874,8 @@ impl AgentRuntime {
                     });
                     if ev.event_type == "tool.start" {
                         if let Some(ref args) = ev.tool_args {
-                            detail["tool_args"] = amf_store::redact_value(&Value::Object(args.clone()), 5000);
+                            detail["tool_args"] =
+                                amf_store::redact_value(&Value::Object(args.clone()), 5000);
                         }
                     }
                     if let Some(ok) = ev.ok {
@@ -850,7 +890,11 @@ impl AgentRuntime {
                     }
                     let resource = format!(
                         "tool:{}",
-                        if ev.tool_name.is_empty() { "unknown" } else { &ev.tool_name }
+                        if ev.tool_name.is_empty() {
+                            "unknown"
+                        } else {
+                            &ev.tool_name
+                        }
                     );
                     let audit_event = amf_store::AuditEvent {
                         ts_s: now_s(),
@@ -893,7 +937,7 @@ impl AgentRuntime {
                 };
                 let backend = self.deps.memory_backend.clone();
                 let tools_map = &turn_tools.bindings;
-                let mcp_tools_map = tools_map;
+                let _mcp_tools_map = tools_map;
                 let (tenant_c, ws_c, user_c, actor_c, conv_c) = (
                     ctx.tenant_id.clone(),
                     ctx.workspace_id.clone(),
@@ -902,8 +946,9 @@ impl AgentRuntime {
                     conv_id.clone(),
                 );
                 let tools_registry = self.tools.clone();
-                let bindings: Arc<std::collections::HashMap<String, crate::turn_support::ToolBindingRef>> =
-                    Arc::new(turn_tools_to_refs(tools_map, &backend, &tools_registry));
+                let bindings: Arc<
+                    std::collections::HashMap<String, crate::turn_support::ToolBindingRef>,
+                > = Arc::new(turn_tools_to_refs(tools_map, &backend, &tools_registry));
                 let exec_backend = backend.clone();
                 let exec_cb: ToolExecCallback = Arc::new(move |name: String, args: Value| {
                     let map_ref = bindings.clone();
@@ -916,7 +961,10 @@ impl AgentRuntime {
                         conv_c.clone(),
                     );
                     Box::pin(async move {
-                        crate::turn_support::run_tool_by_ref(&map_ref, &be_c, &t, &w, &u, &ar, &cv, &name, &args).await
+                        crate::turn_support::run_tool_by_ref(
+                            &map_ref, &be_c, &t, &w, &u, &ar, &cv, &name, &args,
+                        )
+                        .await
                     })
                 });
                 match loop_runner.run(prompt_messages, exec_cb).await {
@@ -960,14 +1008,14 @@ impl AgentRuntime {
                     });
                 }
                 if false {
-                if let Ok(mut g) = pending_audits.lock() {
-                    for ev in g.drain(..) {
-                        let obs = self.deps.obs_store.clone();
-                        tokio::spawn(async move {
-                            let _ = obs.record_audit(ev).await;
-                        });
+                    if let Ok(mut g) = pending_audits.lock() {
+                        for ev in g.drain(..) {
+                            let obs = self.deps.obs_store.clone();
+                            tokio::spawn(async move {
+                                let _ = obs.record_audit(ev).await;
+                            });
+                        }
                     }
-                }
                 }
             }
         }
@@ -1056,7 +1104,11 @@ impl AgentRuntime {
             .collect();
         if response_messages.is_empty() {
             for m in &full_history {
-                let role = m.get("role").and_then(Value::as_str).unwrap_or("user").to_string();
+                let role = m
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("user")
+                    .to_string();
                 let content = m.get("content").map(|c| py_str(Some(c)));
                 response_messages.push(ChatMessage {
                     role,
@@ -1082,4 +1134,3 @@ impl AgentRuntime {
         }
     }
 }
-

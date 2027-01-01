@@ -3,20 +3,11 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-static SK_SYNTH: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(FAKE_MEMORY|memory_test_marker|bulk_pref_|semantic_bulk_)").unwrap());
-fn contains_synthetic(s: &str) -> bool { SK_SYNTH.is_match(s) }
-
-fn history_before_conv_last_user(history: &[Value], last_user: &str) -> Vec<Value> {
-    let idx = history
-        .iter()
-        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"));
-    match idx {
-        Some(i) => history[..i].to_vec(),
-        None => {
-            let _ = last_user;
-            history.to_vec()
-        }
-    }
+static SK_SYNTH: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(FAKE_MEMORY|memory_test_marker|bulk_pref_|semantic_bulk_)").unwrap()
+});
+fn contains_synthetic(s: &str) -> bool {
+    SK_SYNTH.is_match(s)
 }
 
 async fn backend_prefs(
@@ -54,10 +45,9 @@ use std::sync::Arc;
 use crate::context_builder::{self, MemoryContextScope};
 use crate::llm::OpenAICompatLlmClient;
 use crate::models::{ChatMessage, ChatRequest, ChatResponse};
-use crate::registry::AgentDefinition;
 use crate::runtime::{AgentRuntime, ChatCallContext, LlmClient};
 use crate::tools_bridge::{execute_core_memory_tool, ToolBinding};
-use crate::util::{now_s, py_str};
+use crate::util::py_str;
 
 pub(crate) fn estimate_optional_system_tokens(
     cfg: &Value,
@@ -85,7 +75,9 @@ pub(crate) fn merged_steps_last_user_index(msgs: &[Value]) -> Option<usize> {
 pub(crate) fn redact_error_text(raw: &str) -> String {
     let redacted = amf_store::redact_value(&Value::String(raw.to_string()), 500);
     match redacted {
-        Value::String(s) => s.replace("OPENAI_API_KEY", "[redacted]").replace("AZURE_OPENAI_API_KEY", "[redacted]"),
+        Value::String(s) => s
+            .replace("OPENAI_API_KEY", "[redacted]")
+            .replace("AZURE_OPENAI_API_KEY", "[redacted]"),
         _ => "chat failed".into(),
     }
 }
@@ -93,7 +85,10 @@ pub(crate) fn redact_error_text(raw: &str) -> String {
 pub(crate) enum ToolBindingRef {
     Memory,
     Custom(Arc<dyn crate::ToolHandler>),
-    Mcp { client: Arc<dyn crate::mcp::McpClient>, tool_name: String },
+    Mcp {
+        client: Arc<dyn crate::mcp::McpClient>,
+        tool_name: String,
+    },
 }
 
 pub(crate) fn turn_tools_to_refs(
@@ -116,6 +111,7 @@ pub(crate) fn turn_tools_to_refs(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_tool_by_ref(
     map: &std::collections::HashMap<String, ToolBindingRef>,
     backend: &Arc<dyn amf_contract::MemoryBackend>,
@@ -284,6 +280,7 @@ impl AgentRuntime {
         Ok(res)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn record_usage_success(
         &self,
         ctx: &ChatCallContext,
@@ -345,8 +342,8 @@ impl AgentRuntime {
         }
         let lower = q.to_lowercase();
         let write_terms = [
-            "delete", "remove", "forget", "store", "save", "set", "change", "update",
-            "删除", "忘记", "保存", "记住", "设置", "修改", "改成", "更新",
+            "delete", "remove", "forget", "store", "save", "set", "change", "update", "删除",
+            "忘记", "保存", "记住", "设置", "修改", "改成", "更新",
         ];
         if write_terms.iter().any(|t| lower.contains(t)) {
             return None;
@@ -367,7 +364,10 @@ impl AgentRuntime {
         for (k, v) in prefs {
             let k_l = k.to_lowercase();
             let pat = format!(r"(?:^|[^a-z0-9_]){}(?:$|[^a-z0-9_])", regex::escape(&k_l));
-            if Regex::new(&pat).map(|r| r.is_match(&lower)).unwrap_or(false) {
+            if Regex::new(&pat)
+                .map(|r| r.is_match(&lower))
+                .unwrap_or(false)
+            {
                 matches.push((k, py_str(Some(&v))));
             }
         }
@@ -415,7 +415,7 @@ impl AgentRuntime {
             self.deps.memory_backend.as_ref(),
             &scope,
             last_user,
-            &history_before_conv_last_user(history_trimmed, last_user),
+            history_trimmed,
             system_prompt,
             &cfg,
         )
@@ -425,11 +425,12 @@ impl AgentRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn schedule_distill_enqueue(
         &self,
         ctx: &ChatCallContext,
         user_id: &str,
-        agent_id: &str,
+        _agent_id: &str,
         conv_id: &str,
         store_conv_id: &str,
         trace_id: &str,
@@ -463,100 +464,78 @@ impl AgentRuntime {
             answer.to_string(),
         );
         let backend = self.deps.memory_backend.clone();
-        let obs = self.deps.obs_store.clone();
-        let a_tenant = ctx.tenant_id.clone();
-        let a_ws = ctx.workspace_id.clone();
-        let a_user = user_id.to_string();
-        let a_agent = agent_id.to_string();
-        let a_conv = store_conv_id.to_string();
+        let _a_conv = store_conv_id.to_string();
         let rounds_vec: Vec<Value> = full_history.to_vec();
-        // Fire-and-forget background task: never delays returning the chat response.
-        tokio::spawn(async move {
-            let fut = async {
-                if let Some(reason) = skip_reason {
-                    return json!({"status": "skipped", "reason": reason, "round_id": next_round_id, "every_n": cadence});
-                }
-                let mut prior = Vec::new();
-                let stm_read = backend.read(amf_contract::ReadRequest {
-                    tenant_id: tenant_c.clone(),
-                    workspace_id: ws_c.clone(),
-                    tier: "stm".into(),
-                    conversation_id: Some(conv_c.clone()),
-                    task_id: None,
-                    user_id: Some(uid_c.clone()),
-                    key: None,
-                    query: None,
-                    limit: Some(2),
-                    top_k: None,
-                    scopes: None,
-                    actor_user_id: Some(uid_c.clone()),
-                    actor_role: Some("user".into()),
-                });
-                if let Ok(Ok(Value::Array(arr))) =
-                    tokio::time::timeout(std::time::Duration::from_millis(300), stm_read).await
-                {
-                    prior = arr
-                        .into_iter()
-                        .filter_map(|v| v.as_object().cloned())
-                        .collect();
-                }
-                let start = rounds_vec.len().saturating_sub((cadence as usize).saturating_mul(2));
-                let mut chunk: Vec<Map<String, Value>> = rounds_vec[start..]
-                    .iter()
+        // Inline fail-open queue write before returning the chat response so immediate
+        // Redis readers observe the job (LLM distillation itself stays async).
+        let enqueue_fut = async {
+            if skip_reason.is_some() {
+                return;
+            }
+            let mut prior = Vec::new();
+            let stm_read = backend.read(amf_contract::ReadRequest {
+                tenant_id: tenant_c.clone(),
+                workspace_id: ws_c.clone(),
+                tier: "stm".into(),
+                conversation_id: Some(conv_c.clone()),
+                task_id: None,
+                user_id: Some(uid_c.clone()),
+                key: None,
+                query: None,
+                limit: Some(2),
+                top_k: None,
+                scopes: None,
+                actor_user_id: Some(uid_c.clone()),
+                actor_role: Some("user".into()),
+            });
+            if let Ok(Ok(Value::Array(arr))) =
+                tokio::time::timeout(std::time::Duration::from_millis(50), stm_read).await
+            {
+                prior = arr
+                    .into_iter()
                     .filter_map(|v| v.as_object().cloned())
                     .collect();
-                if chunk.len() % 2 != 0 {
-                    chunk.remove(0);
+            }
+            let start = rounds_vec
+                .len()
+                .saturating_sub((cadence as usize).saturating_mul(2));
+            let mut chunk: Vec<Map<String, Value>> = rounds_vec[start..]
+                .iter()
+                .filter_map(|v| v.as_object().cloned())
+                .collect();
+            if chunk.len() % 2 != 0 {
+                chunk.remove(0);
+            }
+            let job = amf_distill::new_job(
+                &tenant_c,
+                &ws_c,
+                &uid_c,
+                &conv_c,
+                next_round_id,
+                chunk,
+                &last_c,
+                &ans_c,
+                Some(prior),
+                Some(cadence),
+                Some(trace_c.clone()),
+                true,
+            );
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(350),
+                amf_distill::enqueue_distill_job(&settings, &job),
+            )
+            .await
+            {
+                Ok(Ok(_res)) => {}
+                Ok(Err(e)) => {
+                    tracing::debug!(error = %e, "distill enqueue failed (fail-open)");
                 }
-                let job = amf_distill::new_job(
-                    &tenant_c,
-                    &ws_c,
-                    &uid_c,
-                    &conv_c,
-                    next_round_id,
-                    chunk,
-                    &last_c,
-                    &ans_c,
-                    Some(prior),
-                    Some(cadence),
-                    Some(trace_c.clone()),
-                    true,
-                );
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(1500),
-                    amf_distill::enqueue_distill_job(&settings, &job),
-                )
-                .await
-                {
-                    Ok(Ok(res)) => json!({
-                        "status": res.status,
-                        "round_id": next_round_id,
-                        "every_n": cadence,
-                    }),
-                    Ok(Err(e)) => json!({"status": "error", "reason": e.to_string()}),
-                    Err(_) => json!({"status": "error", "reason": "enqueue timeout"}),
+                Err(_) => {
+                    tracing::debug!("distill enqueue timed out (fail-open)");
                 }
-            };
-            let outcome = fut.await;
-            let detail = json!({
-                "trace_id": trace_c,
-                "agent": a_agent,
-                "round_id": outcome.get("round_id").cloned().unwrap_or(json!(next_round_id)),
-                "status": outcome.get("status").cloned().unwrap_or(json!("unknown")),
-            });
-            let _ = obs
-                .record_audit(amf_store::AuditEvent {
-                    ts_s: now_s(),
-                    tenant_id: a_tenant,
-                    workspace_id: a_ws,
-                    actor: a_user,
-                    action: "distill.enqueue".into(),
-                    resource: "distill".into(),
-                    ok: true,
-                    detail: detail.as_object().cloned(),
-                })
-                .await;
-        });
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(400), enqueue_fut).await;
         let _ = actor_role;
     }
 }

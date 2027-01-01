@@ -25,7 +25,8 @@ impl ContextBudget {
     }
 
     pub fn available_tokens(&self) -> usize {
-        self.max_tokens.saturating_sub(self.reserved_response_tokens)
+        self.max_tokens
+            .saturating_sub(self.reserved_response_tokens)
     }
 }
 
@@ -151,9 +152,10 @@ pub fn compact_under_budget(
             let drop_tokens = message_content_tokens(&included_messages[i]);
             included_messages[i] = Value::Null;
             tokens_total_sub(&mut tokens_total, drop_tokens);
-            if let Some(entry) = included_entries.iter_mut().find(|e| {
-                e.get("index").and_then(Value::as_u64) == Some(msg_indexes[i] as u64)
-            }) {
+            if let Some(entry) = included_entries
+                .iter_mut()
+                .find(|e| e.get("index").and_then(Value::as_u64) == Some(msg_indexes[i] as u64))
+            {
                 entry.insert("reason".into(), Value::String("budget".into()));
                 excluded_entries.push(entry.clone());
             }
@@ -195,10 +197,7 @@ pub fn prune_history(history: &mut Vec<Value>, max_size: usize) {
     history.drain(..drop);
 }
 
-pub fn build_base_context(
-    conversation_history: &[Value],
-    system_prompt: &str,
-) -> Vec<Value> {
+pub fn build_base_context(conversation_history: &[Value], system_prompt: &str) -> Vec<Value> {
     let mut out = Vec::new();
     if !system_prompt.trim().is_empty() {
         out.push(json!({"role": "system", "content": system_prompt}));
@@ -254,7 +253,12 @@ pub fn build_with_mcp_resources(
     let _ = user_query;
     let listing = format_mcp_resources_for_context(mcp_resources, max_resources);
     if !listing.is_empty() {
-        let pos = if msgs.first().and_then(|m| m.get("role")).and_then(Value::as_str) == Some("system") {
+        let pos = if msgs
+            .first()
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str)
+            == Some("system")
+        {
             1
         } else {
             0
@@ -291,13 +295,7 @@ fn contains_synth(s: &str) -> bool {
 pub fn filter_preferences_map(prefs: &Map<String, Value>) -> Map<String, Value> {
     prefs
         .iter()
-        .filter(|(k, v)| {
-            !contains_synth(k)
-                && !v
-                    .as_str()
-                    .map(contains_synth)
-                    .unwrap_or(false)
-        })
+        .filter(|(k, v)| !contains_synth(k) && !v.as_str().map(contains_synth).unwrap_or(false))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
@@ -306,7 +304,8 @@ fn clean_memory_text(s: &str) -> String {
     static COMMENT_RE: once_cell::sync::Lazy<regex::Regex> =
         once_cell::sync::Lazy::new(|| regex::Regex::new(r"(?s)<!--\s*am:entry\b.*?-->").unwrap());
     static META_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r#""(?:created_at|memory_kind|source|tenant_id|workspace_id|tags)"\s*:"#).unwrap()
+        regex::Regex::new(r#""(?:created_at|memory_kind|source|tenant_id|workspace_id|tags)"\s*:"#)
+            .unwrap()
     });
     static WS_RE: once_cell::sync::Lazy<regex::Regex> =
         once_cell::sync::Lazy::new(|| regex::Regex::new(r"\s+").unwrap());
@@ -314,12 +313,13 @@ fn clean_memory_text(s: &str) -> String {
     if let Some(pos) = v.rfind("-->") {
         v = v[pos + 3..].to_string();
     }
-    v = v.replace('[', "").replace(']', "");
+    v = v.replace(['[', ']'], "");
     v = WS_RE.replace_all(v.trim(), " ").to_string();
     if META_RE.is_match(&v) {
         return String::new();
     }
-    v.trim_matches(|c: char| c == ' ' || c == '…' || c == '.' || c == '…').to_string()
+    v.trim_matches(|c: char| c == ' ' || c == '…' || c == '.')
+        .to_string()
 }
 
 fn semantic_queries(user_query: &str) -> Vec<String> {
@@ -331,8 +331,21 @@ fn semantic_queries(user_query: &str) -> Vec<String> {
     static WORD_RE: once_cell::sync::Lazy<regex::Regex> =
         once_cell::sync::Lazy::new(|| regex::Regex::new(r"[A-Za-z][A-Za-z0-9_.-]{2,}").unwrap());
     let generic = [
-        "what", "which", "where", "when", "answer", "memory", "score", "path", "key", "source",
-        "metadata", "project", "remember", "remembered", "about",
+        "what",
+        "which",
+        "where",
+        "when",
+        "answer",
+        "memory",
+        "score",
+        "path",
+        "key",
+        "source",
+        "metadata",
+        "project",
+        "remember",
+        "remembered",
+        "about",
     ];
     let mut tokens: Vec<String> = Vec::new();
     for m in WORD_RE.find_iter(&original) {
@@ -365,7 +378,11 @@ pub fn format_wm_lines(state: &Value) -> Option<String> {
         return None;
     }
     if let Some(obj) = state.as_object() {
-        let status = obj.get("status").and_then(Value::as_str).unwrap_or("").to_lowercase();
+        let status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
         if !status.is_empty() && status != "active" {
             return None;
         }
@@ -401,7 +418,11 @@ pub fn format_wm_lines(state: &Value) -> Option<String> {
                 }
             }
         }
-        if let Some(note) = obj.get("notes").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        if let Some(note) = obj
+            .get("notes")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
             lines.push(String::new());
             lines.push(format!("Notes: {}", note.trim()));
         }
@@ -478,7 +499,10 @@ pub async fn list_preferences(
                 for it in items {
                     if let Some(obj) = it.as_object() {
                         if let Some(k) = obj.get("key").and_then(Value::as_str) {
-                            out.insert(k.to_string(), obj.get("value").cloned().unwrap_or(Value::Null));
+                            out.insert(
+                                k.to_string(),
+                                obj.get("value").cloned().unwrap_or(Value::Null),
+                            );
                         }
                     }
                 }
@@ -506,16 +530,32 @@ pub async fn build_enhanced_context(
         }
     }
 
-    if app_config.get("include_preferences").and_then(Value::as_bool).unwrap_or(true) {
+    if app_config
+        .get("include_preferences")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+    {
         let prefs = list_preferences(backend, scope, 120).await;
         let filtered = filter_preferences_map(&prefs);
-        let cap = std::env::var("AGENT_PREF_CONTEXT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(50);
+        let cap = std::env::var("AGENT_PREF_CONTEXT_MAX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(50);
         let _unused_cap = cap;
-        let max_val = std::env::var("AGENT_PREF_VALUE_MAXLEN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(200);
+        let max_val = std::env::var("AGENT_PREF_VALUE_MAXLEN")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(200);
         let mut keys: Vec<String> = Vec::new();
-        if let Some(arr) = app_config.get("preference_keys").and_then(Value::as_array).map(|a| {
-            a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>()
-        }) {
+        if let Some(arr) = app_config
+            .get("preference_keys")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+        {
             for k in arr {
                 if filtered.contains_key(&k) && !keys.contains(&k) && keys.len() < cap {
                     keys.push(k);
@@ -593,7 +633,15 @@ pub async fn build_enhanced_context(
     }
 
     if scope.include_semantic {
-        let sem_top_k = std::env::var("AGENT_SEMANTIC_CONTEXT_TOP_K").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(if scope.stm_top_k > 0 { scope.stm_top_k } else { 5 }).max(1);
+        let sem_top_k = std::env::var("AGENT_SEMANTIC_CONTEXT_TOP_K")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(if scope.stm_top_k > 0 {
+                scope.stm_top_k
+            } else {
+                5
+            })
+            .max(1);
         let search_k = (sem_top_k * 3).max(sem_top_k + 10);
         let mut facts = Vec::new();
         let mut seen = HashSet::new();
@@ -615,14 +663,21 @@ pub async fn build_enhanced_context(
             {
                 if let Some(hits) = res.get("hits").and_then(Value::as_array) {
                     for h in hits {
-                        let text = h.get("text").or_else(|| h.get("snippet")).or_else(|| h.get("content"))
+                        let text = h
+                            .get("text")
+                            .or_else(|| h.get("snippet"))
+                            .or_else(|| h.get("content"))
                             .and_then(Value::as_str)
                             .map(clean_memory_text)
                             .unwrap_or_default();
                         if text.is_empty() || contains_synth(&text) {
                             continue;
                         }
-                        let dedupe = h.get("entry_id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| text.clone());
+                        let dedupe = h
+                            .get("entry_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| text.clone());
                         if seen.insert(dedupe) {
                             facts.push(text);
                         }
@@ -634,11 +689,19 @@ pub async fn build_enhanced_context(
             }
         }
         if !facts.is_empty() {
-            let lines: Vec<String> = facts.iter().take(sem_top_k as usize).enumerate().map(|(i, t)| format!("{}. {}", i + 1, t)).collect();
+            let lines: Vec<String> = facts
+                .iter()
+                .take(sem_top_k as usize)
+                .enumerate()
+                .map(|(i, t)| format!("{}. {}", i + 1, t))
+                .collect();
             out.push(json!({"role": "system", "content": format!("## Relevant Semantic Facts\n{}", lines.join("\n"))}));
         }
 
-        let graph_top_k = std::env::var("AGENT_GRAPH_CONTEXT_TOP_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8);
+        let graph_top_k = std::env::var("AGENT_GRAPH_CONTEXT_TOP_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(8);
         if graph_top_k > 0 {
             let mut g_facts = Vec::new();
             let mut g_seen = HashSet::new();
@@ -660,21 +723,36 @@ pub async fn build_enhanced_context(
                 {
                     if let Some(hits) = res.get("hits").and_then(Value::as_array) {
                         for h in hits {
-                            let text = h.get("metadata").and_then(|m| {
-                                let s = m.get("subject")?.as_str()?;
-                                let r = m.get("relation")?.as_str()?;
-                                let o = m.get("obj")?.as_str()?;
-                                Some(format!("{s} -[{r}]-> {o}"))
-                            }).or_else(|| h.get("snippet").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+                            let text = h
+                                .get("metadata")
+                                .and_then(|m| {
+                                    let s = m.get("subject")?.as_str()?;
+                                    let r = m.get("relation")?.as_str()?;
+                                    let o = m.get("obj")?.as_str()?;
+                                    Some(format!("{s} -[{r}]-> {o}"))
+                                })
+                                .or_else(|| {
+                                    h.get("snippet").and_then(Value::as_str).map(str::to_string)
+                                })
+                                .unwrap_or_default();
                             let cleaned = clean_memory_text(&text);
-                            if cleaned.is_empty() || contains_synth(&cleaned) { continue; }
-                            if g_seen.insert(cleaned.clone()) { g_facts.push(cleaned); }
+                            if cleaned.is_empty() || contains_synth(&cleaned) {
+                                continue;
+                            }
+                            if g_seen.insert(cleaned.clone()) {
+                                g_facts.push(cleaned);
+                            }
                         }
                     }
                 }
             }
             if !g_facts.is_empty() {
-                let lines: Vec<String> = g_facts.iter().take(graph_top_k).enumerate().map(|(i, t)| format!("{}. {}", i + 1, t)).collect();
+                let lines: Vec<String> = g_facts
+                    .iter()
+                    .take(graph_top_k)
+                    .enumerate()
+                    .map(|(i, t)| format!("{}. {}", i + 1, t))
+                    .collect();
                 out.push(json!({"role": "system", "content": format!("## Knowledge Graph\n{}", lines.join("\n"))}));
             }
         }

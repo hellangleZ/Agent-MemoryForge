@@ -13,20 +13,19 @@ pub mod preference;
 pub mod registry;
 pub mod replay;
 pub mod runtime;
-pub mod task_graph;
 pub mod step_mode;
+pub mod task_graph;
 pub mod tool_intent;
 pub mod tools;
 pub mod tools_bridge;
-pub mod wm;
 pub(crate) mod turn_loop;
 pub(crate) mod turn_support;
 pub(crate) mod util;
+pub mod wm;
 
 pub use tool_intent::{
-    is_external_tool_name, query_mentions_tool_name, query_matches_tool_description,
-    should_discover_external_tools, should_discover_namespace, should_expose_tool,
-    tool_namespace,
+    is_external_tool_name, query_matches_tool_description, query_mentions_tool_name,
+    should_discover_external_tools, should_discover_namespace, should_expose_tool, tool_namespace,
 };
 
 pub use context::{ContextAssemblyHook, DefaultContextAssembler};

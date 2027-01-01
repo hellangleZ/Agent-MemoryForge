@@ -1,6 +1,6 @@
 use amf_contract::{
-    BackendError, DeleteRequest, GetRequest, MemoryBackend, ReadRequest, RebuildRequest,
-    SearchRequest, StatsRequest, WriteRequest,
+    BackendError, DeleteRequest, GetRequest, MemoryBackend, ReadRequest, SearchRequest,
+    WriteRequest,
 };
 use amf_distill::{
     content_fingerprint, new_job, run_worker_with_shutdown, stable_job_id, DistillJob,

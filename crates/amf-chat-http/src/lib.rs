@@ -3,8 +3,8 @@
 //! Mirrors `agent_runtime.templates` (`core_routes.py`) contracts and error shapes.
 
 use amf_agent::{
-    AgentRuntime, ChatCallContext, ChatMessage, ChatRequest, ChatResponse, ChatStreamEvent,
-    RunListItem, RunListResponse,
+    AgentRuntime, ChatCallContext, ChatMessage, ChatRequest, ChatStreamEvent, RunListItem,
+    RunListResponse,
 };
 
 use amf_agent::models::{RunTraceResponse, TraceEvent, TraceResponse, TraceSpan};
@@ -23,7 +23,7 @@ use axum::{
     Json, Router,
 };
 use futures::{Stream, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -181,10 +181,7 @@ async fn parse_chat_request(
     Ok(chat_req)
 }
 
-pub async fn chat_handler(
-    State(state): State<Arc<ChatHttpState>>,
-    req: Request,
-) -> Response {
+pub async fn chat_handler(State(state): State<Arc<ChatHttpState>>, req: Request) -> Response {
     let headers = req.headers().clone();
     let (id, _ws, ctx) = match authenticate(&state, &headers, true).await {
         Ok(v) => v,
@@ -227,7 +224,12 @@ pub async fn chat_stream_handler(
         Err(r) => return r,
     };
     // Python `chat_stream` validates quota BEFORE opening SSE stream (returns HTTP 429).
-    let conv_id = match chat_req.conversation_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let conv_id = match chat_req
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => match amf_store::validate_private_id(raw) {
             Ok(cid) => cid,
             Err(msg) => return error_json(StatusCode::UNPROCESSABLE_ENTITY, json!(msg)),
@@ -246,7 +248,11 @@ pub async fn chat_stream_handler(
 
     if !chat_req.messages.is_empty() {
         let est = amf_store::estimate_tokens_value(
-            &chat_req.messages.iter().map(ChatMessage::to_value).collect::<Vec<_>>(),
+            &chat_req
+                .messages
+                .iter()
+                .map(ChatMessage::to_value)
+                .collect::<Vec<_>>(),
         );
         if let Ok(decision) = state
             .runtime
@@ -275,7 +281,11 @@ pub async fn chat_stream_handler(
     let upstream: Pin<Box<dyn Stream<Item = ChatStreamEvent> + Send>> =
         state.runtime.chat_stream(chat_req, ctx).await;
     let sse_stream = upstream.map(|ev| {
-        Ok::<Event, Infallible>(Event::default().event(ev.event_name()).data(ev.data_json().to_string()))
+        Ok::<Event, Infallible>(
+            Event::default()
+                .event(ev.event_name())
+                .data(ev.data_json().to_string()),
+        )
     });
     let mut resp = Sse::new(sse_stream)
         .keep_alive(KeepAlive::default())
@@ -329,7 +339,11 @@ pub async fn list_runs_handler(
 
     let mut events_rev = events;
     // Python iterates newest-first (`query_audit` returns newest first) and groups by trace_id.
-    events_rev.sort_by(|a, b| b.ts_s.partial_cmp(&a.ts_s).unwrap_or(std::cmp::Ordering::Equal));
+    events_rev.sort_by(|a, b| {
+        b.ts_s
+            .partial_cmp(&a.ts_s)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let mut runs_by_trace: BTreeMap<String, RunListItem> = BTreeMap::new();
     let mut started: HashMap<String, f64> = HashMap::new();
     let mut ended: HashMap<String, f64> = HashMap::new();
@@ -360,7 +374,9 @@ pub async fn list_runs_handler(
             (uid.to_string(), e.tenant_id.clone())
         });
         if let Some(cid) = detail.get("conversation_id").and_then(Value::as_str) {
-            trace_conv.entry(trace_id.to_string()).or_insert_with(|| cid.to_string());
+            trace_conv
+                .entry(trace_id.to_string())
+                .or_insert_with(|| cid.to_string());
         }
         let entry = runs_by_trace
             .entry(trace_id.to_string())
@@ -382,10 +398,12 @@ pub async fn list_runs_handler(
             .or_insert(e.ts_s);
         if e.action == "chat.error" || e.action.ends_with(".error") {
             entry.status = "error".into();
-        } else if matches!(e.action.as_str(), "chat.done" | "chat.success") || e.action.ends_with(".complete") || e.action == "tool.end" {
-            if entry.status != "error" {
-                entry.status = "success".into();
-            }
+        } else if (matches!(e.action.as_str(), "chat.done" | "chat.success")
+            || e.action.ends_with(".complete")
+            || e.action == "tool.end")
+            && entry.status != "error"
+        {
+            entry.status = "success".into();
         }
         if let Some(d) = detail.get("duration_ms").and_then(Value::as_f64) {
             if d != 0.0 {
@@ -500,7 +518,11 @@ pub async fn get_run_trace_handler(
             );
         }
     }
-    trace_events.sort_by(|a, b| a.ts_s.partial_cmp(&b.ts_s).unwrap_or(std::cmp::Ordering::Equal));
+    trace_events.sort_by(|a, b| {
+        a.ts_s
+            .partial_cmp(&b.ts_s)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     let mut spans: Vec<TraceSpan> = Vec::new();
     let mut span_idx_by_key: HashMap<String, usize> = HashMap::new();
@@ -653,4 +675,3 @@ pub async fn list_agents_handler(
     }))
     .into_response()
 }
-

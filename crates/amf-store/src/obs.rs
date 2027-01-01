@@ -278,7 +278,10 @@ impl RedisObsStore {
             metric_key: metric_key.into(),
             max_events: max_events.max(1),
             max_metrics: max_metrics.max(1),
-            fallback: InMemoryObsStore::new(max_events.max(1) as usize, max_metrics.max(1) as usize),
+            fallback: InMemoryObsStore::new(
+                max_events.max(1) as usize,
+                max_metrics.max(1) as usize,
+            ),
         })
     }
 
@@ -373,7 +376,10 @@ impl ObsStore for RedisObsStore {
     async fn query_audit(&self, query: &AuditQuery) -> StoreResult<Vec<AuditEvent>> {
         let n = ((query.limit.max(1) as i64) * 5).min(self.max_events);
         let mut conn = self.conn().await?;
-        match conn.lrange::<_, Vec<String>>(&self.audit_key, -(n as isize), -1).await {
+        match conn
+            .lrange::<_, Vec<String>>(&self.audit_key, -(n as isize), -1)
+            .await
+        {
             Ok(rows) => {
                 let items = rows
                     .into_iter()
@@ -405,7 +411,10 @@ impl ObsStore for RedisObsStore {
     async fn query_metrics(&self, query: &MetricQuery) -> StoreResult<Vec<MetricPoint>> {
         let n = ((query.limit.max(1) as i64) * 5).min(self.max_metrics);
         let mut conn = self.conn().await?;
-        match conn.lrange::<_, Vec<String>>(&self.metric_key, -(n as isize), -1).await {
+        match conn
+            .lrange::<_, Vec<String>>(&self.metric_key, -(n as isize), -1)
+            .await
+        {
             Ok(rows) => {
                 let items = rows
                     .into_iter()

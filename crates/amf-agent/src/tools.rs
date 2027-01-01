@@ -127,8 +127,14 @@ impl ToolRegistry {
         self.tools.write().insert(def.name.clone(), (def, handler));
     }
 
-    pub fn register_fn<F, Fut>(&self, name: &str, category: &str, description: &str, input_schema: Value, f: F)
-    where
+    pub fn register_fn<F, Fut>(
+        &self,
+        name: &str,
+        category: &str,
+        description: &str,
+        input_schema: Value,
+        f: F,
+    ) where
         F: Fn(Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = anyhow::Result<Value>> + Send + 'static,
     {
@@ -199,7 +205,11 @@ impl ToolRegistry {
         let handler = self
             .get_handler(name)
             .ok_or_else(|| anyhow::anyhow!("Tool not found: {name}"))?;
-        let dur = Duration::from_secs_f64(if timeout_s > 0.0 { timeout_s } else { self.timeout_s });
+        let dur = Duration::from_secs_f64(if timeout_s > 0.0 {
+            timeout_s
+        } else {
+            self.timeout_s
+        });
         let res = tokio::time::timeout(dur, handler.call(args)).await;
         match res {
             Ok(Ok(v)) => {
@@ -212,7 +222,10 @@ impl ToolRegistry {
             }
             Err(_) => {
                 self.record_result(name, false);
-                Err(anyhow::anyhow!("Tool timed out after {}s: {name}", dur.as_secs_f64()))
+                Err(anyhow::anyhow!(
+                    "Tool timed out after {}s: {name}",
+                    dur.as_secs_f64()
+                ))
             }
         }
     }
@@ -278,11 +291,18 @@ pub fn tool_policy_allows(
         .collect();
     let effective_allow: Vec<&str> = match extra_allowlist {
         Some(extra) if !extra.is_empty() => {
-            let extra_clean: Vec<&str> = extra.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+            let extra_clean: Vec<&str> = extra
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
             if allow.is_empty() {
                 extra_clean
             } else {
-                allow.into_iter().filter(|a| extra_clean.contains(a)).collect()
+                allow
+                    .into_iter()
+                    .filter(|a| extra_clean.contains(a))
+                    .collect()
             }
         }
         _ => allow,

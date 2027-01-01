@@ -90,7 +90,9 @@ pub fn normalize_tool_calls(response: &Value) -> anyhow::Result<Vec<NormalizedTo
                     }
                 })
         });
-    let Some(tc_val) = tc_list else { return Ok(Vec::new()) };
+    let Some(tc_val) = tc_list else {
+        return Ok(Vec::new());
+    };
     if tc_val.is_null() {
         return Ok(Vec::new());
     }
@@ -127,7 +129,10 @@ pub fn normalize_tool_calls(response: &Value) -> anyhow::Result<Vec<NormalizedTo
         if name.is_empty() {
             anyhow::bail!("Invalid tool call: missing function.name");
         }
-        let raw_arguments = func_obj.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let raw_arguments = func_obj
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
         let arguments = parse_tool_arguments(&raw_arguments);
         let id = obj
             .get("id")
@@ -290,8 +295,11 @@ pub struct ToolHookEvent {
     pub result_summary: Option<Map<String, Value>>,
 }
 
-pub type ToolExecCallback =
-    Arc<dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send>> + Send + Sync>;
+pub type ToolExecCallback = Arc<
+    dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send>>
+        + Send
+        + Sync,
+>;
 
 pub type ToolHookCallback = Arc<dyn Fn(&ToolHookEvent) + Send + Sync>;
 
@@ -449,14 +457,20 @@ impl ExecutionLoopRunner<'_> {
                 let started = Instant::now();
                 let exec_fut = execute_tool(tc.name.clone(), tc.arguments.clone());
                 let result = match tokio::time::timeout(
-                    std::time::Duration::from_secs_f64(self.config.tool_timeout_s.clamp(0.1, 600.0)),
+                    std::time::Duration::from_secs_f64(
+                        self.config.tool_timeout_s.clamp(0.1, 600.0),
+                    ),
                     exec_fut,
                 )
                 .await
                 {
                     Ok(Ok(v)) => v,
-                    Ok(Err(e)) => json!({"status": "error", "error": format!("tool {} failed: {}", tc.name, e)}),
-                    Err(_) => json!({"status": "error", "error": format!("Tool timed out: {}", tc.name)}),
+                    Ok(Err(e)) => {
+                        json!({"status": "error", "error": format!("tool {} failed: {}", tc.name, e)})
+                    }
+                    Err(_) => {
+                        json!({"status": "error", "error": format!("Tool timed out: {}", tc.name)})
+                    }
                 };
                 let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let tool_ok = result.get("status").and_then(Value::as_str) != Some("error");

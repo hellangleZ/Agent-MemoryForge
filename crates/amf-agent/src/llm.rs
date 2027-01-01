@@ -48,13 +48,15 @@ impl OpenAICompatLlmClient {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         };
-        let (base_url, api_key, is_azure) = match provider.as_str() {
+        let (base_url, api_key, _is_azure) = match provider.as_str() {
             "openai-like" | "openai_like" | "openai" => {
                 (env_opt("OPENAI_BASE_URL"), env_opt("OPENAI_API_KEY"), false)
             }
-            "azure" | "azure-openai" | "azure_openai" => {
-                (env_opt("AZURE_OPENAI_ENDPOINT"), env_opt("AZURE_OPENAI_API_KEY"), true)
-            }
+            "azure" | "azure-openai" | "azure_openai" => (
+                env_opt("AZURE_OPENAI_ENDPOINT"),
+                env_opt("AZURE_OPENAI_API_KEY"),
+                true,
+            ),
             _ => {
                 if env_opt("AZURE_OPENAI_API_KEY").is_some()
                     && env_opt("AZURE_OPENAI_ENDPOINT").is_some()
@@ -107,7 +109,11 @@ impl OpenAICompatLlmClient {
     }
 
     pub fn chat_url(&self) -> String {
-        endpoint_url(&self.base_url, "chat/completions", self.api_version.as_deref())
+        endpoint_url(
+            &self.base_url,
+            "chat/completions",
+            self.api_version.as_deref(),
+        )
     }
 
     pub fn responses_url(&self) -> String {
@@ -115,7 +121,10 @@ impl OpenAICompatLlmClient {
     }
 
     fn post(&self, url: String, body: &Value) -> reqwest::RequestBuilder {
-        let mut req = self.client.post(url).header("Content-Type", "application/json");
+        let mut req = self
+            .client
+            .post(url)
+            .header("Content-Type", "application/json");
         if self.is_azure() {
             req = req.header("api-key", &self.api_key);
         } else {
@@ -156,7 +165,11 @@ impl OpenAICompatLlmClient {
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("LLM HTTP {}: {}", status.as_u16(), sanitize_error_text(&text));
+            anyhow::bail!(
+                "LLM HTTP {}: {}",
+                status.as_u16(),
+                sanitize_error_text(&text)
+            );
         }
         Ok(resp)
     }
@@ -195,7 +208,11 @@ impl OpenAICompatLlmClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("LLM HTTP {}: {}", status.as_u16(), sanitize_error_text(&text));
+            anyhow::bail!(
+                "LLM HTTP {}: {}",
+                status.as_u16(),
+                sanitize_error_text(&text)
+            );
         }
         Ok(resp)
     }
@@ -223,7 +240,14 @@ impl OpenAICompatLlmClient {
             }
         }
         match self
-            .send_responses(model, &messages, tools, temperature, false, previous_response_id)
+            .send_responses(
+                model,
+                &messages,
+                tools,
+                temperature,
+                false,
+                previous_response_id,
+            )
             .await
         {
             Ok(resp) => {
@@ -267,7 +291,8 @@ impl OpenAICompatLlmClient {
     ) -> anyhow::Result<TokenStream> {
         let style = normalize_api_style(&self.api_style);
         let resp = if style == "chat" {
-            self.send_chat(model, &messages, tools, temperature, true).await?
+            self.send_chat(model, &messages, tools, temperature, true)
+                .await?
         } else {
             match self
                 .send_responses(model, &messages, tools, temperature, true, None)
@@ -381,8 +406,6 @@ fn endpoint_url(base: &str, sub: &str, version: Option<&str>) -> String {
         base.to_string()
     } else if sub == "responses" && base.ends_with("/chat/completions") {
         format!("{}/responses", base.trim_end_matches("/chat/completions"))
-    } else if base.contains("openai.azure.com") {
-        format!("{}/{sub}", base.trim_end_matches('/'))
     } else {
         format!("{}/{}", base.trim_end_matches('/'), sub)
     };
@@ -408,9 +431,9 @@ pub fn to_chat_tools(tools: &[Value]) -> Vec<Value> {
                 );
                 fn_obj.insert(
                     "parameters".into(),
-                    t.get("parameters").cloned().unwrap_or_else(|| {
-                        json!({"type": "object", "properties": {}})
-                    }),
+                    t.get("parameters")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
                 );
                 return Some(json!({"type": "function", "function": Value::Object(fn_obj)}));
             }
@@ -469,7 +492,10 @@ fn clean_chat_messages(messages: &[Value]) -> Vec<Value> {
         }
         let mut obj = Map::new();
         obj.insert("role".into(), json!(role));
-        obj.insert("content".into(), m.get("content").cloned().unwrap_or(Value::Null));
+        obj.insert(
+            "content".into(),
+            m.get("content").cloned().unwrap_or(Value::Null),
+        );
         if let Some(tcs) = m.get("tool_calls") {
             obj.insert("tool_calls".into(), tcs.clone());
         }

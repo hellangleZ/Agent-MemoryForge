@@ -3,8 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-pub const PM_MINIMAL_SPEC: &str =
-    "agent_runtime.product.templates.minimal_demo:MyBusinessAgent";
+pub const PM_MINIMAL_SPEC: &str = "agent_runtime.product.templates.minimal_demo:MyBusinessAgent";
 pub const PM_MINIMAL_ALIAS_SPEC: &str =
     "agent_runtime.product.templates.minimal_demo:PmMinimalAgent";
 pub const CODE_ASSISTANT_SPEC: &str =
@@ -297,7 +296,12 @@ pub fn custom_agents_for_tenant(
     out
 }
 
-pub fn is_custom_agent(cfg: &Value, tenant_id: &str, workspace_id: &str, agent_id: &str) -> Option<AgentDefinition> {
+pub fn is_custom_agent(
+    cfg: &Value,
+    tenant_id: &str,
+    workspace_id: &str,
+    agent_id: &str,
+) -> Option<AgentDefinition> {
     let map = custom_agents_for_tenant(cfg, tenant_id, workspace_id);
     let val = map.get(agent_id)?;
     Some(custom_agent_definition(agent_id, val, workspace_id))

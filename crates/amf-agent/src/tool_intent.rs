@@ -10,16 +10,58 @@ static TOKEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[a-z0-9]+").unwrap());
 const DOCUMENTATION_TOOL_NAMESPACES: &[&str] = &["context7"];
 const DATABASE_TOOL_NAMESPACES: &[&str] = &["neon", "supabase"];
 const DOCUMENTATION_LOOKUP_HINTS: &[&str] = &[
-    "api doc", "api docs", "api reference", "documentation", "docs", "framework", "library",
-    "official doc", "package", "reference", "sdk", "文档", "官方文档", "库", "框架", "包",
+    "api doc",
+    "api docs",
+    "api reference",
+    "documentation",
+    "docs",
+    "framework",
+    "library",
+    "official doc",
+    "package",
+    "reference",
+    "sdk",
+    "文档",
+    "官方文档",
+    "库",
+    "框架",
+    "包",
 ];
 const DATABASE_TOOL_LOOKUP_HINTS: &[&str] = &[
-    "database", "db", "delete", "insert", "migration", "pgvector", "postgres", "postgresql", "query",
-    "rls", "schema", "select", "sql", "table", "update", "upsert", "数据库", "数据表", "表", "表结构",
-    "迁移", "查询", "索引", "向量库",
+    "database",
+    "db",
+    "delete",
+    "insert",
+    "migration",
+    "pgvector",
+    "postgres",
+    "postgresql",
+    "query",
+    "rls",
+    "schema",
+    "select",
+    "sql",
+    "table",
+    "update",
+    "upsert",
+    "数据库",
+    "数据表",
+    "表",
+    "表结构",
+    "迁移",
+    "查询",
+    "索引",
+    "向量库",
 ];
 const GENERIC_EXTERNAL_TOOL_HINTS: &[&str] = &[
-    "mcp", "tool", "tools", "call tool", "use tool", "调用工具", "使用工具", "外部工具",
+    "mcp",
+    "tool",
+    "tools",
+    "call tool",
+    "use tool",
+    "调用工具",
+    "使用工具",
+    "外部工具",
 ];
 const TOOL_NAME_STOPWORDS: &[&str] = &[
     "api", "call", "create", "delete", "execute", "fetch", "find", "get", "id", "list", "read",
@@ -36,7 +78,9 @@ pub fn is_external_tool_name(name: &str) -> bool {
 
 pub fn tool_namespace(name: &str) -> String {
     let raw = name.trim().to_lowercase();
-    raw.split_once('.').map(|(ns, _)| ns.to_string()).unwrap_or_default()
+    raw.split_once('.')
+        .map(|(ns, _)| ns.to_string())
+        .unwrap_or_default()
 }
 
 pub fn query_mentions_tool_name(namespace: &str, raw_tool_name: &str, lowered_query: &str) -> bool {
@@ -47,7 +91,11 @@ pub fn query_mentions_tool_name(namespace: &str, raw_tool_name: &str, lowered_qu
         if token.len() < 3 || TOOL_NAME_STOPWORDS.contains(&token) {
             continue;
         }
-        let re = Regex::new(&format!(r"(?<![a-z0-9]){}(?![a-z0-9])", regex::escape(token))).ok();
+        let re = Regex::new(&format!(
+            r"(?<![a-z0-9]){}(?![a-z0-9])",
+            regex::escape(token)
+        ))
+        .ok();
         if re.map(|r| r.is_match(lowered_query)).unwrap_or(false) {
             return true;
         }
@@ -55,7 +103,11 @@ pub fn query_mentions_tool_name(namespace: &str, raw_tool_name: &str, lowered_qu
     false
 }
 
-pub fn query_matches_tool_description(raw_tool_name: &str, description: &str, lowered_query: &str) -> bool {
+pub fn query_matches_tool_description(
+    raw_tool_name: &str,
+    description: &str,
+    lowered_query: &str,
+) -> bool {
     let query_tokens: HashSet<&str> = TOKEN_RE
         .find_iter(lowered_query)
         .map(|m| m.as_str())
@@ -83,12 +135,18 @@ pub fn should_discover_namespace(namespace: &str, user_query: &str) -> bool {
         return true;
     }
     if DOCUMENTATION_TOOL_NAMESPACES.contains(&ns.as_str()) {
-        return DOCUMENTATION_LOOKUP_HINTS.iter().any(|h| lowered.contains(h));
+        return DOCUMENTATION_LOOKUP_HINTS
+            .iter()
+            .any(|h| lowered.contains(h));
     }
     if DATABASE_TOOL_NAMESPACES.contains(&ns.as_str()) {
-        return DATABASE_TOOL_LOOKUP_HINTS.iter().any(|h| lowered.contains(h));
+        return DATABASE_TOOL_LOOKUP_HINTS
+            .iter()
+            .any(|h| lowered.contains(h));
     }
-    GENERIC_EXTERNAL_TOOL_HINTS.iter().any(|h| lowered.contains(h))
+    GENERIC_EXTERNAL_TOOL_HINTS
+        .iter()
+        .any(|h| lowered.contains(h))
 }
 
 pub fn should_discover_external_tools(user_query: &str, namespaces: Option<&[String]>) -> bool {
@@ -98,7 +156,9 @@ pub fn should_discover_external_tools(user_query: &str, namespaces: Option<&[Str
     }
     if let Some(list) = namespaces {
         if !list.is_empty() {
-            return list.iter().any(|ns| should_discover_namespace(ns, &lowered));
+            return list
+                .iter()
+                .any(|ns| should_discover_namespace(ns, &lowered));
         }
     }
     DOCUMENTATION_LOOKUP_HINTS
@@ -109,7 +169,11 @@ pub fn should_discover_external_tools(user_query: &str, namespaces: Option<&[Str
 }
 
 pub fn should_expose_tool(tool: &Value, user_query: &str) -> bool {
-    let name = tool.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    let name = tool
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if name.is_empty() || !is_external_tool_name(name) {
         return true;
     }
@@ -123,10 +187,14 @@ pub fn should_expose_tool(tool: &Value, user_query: &str) -> bool {
         return true;
     }
     if DOCUMENTATION_TOOL_NAMESPACES.contains(&namespace) {
-        return DOCUMENTATION_LOOKUP_HINTS.iter().any(|h| lowered.contains(h));
+        return DOCUMENTATION_LOOKUP_HINTS
+            .iter()
+            .any(|h| lowered.contains(h));
     }
     if DATABASE_TOOL_NAMESPACES.contains(&namespace) {
-        return DATABASE_TOOL_LOOKUP_HINTS.iter().any(|h| lowered.contains(h));
+        return DATABASE_TOOL_LOOKUP_HINTS
+            .iter()
+            .any(|h| lowered.contains(h));
     }
     let description = tool
         .get("description")

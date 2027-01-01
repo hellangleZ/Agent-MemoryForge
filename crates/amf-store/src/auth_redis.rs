@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use redis::AsyncCommands;
 
 use crate::auth::{
-    generate_refresh_token, hash_password, hash_refresh_token, normalize_user_role, verify_password,
-    AuthStore, RefreshRecord, UserRecord,
+    generate_refresh_token, hash_password, hash_refresh_token, normalize_user_role,
+    verify_password, AuthStore, RefreshRecord, UserRecord,
 };
 use crate::error::{StoreError, StoreResult};
 
@@ -20,8 +20,7 @@ impl RedisAuthStore {
     pub fn new(redis_url: &str) -> StoreResult<Self> {
         Self::with_prefix(
             redis_url,
-            std::env::var("AUTH_REFRESH_TOKEN_HASH_SECRET")
-                .unwrap_or_else(|_| "dev-secret".into()),
+            std::env::var("AUTH_REFRESH_TOKEN_HASH_SECRET").unwrap_or_else(|_| "dev-secret".into()),
             refresh_ttl_s(),
             "amf:portal:auth",
         )
@@ -362,7 +361,9 @@ impl AuthStore for RedisAuthStore {
         let mut rec: RefreshRecord = serde_json::from_str(&raw)
             .map_err(|_| StoreError::Unauthorized("invalid refresh token".into()))?;
         if self.is_family_revoked(&mut conn, &rec.family_id).await {
-            return Err(StoreError::Unauthorized("refresh token family revoked".into()));
+            return Err(StoreError::Unauthorized(
+                "refresh token family revoked".into(),
+            ));
         }
         let now = chrono::Utc::now().timestamp();
         if rec.expires_at <= now {
@@ -377,7 +378,9 @@ impl AuthStore for RedisAuthStore {
         }
         if rec.revoked {
             self.revoke_family_conn(&mut conn, &rec.family_id).await?;
-            return Err(StoreError::Unauthorized("refresh token reuse detected".into()));
+            return Err(StoreError::Unauthorized(
+                "refresh token reuse detected".into(),
+            ));
         }
         rec.revoked = true;
         let body = serde_json::to_string(&rec)?;
@@ -401,7 +404,9 @@ return 1
             .map_err(|e| StoreError::Backend(format!("redis rotation failed: {e}")))?;
         if code == -1 {
             self.revoke_family_conn(&mut conn, &rec.family_id).await?;
-            return Err(StoreError::Unauthorized("refresh token reuse detected".into()));
+            return Err(StoreError::Unauthorized(
+                "refresh token reuse detected".into(),
+            ));
         }
         if code != 1 {
             return Err(StoreError::Unauthorized("invalid refresh token".into()));
