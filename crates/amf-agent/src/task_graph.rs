@@ -1,7 +1,6 @@
 //! TaskGraph validation (`task_graph.py`), orchestrator (`orchestrator.py`),
 //! `SubAgentRunner` (`subagents.py`), and `MultiAgentRuntime` (`multi_agent.py`).
 
-use amf_contract::WriteRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -120,12 +119,15 @@ impl TaskArtifactSpecHelper {
                 .unwrap_or("artifact")
                 .to_string(),
             persist: a.get("persist").and_then(Value::as_bool).unwrap_or(true),
+            // `tier` is kept only for backward-compatible JSON deserialization;
+            // it does not route storage. Task artifacts are persisted as local
+            // task-run state files (never into memory tiers).
             tier: a
                 .get("tier")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("wm")
+                .unwrap_or("task_state")
                 .to_string(),
             scope: a
                 .get("scope")
@@ -1063,45 +1065,19 @@ impl TaskGraphOrchestrator {
         format!("{}\n", parts.join("\n\n"))
     }
 
-    async fn write_artifact(
-        &self,
-        workspace_id: &str,
-        tier: &str,
-        scope: &str,
-        content: &str,
-        meta: Map<String, Value>,
-        wm_task_id: &str,
-    ) -> Value {
-        let res = self
-            .backend
-            .write(WriteRequest {
-                tenant_id: self.tenant_id.clone(),
-                workspace_id: workspace_id.to_string(),
-                tier: tier.to_string(),
-                scope: scope.to_string(),
-                content: content.to_string(),
-                metadata: meta,
-                target: None,
-                conversation_id: None,
-                task_id: Some(wm_task_id.to_string()),
-                user_id: Some(self.actor_user_id.clone()),
-                key: None,
-                value: None,
-                subject: None,
-                relation: None,
-                obj: None,
-                state: None,
-                ttl_s: None,
-                actor_user_id: Some(self.actor_user_id.clone()),
-                actor_role: Some(self.actor_role.clone()),
-            })
-            .await;
-        match res {
-            Ok(v) => v,
-            Err(_) => Value::Null,
-        }
-    }
-
+    /// Persist a task artifact to local filesystem task-run state.
+    ///
+    /// Task orchestration artifacts and snapshots are TASK STATE, not memory.
+    /// They MUST NOT be written to memory tiers (`wm`/`graph` are gone, and
+    /// `semantic` recall must not be polluted with task artifacts). Artifacts
+    /// are written as JSON files under the task artifact root
+    /// (`AMF_TASK_ARTIFACT_DIR`, fallback `<temp_dir>/amf-task-artifacts`):
+    /// `<root>/<safe_run_id>/artifacts/<safe_task_id>__<safe_name>.json`.
+    /// `spec.tier` is accepted for JSON back-compat only and ignored.
+    ///
+    /// Returns `{"task_id", "name", "role", "agent_id", "content", "entry_id",
+    /// "path", "line_start", "citation"}` where `"path"` is the absolute path
+    /// of the written file (or `null` when nothing was persisted).
     async fn persist_artifact(
         &self,
         run_id: &str,
@@ -1111,7 +1087,7 @@ impl TaskGraphOrchestrator {
         let spec = task.artifact.clone().unwrap_or(TaskArtifactSpec {
             name: "artifact".into(),
             persist: false,
-            tier: "wm".into(),
+            tier: "task_state".into(),
             scope: "orchestration".into(),
         });
         let mut out = json!({
@@ -1126,46 +1102,30 @@ impl TaskGraphOrchestrator {
             "citation": Value::Null,
         });
         if self.artifacts_enabled && task.artifact.as_ref().map(|s| s.persist).unwrap_or(false) {
-            let ws = if self.isolation_mode == "per_role" {
-                let base = self
-                    .workspace_id
-                    .split("__role__")
-                    .next()
-                    .unwrap_or(&self.workspace_id);
-                format!("{base}__role__{}", task.agent_id)
-            } else {
-                self.workspace_id.clone()
-            };
-            let wm_task = format!("orchestr_{}__{}__{}", run_id, task.id, spec.name);
-            let safe_task: String = wm_task
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .take(120)
-                .collect();
-            let meta = serde_json::from_value(json!({
-                "kind": "task_artifact",
+            let rel = format!(
+                "{}/artifacts/{}__{}.json",
+                sanitize_path_component(run_id),
+                sanitize_path_component(&task.id),
+                sanitize_path_component(&spec.name),
+            );
+            let payload = json!({
                 "run_id": run_id,
                 "task_id": task.id,
+                "name": spec.name,
                 "role": task.role,
                 "agent_id": task.agent_id,
-                "depends_on": task.depends_on,
-                "artifact_name": spec.name,
-            }))
-            .unwrap_or_default();
-            let res = self
-                .write_artifact(&ws, &spec.tier, &spec.scope, output, meta, &safe_task)
-                .await;
-            apply_entry_meta_to_artifact(&mut out, &res);
+                "content": output,
+            });
+            let path = write_task_state_json(&rel, &payload)?;
+            out["path"] = json!(path.to_string_lossy().to_string());
         }
         Ok(out)
     }
 
+    /// Persist a task-run snapshot to local filesystem task-run state:
+    /// `<root>/<safe_run_id>/snapshots/snapshot_<seq:04>.json` containing
+    /// `{run_id, seq, goal, status, summary_markdown}`. Never calls the
+    /// memory backend.
     async fn persist_snapshot(
         &self,
         run_id: &str,
@@ -1192,27 +1152,91 @@ impl TaskGraphOrchestrator {
             }
         }
         let content = lines.join("\n");
-        let wm_task = format!("orchestr_{run_id}__task_list__{seq:04}");
-        let meta = serde_json::from_value(
-            json!({"kind": "task_run_snapshot", "run_id": run_id, "seq": seq}),
-        )
-        .unwrap_or_default();
-        let res = self
-            .write_artifact(
-                &self.workspace_id,
-                "wm",
-                "orchestration",
-                &content,
-                meta,
-                &wm_task,
-            )
-            .await;
-        let mut out = json!({"entry_id": Value::Null, "path": Value::Null, "line_start": Value::Null, "citation": Value::Null});
-        apply_entry_meta_to_artifact(&mut out, &res);
+        let rel = format!(
+            "{}/snapshots/snapshot_{seq:04}.json",
+            sanitize_path_component(run_id)
+        );
+        let payload = json!({
+            "run_id": run_id,
+            "seq": seq,
+            "goal": graph.goal,
+            "status": status,
+            "summary_markdown": content,
+        });
+        let mut out = json!({
+            "entry_id": Value::Null,
+            "path": Value::Null,
+            "line_start": Value::Null,
+            "citation": Value::Null,
+        });
+        match write_task_state_json(&rel, &payload) {
+            Ok(path) => {
+                out["path"] = json!(path.to_string_lossy().to_string());
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to persist task snapshot to local task state");
+            }
+        }
         Some(out)
     }
 }
 
+/// Sanitize one path component: any char NOT in `[A-Za-z0-9_-]` becomes `_`
+/// (prevents path traversal via run ids / task ids / artifact names).
+pub(crate) fn sanitize_path_component(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() {
+        "_".to_string()
+    } else {
+        s
+    }
+}
+
+/// Task artifact root directory: `AMF_TASK_ARTIFACT_DIR` when set and
+/// non-empty, else `<temp_dir>/amf-task-artifacts`.
+pub(crate) fn task_artifact_root() -> std::path::PathBuf {
+    match std::env::var("AMF_TASK_ARTIFACT_DIR") {
+        Ok(v) if !v.trim().is_empty() => std::path::PathBuf::from(v.trim()),
+        _ => std::env::temp_dir().join("amf-task-artifacts"),
+    }
+}
+
+/// Atomically write `payload` as JSON at `<root>/<rel>` (temp file + rename)
+/// and return the absolute path of the written file.
+fn write_task_state_json(
+    rel: &str,
+    payload: &Value,
+) -> anyhow::Result<std::path::PathBuf> {
+    let root = task_artifact_root();
+    let abs_root = if root.is_absolute() {
+        root
+    } else {
+        std::env::current_dir()?.join(root)
+    };
+    let target = abs_root.join(rel);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = target.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4().simple()));
+    let bytes = serde_json::to_vec_pretty(payload)?;
+    std::fs::write(&tmp, &bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(target)
+}
+
+#[allow(dead_code)]
 fn apply_entry_meta_to_artifact(out: &mut Value, res: &Value) {
     let data = res
         .get("data")
@@ -1238,6 +1262,7 @@ fn apply_entry_meta_to_artifact(out: &mut Value, res: &Value) {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1258,17 +1283,17 @@ mod tests {
                 {
                     "id": "t1", "role": "research", "agent_id": "researcher", "depends_on": [],
                     "instructions": "research", "inputs": {"artifacts_from": []},
-                    "artifact": {"name": "research", "persist": true, "tier": "wm", "scope": "orchestration"}
+                    "artifact": {"name": "research", "persist": true, "tier": "task_state", "scope": "orchestration"}
                 },
                 {
                     "id": "t2", "role": "implement", "agent_id": "implementer", "depends_on": ["t1"],
                     "instructions": "implement", "inputs": {"artifacts_from": ["t1"]},
-                    "artifact": {"name": "impl", "persist": true, "tier": "wm", "scope": "orchestration"}
+                    "artifact": {"name": "impl", "persist": true, "tier": "task_state", "scope": "orchestration"}
                 },
                 {
                     "id": "t3", "role": "synthesize", "agent_id": "synthesizer", "depends_on": ["t2"],
                     "instructions": "final", "inputs": {"artifacts_from": ["t2"]},
-                    "artifact": {"name": "final", "persist": true, "tier": "wm", "scope": "orchestration"}
+                    "artifact": {"name": "final", "persist": true, "tier": "task_state", "scope": "orchestration"}
                 }
             ],
             "final": {"task_id": "t3", "merge_tasks": ["t1", "t2"], "format": "report"}
@@ -1528,7 +1553,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orchestrator_execute_passes_upstream_artifacts_and_per_role_workspaces() {
+    async fn orchestrator_execute_passes_upstream_artifacts_and_persists_local_task_state() {
         let backend = Arc::new(MemBackend::default());
         let prompts_seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let mut agents = HashMap::new();
@@ -1559,36 +1584,108 @@ mod tests {
         assert!(impl_prompt.contains("Upstream artifacts"));
         assert!(impl_prompt.contains("researcher OUTPUT"));
 
-        let writes = backend.writes.lock().unwrap();
-        let art_writes: Vec<_> = writes
-            .iter()
-            .filter(|w| w.metadata.get("kind").and_then(Value::as_str) == Some("task_artifact"))
-            .collect();
-        assert_eq!(art_writes.len(), 3);
-        let ws_set: HashSet<String> = art_writes.iter().map(|w| w.workspace_id.clone()).collect();
-        assert_eq!(
-            ws_set,
-            HashSet::from([
-                "ws1__role__researcher".to_string(),
-                "ws1__role__implementer".to_string(),
-                "ws1__role__synthesizer".to_string(),
-            ])
+        // Task state (artifacts + snapshots) NEVER goes to the memory backend.
+        assert!(
+            backend.writes.lock().unwrap().is_empty(),
+            "task artifacts/snapshots must not issue MemoryBackend writes"
         );
-        let snap_writes: Vec<_> = writes
-            .iter()
-            .filter(|w| w.metadata.get("kind").and_then(Value::as_str) == Some("task_run_snapshot"))
-            .collect();
-        assert!(!snap_writes.is_empty());
-        assert!(snap_writes.iter().all(|w| w.workspace_id == "ws1"));
-        assert!(snap_writes.last().unwrap().content.contains("- [x] t1"));
-        assert!(snap_writes.last().unwrap().content.contains("- [x] t3"));
-        let citations: Vec<&str> = result["artifacts"]
+
+        let run_id = result["run_id"].as_str().unwrap();
+        let artifacts = result["artifacts"].as_array().unwrap();
+        assert_eq!(artifacts.len(), 3);
+        for a in artifacts {
+            let p = a["path"].as_str().expect("artifact path must be set");
+            let abs = std::path::Path::new(p);
+            assert!(abs.is_absolute(), "path must be absolute: {p}");
+            assert!(abs.exists(), "artifact file must exist: {p}");
+            assert_eq!(a["entry_id"], Value::Null);
+            let on_disk: Value =
+                serde_json::from_str(&std::fs::read_to_string(abs).unwrap()).unwrap();
+            assert_eq!(on_disk["run_id"], run_id);
+            assert_eq!(on_disk["task_id"], a["task_id"]);
+            assert_eq!(on_disk["content"], a["content"]);
+            assert!(p.contains("/artifacts/"));
+            assert!(p.ends_with(&format!(
+                "/{}__{}.json",
+                a["task_id"].as_str().unwrap(),
+                a["name"].as_str().unwrap()
+            )));
+        }
+        let snapshots = result["orchestration_trace"]["task_list_snapshots"]
             .as_array()
+            .unwrap();
+        assert!(!snapshots.is_empty());
+        let last = snapshots.last().unwrap();
+        let sp = last["path"].as_str().unwrap();
+        assert!(std::path::Path::new(sp).is_absolute());
+        assert!(sp.ends_with("snapshot_0006.json") || sp.contains("/snapshots/snapshot_"));
+        let snap_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(sp).unwrap()).unwrap();
+        assert_eq!(snap_disk["run_id"], run_id);
+        assert_eq!(snap_disk["goal"], "ship it");
+        assert!(snap_disk["summary_markdown"]
+            .as_str()
             .unwrap()
-            .iter()
-            .filter_map(|a| a["citation"].as_str())
-            .collect();
-        assert!(!citations.is_empty());
+            .contains("- [x] t1"));
+        assert!(snap_disk["summary_markdown"]
+            .as_str()
+            .unwrap()
+            .contains("- [x] t3"));
+        assert!(snap_disk["status"].is_object());
+    }
+
+    #[tokio::test]
+    async fn persist_artifact_respects_persist_flag_and_sanitizes_paths() {
+        let backend = Arc::new(MemBackend::default());
+        let orch = make_orch(backend.clone(), HashMap::new(), true, false, "shared");
+        // Leading dot in artifact name gets sanitized to `_`.
+        let task = TaskNode {
+            id: "../evil/id".into(),
+            role: "research".into(),
+            agent_id: "a".into(),
+            depends_on: vec![],
+            instructions: "x".into(),
+            artifacts_from: vec![],
+            parallel_group: None,
+            artifact: Some(TaskArtifactSpec {
+                name: "final report".into(),
+                persist: true,
+                tier: "anything-legacy".into(),
+                scope: "orchestration".into(),
+            }),
+            limits: TaskLimits::default(),
+        };
+        let out = orch.persist_artifact("run/../x", &task, "payload").await.unwrap();
+        let p = out["path"].as_str().unwrap();
+        assert!(p.is_absolute(), "path={p}");
+        assert!(
+            p.ends_with("/run____x/artifacts/.._evil_id__final_report.json"),
+            "path={p}"
+        );
+        assert!(
+            !p.split('/').any(|c| c == ".."),
+            "sanitized components must not contain traversal segments: {p}"
+        );
+        let disk: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        assert_eq!(disk["content"], "payload");
+        assert_eq!(disk["run_id"], "run/../x");
+
+        // persist=false -> no file, path null.
+        let mut task2 = task.clone();
+        task2.artifact.as_mut().unwrap().persist = false;
+        let out2 = orch.persist_artifact("run2", &task2, "x").await.unwrap();
+        assert_eq!(out2["path"], Value::Null);
+        assert_eq!(out2["entry_id"], Value::Null);
+
+        // artifacts_enabled=false -> no file, path null.
+        let orch_off = make_orch(backend.clone(), HashMap::new(), false, false, "shared");
+        let out3 = orch_off.persist_artifact("run3", &task, "x").await.unwrap();
+        assert_eq!(out3["path"], Value::Null);
+
+        // ArtifactSpec default tier is not a memory tier.
+        let spec = TaskArtifactSpecHelper::build(&Map::new());
+        assert_eq!(spec.tier, "task_state");
+        assert!(backend.writes.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
