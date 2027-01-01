@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 amf-contract = { path = "../amf-contract" }
+amf-memory-core = { path = "../amf-memory-core" }
 amf-store = { path = "../amf-store" }
 axum.workspace = true
 base64.workspace = true

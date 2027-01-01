@@ -583,6 +583,14 @@ pub async fn login(State(state): State<Arc<PortalState>>, req: axum::extract::Re
     let (username, password) = (username.unwrap_or_default(), password.unwrap_or_default());
     match state.auth.authenticate(&username, &password).await {
         Ok(Some(user)) => {
+            if !state
+                .auth
+                .is_user_active(&user.username)
+                .await
+                .unwrap_or(true)
+            {
+                return unauth("User account is disabled");
+            }
             let mut fam = [0u8; 16];
             rand::rngs::OsRng.fill_bytes(&mut fam);
             let family_id = hex::encode(fam);
@@ -691,6 +699,18 @@ pub async fn token_refresh(
             return unauth("user lookup failed");
         }
     };
+    if !state
+        .auth
+        .is_user_active(&current_user.username)
+        .await
+        .unwrap_or(true)
+    {
+        let _ = state
+            .auth
+            .revoke_refresh_tokens_for_user(&rec.username)
+            .await;
+        return unauth("User account is disabled");
+    }
     match issue_token_pair(
         &state,
         &current_user.username,
@@ -2719,6 +2739,14 @@ pub async fn add_workspace_member(
 // ---------------------------------------------------------------------------
 
 fn admin_user_item(u: &amf_store::UserRecord) -> Value {
+    admin_user_item_with_active(u, true, false)
+}
+
+fn admin_user_item_with_active(
+    u: &amf_store::UserRecord,
+    is_active: bool,
+    byrag_sync_enabled: bool,
+) -> Value {
     let email = if u.username.contains('@') {
         u.username.clone()
     } else {
@@ -2726,11 +2754,14 @@ fn admin_user_item(u: &amf_store::UserRecord) -> Value {
     };
     json!({
         "id": u.username,
+        "username": u.username,
         "email": email,
         "role": u.role,
         "created_at": if u.created_at != 0 { Value::String(amf_store::iso_from_ts(u.created_at as f64)) } else { Value::Null },
         "last_login": Value::Null,
         "tenant_id": u.tenant_id,
+        "is_active": is_active,
+        "byrag_sync_enabled": byrag_sync_enabled,
     })
 }
 
@@ -2781,15 +2812,16 @@ pub async fn list_admin_users(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let users: Vec<Value> = state
-        .auth
-        .list_users()
-        .await
-        .unwrap_or_default()
+    let all_users = state.auth.list_users().await.unwrap_or_default();
+    let sync_enabled = amf_memory_core::byrag_user_sync::ByragUserSyncConfig::from_env().enabled;
+    let mut users: Vec<Value> = Vec::new();
+    for u in all_users
         .iter()
         .filter(|u| u.tenant_id == id.tenant_id || is_platform_admin(&id))
-        .map(admin_user_item)
-        .collect();
+    {
+        let active = state.auth.is_user_active(&u.username).await.unwrap_or(true);
+        users.push(admin_user_item_with_active(u, active, sync_enabled));
+    }
     let total = users.len();
     Json(json!({"users": users, "total": total})).into_response()
 }
