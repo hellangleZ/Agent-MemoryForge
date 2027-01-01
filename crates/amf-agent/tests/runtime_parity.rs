@@ -134,6 +134,22 @@ fn clean_runtime_env() -> EnvGuard {
     ])
 }
 
+async fn seed_active_step_mode(rt: &AgentRuntime, conv_id: &str, user_id: &str, state: &serde_json::Map<String, Value>) {
+    let store_conv_id = format!("t1:ws1:{user_id}:{conv_id}");
+    let mut meta = serde_json::Map::new();
+    meta.insert(amf_agent::wm::ACTIVE_STEP_MODE_META_KEY.into(), Value::Object(state.clone()));
+    let msgs = vec![
+        serde_json::json!({"role": "user", "content": "start plan"}),
+        serde_json::json!({"role": "assistant", "content": "plan ready"}),
+    ];
+    // CompatConversationStore writes to the local fallback store first (then may return
+    // Redis connection error when no local Redis is running — ignored just like turn_loop).
+    let _ = rt
+        .conversation_store
+        .put(&store_conv_id, user_id, &msgs, &meta)
+        .await;
+}
+
 fn build_runtime(
     file_root: &std::path::Path,
     llm: Arc<CapturingLlm>,
@@ -267,7 +283,7 @@ async fn c09_builtin_and_custom_agent_persona_system_prompt_in_chat_messages() {
 }
 
 #[tokio::test]
-async fn c10_active_step_mode_wm_injects_steering_exposes_tool_and_7_day_ttl() {
+async fn c10_active_step_mode_injects_steering_exposes_tool_without_wm_tier() {
     let _lock = ENV_LOCK.lock().await;
     let _env = clean_runtime_env();
     let dir = tempfile_dir();
@@ -282,18 +298,7 @@ async fn c10_active_step_mode_wm_injects_steering_exposes_tool_and_7_day_ttl() {
         &["Prepare notes".into(), "Publish announcement".into()],
         "step_mode",
     );
-    amf_agent::wm::put_wm(
-        backend.as_ref(),
-        "t1",
-        "ws1",
-        "alice",
-        "alice",
-        "user",
-        "conv_step1",
-        &wm_state,
-    )
-    .await
-    .unwrap();
+    seed_active_step_mode(&rt, "conv_step1", "alice", &wm_state).await;
 
     // Read WM back via manage_working_memory to verify stored state roundtrip.
     let mut req = req_for("pm-minimal", "alice", "Continue");
@@ -341,18 +346,7 @@ async fn c10_active_step_mode_wm_injects_steering_exposes_tool_and_7_day_ttl() {
         }
     });
     let (rt2, b2) = build_runtime(&dir2, llm2.clone(), cfg2);
-    amf_agent::wm::put_wm(
-        b2.as_ref(),
-        "t1",
-        "ws1",
-        "alice",
-        "alice",
-        "user",
-        "conv_step2",
-        &wm_state,
-    )
-    .await
-    .unwrap();
+    seed_active_step_mode(&rt2, "conv_step2", "alice", &wm_state).await;
     let mut req2 = req_for("pm-minimal", "alice", "Continue");
     req2.conversation_id = Some("conv_step2".into());
     let _ = rt2.chat(req2, ctx_for("t1", "ws1", "alice")).await;
@@ -364,26 +358,12 @@ async fn c10_active_step_mode_wm_injects_steering_exposes_tool_and_7_day_ttl() {
         .collect();
     assert!(!tool_names2.contains(&"manage_working_memory"));
 
-    // TTL on WM write: inspect underlying stored entry metadata via backend file.
-    let md_dir = dir.join("t1__ws_default");
-    let _ = md_dir;
-    let wm_files = find_files(&dir, ".md");
-    let wm_files: Vec<_> = wm_files
+    // Step-mode state lives in conversation metadata, NEVER in a `wm/` memory tier file.
+    let wm_files: Vec<_> = find_files(&dir, ".md")
         .into_iter()
-        .filter(|p| {
-            p.to_string_lossy().contains("wm/")
-                && p.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("conv_step1")
-        })
+        .filter(|p| p.to_string_lossy().contains("/wm/") || p.to_string_lossy().contains("wm/"))
         .collect();
-    assert!(!wm_files.is_empty(), "wm markdown file not found");
-    let content = std::fs::read_to_string(&wm_files[0]).unwrap();
-    assert!(
-        content.contains("\"ttl_s\":604800") || content.contains("\"ttl_s\": 604800"),
-        "wm markdown ttl_s missing: {content}"
-    );
+    assert!(wm_files.is_empty(), "wm memory tier files must never be written: {wm_files:?}");
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&dir2).ok();
 }
@@ -404,7 +384,7 @@ async fn c16_chat_stm_and_preference_policy_flags_honored() {
         target: None, conversation_id: Some("conv_test_1".into()), task_id: None, user_id: Some("alice".into()),
         key: None, value: None, subject: None, relation: None, obj: None, state: None, ttl_s: None,
         actor_user_id: Some("alice".into()), actor_role: Some("user".into()),
-    }).await.unwrap();
+            ..Default::default()}).await.unwrap();
 
     let mut req0 = req_for("pm-minimal", "alice", "Continue project");
     req0.stm_max_summaries = 0;
@@ -840,7 +820,7 @@ async fn c11_context_planner_enabled_applies_plan_to_chat_context() {
             ttl_s: None,
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
-        })
+            ..Default::default()})
         .await
         .unwrap();
 

@@ -6,7 +6,7 @@
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
-pub const PLANNER_SYSTEM_PROMPT: &str = "You are a context planning module for a long-running agent.\n\nGoal: decide what memories to retrieve and how to assemble a compact context.\n\nReturn STRICT JSON only (no markdown, no code fences) with schema:\n{\n  \"include\": {\n    \"wm\": true,\n    \"preferences\": {\"enabled\": true, \"keys\": [\"...\"]},\n    \"stm\": {\"enabled\": true, \"last_k\": 15},\n    \"semantic\": {\"enabled\": true, \"top_k\": 5}\n  },\n  \"notes\": \"short rationale\"\n}\n\nRules:\n- Prefer fewer items; avoid token bloat.\n- Use the provided defaults unless there is a clear need to change.\n";
+pub const PLANNER_SYSTEM_PROMPT: &str = "You are a context planning module for a long-running agent.\n\nGoal: decide what memories to retrieve and how to assemble a compact context.\n\nReturn STRICT JSON only (no markdown, no code fences) with schema:\n{\n  \"include\": {\n    \"preferences\": {\"enabled\": true, \"keys\": [\"...\"]},\n    \"stm\": {\"enabled\": true, \"last_k\": 15},\n    \"semantic\": {\"enabled\": true, \"top_k\": 5}\n  },\n  \"notes\": \"short rationale\"\n}\n\nRules:\n- Prefer fewer items; avoid token bloat.\n- Use the provided defaults unless there is a clear need to change.\n";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextPlannerSettings {
@@ -129,6 +129,9 @@ impl ContextPlannerSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatContextPlan {
+    /// Legacy accepted-but-ignored flag. There is no `wm` memory tier; planner
+    /// output containing `"wm"` is ignored and this field is always `false`
+    /// after planning.
     pub include_wm: bool,
     pub preference_keys: Vec<String>,
     pub stm_last_k: i64,
@@ -190,10 +193,8 @@ pub fn parse_plan(raw_text: &str, defaults: &ChatContextPlan) -> ChatContextPlan
         return defaults.clone();
     };
 
-    let wm = match include.get("wm") {
-        Some(v) => py_truthy(v),
-        None => defaults.include_wm,
-    };
+    // Legacy `"wm"` key in planner JSON is ignored: working memory is not a
+    // memory tier (step-mode state lives in conversation metadata).
 
     let pref = include.get("preferences");
     let mut include_preferences = defaults.include_preferences;
@@ -257,7 +258,7 @@ pub fn parse_plan(raw_text: &str, defaults: &ChatContextPlan) -> ChatContextPlan
     };
 
     ChatContextPlan {
-        include_wm: wm,
+        include_wm: false,
         preference_keys,
         stm_last_k,
         semantic_top_k,
@@ -428,7 +429,6 @@ impl LlmContextPlanner {
         let payload = json!({
             "user_query": user_query,
             "defaults": {
-                "wm": defaults.include_wm,
                 "include_preferences": defaults.include_preferences,
                 "preference_keys": defaults.preference_keys,
                 "stm_last_k": defaults.stm_last_k,
@@ -634,7 +634,7 @@ mod tests {
 
     fn defaults() -> ChatContextPlan {
         ChatContextPlan {
-            include_wm: true,
+            include_wm: false,
             preference_keys: vec!["a".into()],
             stm_last_k: 15,
             semantic_top_k: 5,
@@ -645,7 +645,7 @@ mod tests {
 
     #[test]
     fn context_planner_parse_accepts_strict_json() {
-        let raw = "{\"include\":{\"wm\":false,\"preferences\":{\"enabled\":true,\"keys\":[\"x\",\"y\"]},\"stm\":{\"enabled\":true,\"last_k\":7},\"semantic\":{\"enabled\":true,\"top_k\":3}},\"notes\":\"ok\"}";
+        let raw = "{\"include\":{\"preferences\":{\"enabled\":true,\"keys\":[\"x\",\"y\"]},\"stm\":{\"enabled\":true,\"last_k\":7},\"semantic\":{\"enabled\":true,\"top_k\":3}},\"notes\":\"ok\"}";
         let out = parse_plan(raw, &defaults());
         assert!(!out.include_wm);
         assert!(out.include_preferences);
@@ -727,11 +727,13 @@ mod tests {
             out.include_preferences,
             "0 is not False in Python `is False` check"
         );
-        // Truthy non-bool wm values
-        let out2 = parse_plan(r#"{"include":{"wm":"yes"}}"#, &d);
-        assert!(out2.include_wm);
-        let out3 = parse_plan(r#"{"include":{"wm":0}}"#, &d);
+        // Legacy `wm` key in planner JSON is ignored (never enables a memory lane).
+        let out2 = parse_plan(r#"{"include":{"wm":true,"semantic":{"top_k":2}}}"#, &d);
+        assert!(!out2.include_wm);
+        assert_eq!(out2.semantic_top_k, 2);
+        let out3 = parse_plan(r#"{"include":{"wm":"yes"}}"#, &d);
         assert!(!out3.include_wm);
+        assert!(!PLANNER_SYSTEM_PROMPT.contains("\"wm\""));
     }
 
     #[test]
@@ -803,7 +805,7 @@ mod tests {
                             hits.fetch_add(1, Ordering::SeqCst);
                             bodies.lock().unwrap().push(body);
                             Json(json!({
-                                "choices": [{"message": {"content": "{\"include\":{\"wm\":false,\"stm\":{\"enabled\":false}},\"notes\":\"mock\"}"}}]
+                                "choices": [{"message": {"content": "{\"include\":{\"stm\":{\"enabled\":false}},\"notes\":\"mock\"}"}}]
                             }))
                         }
                     }
@@ -945,7 +947,7 @@ mod tests {
                         seen.lock()
                             .unwrap()
                             .push((uri.to_string(), api_key, body));
-                        Json(json!({"choices": [{"message": {"content": "{\"include\":{\"wm\":false}}"}}]}))
+                        Json(json!({"choices": [{"message": {"content": "{\"include\":{\"semantic\":{\"enabled\":true}}}"}}]}))
                     }
                 }
             })

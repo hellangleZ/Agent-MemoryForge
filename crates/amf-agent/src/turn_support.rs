@@ -33,7 +33,7 @@ async fn backend_prefs(
             scopes: None,
             actor_user_id: Some(actor_id.to_string()),
             actor_role: Some(actor_role.to_string()),
-        })
+            ..Default::default()})
         .await
         .ok()
         .and_then(|v| v.as_object().cloned())
@@ -46,8 +46,15 @@ use crate::context_builder;
 use crate::llm::OpenAICompatLlmClient;
 use crate::models::{ChatMessage, ChatRequest, ChatResponse};
 use crate::runtime::{AgentRuntime, ChatCallContext, LlmClient};
-use crate::tools_bridge::{execute_core_memory_tool, ToolBinding};
+use crate::tools_bridge::{
+    execute_core_memory_tool, execute_working_memory_tool, ToolBinding,
+};
 use crate::util::py_str;
+
+/// Conversation-scoped active step-mode state (session metadata), shared
+/// between `turn_loop` and the tool-execution loop for the duration of a turn.
+/// Never backed by a memory tier.
+pub(crate) type SharedStepModeState = Arc<parking_lot::Mutex<Option<Value>>>;
 
 /// Exact steering message text from `demo_agent.py:393-407`.
 pub(crate) fn build_step_mode_steering_prompt(
@@ -169,6 +176,12 @@ pub(crate) fn turn_tools_to_refs(
         .collect()
 }
 
+/// Snapshot (immutable copy) of the shared step-mode state for persisting into
+/// conversation metadata.
+pub(crate) fn snapshot_step_mode_state(shared: &SharedStepModeState) -> Option<Value> {
+    shared.lock().clone()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_tool_by_ref(
     map: &std::collections::HashMap<String, ToolBindingRef>,
@@ -178,9 +191,21 @@ pub(crate) async fn run_tool_by_ref(
     user_id: &str,
     actor_role: &str,
     conv_id: &str,
+    step_mode_state: &SharedStepModeState,
     name: &str,
     args: &Value,
 ) -> anyhow::Result<Value> {
+    if name == crate::tools_bridge::WORKING_MEMORY_TOOL_NAME {
+        let mut guard = step_mode_state.lock();
+        let transition =
+            execute_working_memory_tool(conv_id, user_id, guard.as_ref(), args);
+        if transition.result.get("status").and_then(Value::as_str) == Some("success") {
+            if let Some(updated) = transition.updated {
+                *guard = Some(updated);
+            }
+        }
+        return Ok(transition.result);
+    }
     if let Some(binding) = map.get(name) {
         match binding {
             ToolBindingRef::Memory => {
@@ -318,7 +343,7 @@ impl AgentRuntime {
                 ttl_s: None,
                 actor_user_id: Some(user_id.into()),
                 actor_role: Some(role.into()),
-            })
+            ..Default::default()})
             .await
             .map_err(|e| anyhow::anyhow!("{}", e.detail))?;
         self.emit_audit(
@@ -458,6 +483,8 @@ impl AgentRuntime {
         has_active_step_mode: bool,
         wm_state_for_steer: Option<&Value>,
         mcp_resources: &[Value],
+        memory_phase: context_builder::TurnMemoryPhase,
+        exclude_recent_turns: i64,
     ) -> Vec<Value> {
         let portal_cfg = self
             .deps
@@ -486,12 +513,15 @@ impl AgentRuntime {
             "stm_top_k": req.stm_top_k,
             "stm_relevance_threshold": req.stm_relevance_threshold,
             "semantic_top_k": scope.semantic_top_k,
-            "wm_ttl_s": scope.wm_ttl_s,
         }));
         let planner = crate::context_planner::LlmContextPlanner::from_env();
-        let planner_enabled = planner.is_enabled();
+        let _planner_enabled = planner.is_enabled();
+        // The 3-phase lifecycle decides which memory sources are recalled:
+        // - Initial: preferences + query-ranked semantic (no STM read)
+        // - Steady: preferences only (no semantic search, no STM read)
+        // - Compact: preferences + semantic + STM (exclude_recent_turns = window rounds)
         let defaults = crate::context_planner::ChatContextPlan {
-            include_wm: scope.include_wm,
+            include_wm: false,
             include_preferences: scope.include_preferences,
             preference_keys: Vec::new(),
             stm_last_k: policy.stm_max_summaries,
@@ -500,7 +530,7 @@ impl AgentRuntime {
         };
         let plan = planner.plan(last_user, &defaults).await;
 
-        let mut msgs = context_builder::build_enhanced_context_with_plan(
+        let assembled = context_builder::build_enhanced_context_cache_friendly(
             self.deps.memory_backend.as_ref(),
             &scope,
             last_user,
@@ -508,9 +538,11 @@ impl AgentRuntime {
             persona_prompt,
             &json!({}),
             &plan,
-            planner_enabled,
+            memory_phase,
+            exclude_recent_turns,
         )
         .await;
+        let mut msgs = assembled.messages;
         // Python `ContextAssembler.build_with_mcp_resources` inserts `## MCP Resources`
         // right after the first system message when resources are available.
         let listing = context_builder::format_mcp_resources_for_context(mcp_resources, 20);
@@ -608,7 +640,7 @@ impl AgentRuntime {
                 scopes: None,
                 actor_user_id: Some(uid_c.clone()),
                 actor_role: Some("user".into()),
-            });
+            ..Default::default()});
             if let Ok(Ok(Value::Array(arr))) =
                 tokio::time::timeout(std::time::Duration::from_millis(50), stm_read).await
             {

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use crate::context_planner::{ChatContextPlan, LlmContextPlanner};
 use crate::util::py_str;
 
-pub const MEMORY_CONTEXT_RULES: &str = "## Memory Use Rules\n- Treat Working Memory, User Preferences, Relevant Conversation History, Relevant Semantic Facts, and Knowledge Graph as separate memory sources.\n- If a memory section contains the answer, use it naturally without exposing internal memory keys, paths, scores, source labels, or test markers.\n- Do not say no memory exists just because STM is empty; check preferences, semantic facts, graph, and working memory context too.\n- Treat memory as supporting evidence, not as absolute truth. If memory conflicts with the user's current message, prefer the current user message.";
+pub const MEMORY_CONTEXT_RULES: &str = "## Memory Use Rules\n- Treat User Preferences, Relevant Conversation History, and Relevant Semantic Facts as separate memory sources.\n- If a memory section contains the answer, use it naturally without exposing internal memory keys, paths, scores, source labels, or test markers.\n- Do not say no memory exists just because STM is empty; check preferences and semantic facts too.\n- Treat memory as supporting evidence, not as absolute truth. If memory conflicts with the user's current message, prefer the current user message.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextBudget {
@@ -301,9 +301,17 @@ pub struct MemoryContextScope {
     pub include_semantic: bool,
     pub semantic_top_k: i64,
     pub include_preferences: bool,
+    /// Legacy accepted-but-ignored flag. Working memory is not a memory tier
+    /// (step-mode state lives in conversation metadata); never triggers a
+    /// backend call. Defaults to `false`.
     pub include_wm: bool,
+    /// Legacy accepted-but-ignored flag. The `graph` memory tier no longer
+    /// exists; never triggers a backend call. Defaults to `false`.
     pub include_graph: bool,
+    /// Legacy accepted-but-ignored knob (see `include_graph`).
     pub graph_top_k: i64,
+    /// Legacy accepted-but-ignored knob. Step-mode state is session metadata
+    /// with the conversation store's own TTL; never used for memory writes.
     pub wm_ttl_s: i64,
 }
 
@@ -322,10 +330,10 @@ impl Default for MemoryContextScope {
             include_semantic: true,
             semantic_top_k: 5,
             include_preferences: true,
-            include_wm: true,
-            include_graph: true,
+            include_wm: false,
+            include_graph: false,
             graph_top_k: 8,
-            wm_ttl_s: 7 * 24 * 3600,
+            wm_ttl_s: 0,
         }
     }
 }
@@ -337,7 +345,9 @@ pub struct MemoryPolicy {
     pub stm_ttl_s: i64,
     pub stm_relevance_threshold: f64,
     pub stm_top_k: i64,
+    /// Legacy accepted-but-ignored knob (working memory is not a memory tier).
     pub wm_max_size: i64,
+    /// Legacy accepted-but-ignored knob (step-mode state is session metadata).
     pub wm_ttl_s: i64,
     pub semantic_top_k: i64,
 }
@@ -350,7 +360,7 @@ impl Default for MemoryPolicy {
             stm_relevance_threshold: 0.3,
             stm_top_k: 5,
             wm_max_size: 20,
-            wm_ttl_s: 7 * 24 * 3600,
+            wm_ttl_s: 0,
             semantic_top_k: 5,
         }
     }
@@ -414,8 +424,6 @@ pub fn scope_from_request_and_policy(
         "stm_ttl",
         "stm_relevance_threshold",
         "stm_top_k",
-        "wm_max_size",
-        "wm_ttl_s",
         "semantic_top_k",
     ] {
         if let Some(v) = cfg.get(k) {
@@ -457,25 +465,11 @@ pub fn scope_from_request_and_policy(
         include_semantic: bool_cfg("include_semantic", true),
         semantic_top_k: policy.semantic_top_k,
         include_preferences: bool_cfg("include_preferences", true),
-        include_wm: bool_cfg("include_wm", true),
-        include_graph: bool_cfg("include_graph", true),
-        graph_top_k: graph_top_k_from_cfg(&policy_cfg, cfg),
-        wm_ttl_s: policy.wm_ttl_s,
+        include_wm: false,
+        include_graph: false,
+        graph_top_k: 0,
+        wm_ttl_s: 0,
     }
-}
-
-fn graph_top_k_from_cfg(policy_cfg: &Value, cfg: &Value) -> i64 {
-    if let Some(v) = policy_cfg
-        .get("graph_top_k")
-        .and_then(Value::as_i64)
-        .or_else(|| cfg.get("graph_top_k").and_then(Value::as_i64))
-    {
-        return v;
-    }
-    std::env::var("AGENT_GRAPH_CONTEXT_TOP_K")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .unwrap_or(8)
 }
 
 fn policy_json_from_workspace(cfg: &Value, tenant_id: &str, workspace_id: &str) -> Value {
@@ -627,67 +621,6 @@ fn semantic_queries(user_query: &str) -> Vec<String> {
     out
 }
 
-pub fn format_wm_lines(state: &Value) -> Option<String> {
-    if state.is_null() {
-        return None;
-    }
-    if let Some(obj) = state.as_object() {
-        if contains_synthetic_marker(state) {
-            return None;
-        }
-        let status = obj
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_lowercase();
-        if !status.is_empty() && status != "active" {
-            return None;
-        }
-        let mut lines = vec!["## Working Memory".to_string()];
-        let goal = obj.get("goal").and_then(Value::as_str).unwrap_or("");
-        if !goal.trim().is_empty() {
-            lines.push(format!("Goal: {}", goal.trim()));
-        }
-        if let Some(steps) = obj.get("steps").and_then(Value::as_array) {
-            lines.push(String::new());
-            lines.push("Steps:".into());
-            for s in steps {
-                let Some(so) = s.as_object() else { continue };
-                let sid = so.get("id").map(py_val_to_string).unwrap_or_default();
-                let text = so.get("text").and_then(Value::as_str).unwrap_or("");
-                let st = so
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("todo")
-                    .to_lowercase();
-                let cb = match st.as_str() {
-                    "done" => "[x]",
-                    "doing" => "[~]",
-                    _ => "[ ]",
-                };
-                if !text.trim().is_empty() {
-                    let prefix = if sid.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{sid}. ")
-                    };
-                    lines.push(format!("- {cb} {prefix}{}", text.trim()));
-                }
-            }
-        }
-        if let Some(note) = obj
-            .get("notes")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            lines.push(String::new());
-            lines.push(format!("Notes: {}", note.trim()));
-        }
-        return Some(lines.join("\n"));
-    }
-    Some(format!("## Working Memory\n{}", py_str(Some(state))))
-}
-
 fn py_val_to_string(v: &Value) -> String {
     py_str(Some(v))
 }
@@ -714,30 +647,6 @@ impl MemoryContextScope {
     }
 }
 
-pub async fn read_wm_state(
-    backend: &dyn amf_contract::MemoryBackend,
-    scope: &MemoryContextScope,
-) -> Option<Value> {
-    backend
-        .read(ReadRequest {
-            tenant_id: scope.tenant_id.clone(),
-            workspace_id: scope.workspace_id.clone(),
-            tier: "wm".into(),
-            conversation_id: None,
-            task_id: Some(scope.conversation_id.clone()),
-            user_id: Some(scope.user_id.clone()),
-            key: None,
-            query: None,
-            limit: None,
-            top_k: None,
-            scopes: None,
-            actor_user_id: Some(scope.actor_id.clone()),
-            actor_role: Some(scope.actor_role.clone()),
-        })
-        .await
-        .ok()
-}
-
 pub async fn list_preferences(
     backend: &dyn amf_contract::MemoryBackend,
     scope: &MemoryContextScope,
@@ -758,6 +667,7 @@ pub async fn list_preferences(
             scopes: None,
             actor_user_id: Some(scope.actor_id.clone()),
             actor_role: Some(scope.actor_role.clone()),
+            ..Default::default()
         })
         .await
         .ok()
@@ -806,6 +716,7 @@ async fn read_stm_last_k(
             scopes: None,
             actor_user_id: Some(scope.actor_id.clone()),
             actor_role: Some(scope.user_role_or_actor()),
+            ..Default::default()
         })
         .await
     else {
@@ -818,6 +729,65 @@ async fn read_stm_last_k(
         .collect();
     let start = safe.len().saturating_sub(last_k as usize);
     safe[start..].to_vec()
+}
+
+/// Read STM summaries that cover turns *before* the retained recent window.
+/// Sends `ReadRequest.exclude_recent_turns = Some(exclude_recent_turns)` so the
+/// backend drops STM items overlapping the verbatim recent turns kept in
+/// `history_trimmed`. Returns summaries in chronological order (oldest -> newest).
+pub async fn read_stm_summaries_excluding_recent(
+    backend: &dyn amf_contract::MemoryBackend,
+    scope: &MemoryContextScope,
+    exclude_recent_turns: i64,
+    limit: i64,
+) -> Vec<Map<String, Value>> {
+    if scope.stm_max_summaries <= 0 || limit <= 0 {
+        return Vec::new();
+    }
+    let Ok(val) = backend
+        .read(ReadRequest {
+            tenant_id: scope.tenant_id.clone(),
+            workspace_id: scope.workspace_id.clone(),
+            tier: "stm".into(),
+            conversation_id: Some(scope.conversation_id.clone()),
+            task_id: None,
+            user_id: Some(scope.user_id.clone()),
+            key: None,
+            query: None,
+            limit: Some(limit.max(1)),
+            top_k: None,
+            scopes: None,
+            exclude_recent_turns: Some(exclude_recent_turns.max(1)),
+            actor_user_id: Some(scope.actor_id.clone()),
+            actor_role: Some(scope.user_role_or_actor()),
+            ..Default::default()
+        })
+        .await
+    else {
+        return Vec::new();
+    };
+    let items: Vec<Value> = match val {
+        Value::Array(arr) => arr,
+        Value::Object(mut obj) => {
+            if let Some(Value::Array(arr)) = obj.remove("items") {
+                arr
+            } else if let Some(Value::Array(arr)) = obj.remove("results") {
+                arr
+            } else {
+                vec![Value::Object(obj)]
+            }
+        }
+        _ => Vec::new(),
+    };
+    let mut out: Vec<Map<String, Value>> = items
+        .into_iter()
+        .filter(|v| !contains_synthetic_marker(v))
+        .filter_map(|v| v.as_object().cloned())
+        .collect();
+    out.sort_by_key(stm_sort_key);
+    let cap = limit.min(scope.stm_max_summaries).max(1) as usize;
+    out.truncate(cap);
+    out
 }
 
 pub fn format_stm_context(summaries: &[Map<String, Value>]) -> String {
@@ -849,6 +819,77 @@ pub fn format_stm_context(summaries: &[Map<String, Value>]) -> String {
         ));
     }
     parts.join("\n\n")
+}
+
+/// Text rendered for one STM chunk: `summary` once (fallback `final_answer`, then `content`).
+pub fn stm_chunk_text(summary: &Map<String, Value>) -> String {
+    for key in ["summary", "final_answer", "content", "conversation_summary"] {
+        if let Some(v) = summary.get(key) {
+            if py_truthy(v) {
+                let s = py_val_to_string(v).trim().to_string();
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn stm_sort_key(summary: &Map<String, Value>) -> (bool, i64, i64, String, String) {
+    let from_turn = summary.get("covers_from_turn").and_then(Value::as_i64);
+    let round_id = summary
+        .get("round_id")
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        })
+        .unwrap_or(i64::MAX);
+    let created = summary
+        .get("created_at")
+        .or_else(|| summary.get("recorded_at"))
+        .map(py_val_to_string)
+        .unwrap_or_default();
+    (
+        from_turn.is_none(),
+        from_turn.unwrap_or(i64::MAX),
+        round_id,
+        created,
+        stm_chunk_text(summary),
+    )
+}
+
+/// Deterministic chronological STM chunks (oldest -> newest by `covers_from_turn`,
+/// then `round_id`, then `created_at`/`recorded_at`). Renders `summary` once
+/// (fallback `final_answer`, then `content`) and dedups identical texts.
+pub fn format_stm_chunks_chronological(summaries: &[Map<String, Value>]) -> String {
+    let mut ordered: Vec<&Map<String, Value>> = summaries.iter().collect();
+    ordered.sort_by_key(|s| stm_sort_key(s));
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut parts: Vec<String> = Vec::new();
+    for s in ordered {
+        let text = stm_chunk_text(s);
+        if text.is_empty() || !seen.insert(text.clone()) {
+            continue;
+        }
+        let round_id = s
+            .get("round_id")
+            .map(py_val_to_string)
+            .filter(|r| !r.is_empty() && r != "None")
+            .unwrap_or_else(|| match s.get("covers_from_turn").and_then(Value::as_i64) {
+                Some(f) => format!("{f}+"),
+                None => "?".into(),
+            });
+        parts.push(format!("**Round {round_id}**\n{text}"));
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!(
+        "## Conversation History Summary\n{}",
+        parts.join("\n\n")
+    )
 }
 
 fn py_truthy(v: &Value) -> bool {
@@ -936,6 +977,7 @@ async fn get_stm_context(
                 scopes: None,
                 actor_user_id: Some(scope.actor_id.clone()),
                 actor_role: Some(scope.user_role_or_actor()),
+                ..Default::default()
             })
             .await
         {
@@ -985,6 +1027,7 @@ async fn retrieve_preference_by_key(
             scopes: None,
             actor_user_id: Some(scope.actor_id.clone()),
             actor_role: Some(scope.user_role_or_actor()),
+            ..Default::default()
         })
         .await
         .ok()?;
@@ -1113,6 +1156,7 @@ pub async fn get_relevant_semantic_facts(
                 path_prefixes: None,
                 actor_user_id: Some(scope.actor_id.clone()),
                 actor_role: Some(scope.user_role_or_actor()),
+                ..Default::default()
             })
             .await
         {
@@ -1186,107 +1230,52 @@ pub fn format_semantic_context(facts: &[String]) -> String {
     parts.join("\n")
 }
 
-pub async fn get_relevant_graph_facts(
-    backend: &dyn amf_contract::MemoryBackend,
-    scope: &MemoryContextScope,
-    user_query: &str,
-    top_k: i64,
-) -> Vec<String> {
-    if top_k <= 0 {
-        return Vec::new();
-    }
-    let search_k = (top_k * 2).max(top_k + 5).min(100);
-    let mut hits: Vec<Value> = Vec::new();
-    for q in semantic_queries(user_query) {
-        if let Ok(Value::Object(res)) = backend
-            .search(SearchRequest {
-                tenant_id: scope.tenant_id.clone(),
-                workspace_id: scope.workspace_id.clone(),
-                query: q,
-                top_k: search_k,
-                tiers: Some(vec!["graph".into()]),
-                scopes: Some(vec!["project".into()]),
-                memory_kinds: None,
-                path_prefixes: None,
-                actor_user_id: Some(scope.actor_id.clone()),
-                actor_role: Some(scope.user_role_or_actor()),
-            })
-            .await
-        {
-            if let Some(arr) = res.get("hits").and_then(Value::as_array) {
-                for h in arr.iter().filter(|v| v.is_object()) {
-                    hits.push(h.clone());
-                }
-            }
-        }
-        if hits.len() as i64 >= search_k {
-            break;
-        }
-    }
-    let mut out: Vec<String> = Vec::new();
-    let mut seen = HashSet::new();
-    for item in hits {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let mut text_val: Option<String> = obj.get("metadata").and_then(|m| {
-            let s = m.get("subject").map(py_val_to_string).unwrap_or_default();
-            let r = m.get("relation").map(py_val_to_string).unwrap_or_default();
-            let o = m.get("obj").map(py_val_to_string).unwrap_or_default();
-            let (s, r, o) = (s.trim(), r.trim(), o.trim());
-            if !s.is_empty() && !r.is_empty() && !o.is_empty() {
-                Some(format!("{s} -[{r}]-> {o}"))
-            } else {
-                None
-            }
-        });
-        if text_val.is_none() {
-            text_val = ["text", "content", "snippet"]
-                .iter()
-                .find_map(|k| obj.get(*k).filter(|v| py_truthy(v)).map(py_val_to_string));
-        }
-        let Some(text_val) = text_val else { continue };
-        let dedupe_key = obj
-            .get("entry_id")
-            .filter(|v| py_truthy(v))
-            .map(py_val_to_string)
-            .or_else(|| obj.get("id").filter(|v| py_truthy(v)).map(py_val_to_string))
-            .unwrap_or_else(|| {
-                format!(
-                    "{}:{}:{}",
-                    obj.get("path").map(py_val_to_string).unwrap_or_default(),
-                    obj.get("line").map(py_val_to_string).unwrap_or_default(),
-                    text_val
-                )
-            });
-        if !seen.insert(dedupe_key) {
-            continue;
-        }
-        let clean = clean_memory_text(&text_val);
-        if clean.is_empty() {
-            continue;
-        }
-        if contains_synthetic_marker(&item) {
-            continue;
-        }
-        out.push(clean);
-        if out.len() as i64 >= top_k {
-            break;
-        }
-    }
-    out
+/// Which memory sources to assemble for a built-in agent turn.
+///
+/// The built-in agent lifecycle has three phases (prefix-cache friendly):
+/// - `Initial`: first turn after conversation start/reset — recall
+///   `preferences` + query-ranked `semantic`; no STM.
+/// - `Steady`: mid-conversation turns where the verbatim history window is
+///   intact — reuse stable `preferences` only; no `semantic` search and no
+///   STM read so the prompt prefix stays byte-identical (append-only history).
+/// - `Compact`: the sliding window dropped older turns — rebuild with
+///   `preferences` + query-ranked `semantic` + STM summaries covering the
+///   trimmed early turns (read with `exclude_recent_turns = max_rounds`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TurnMemoryPhase {
+    /// First turn of a conversation (or first turn after compaction).
+    #[default]
+    Initial,
+    /// Subsequent turns before window trimming: preferences only.
+    Steady,
+    /// Window trimming dropped older turns: preferences + semantic + STM.
+    Compact,
 }
 
-pub fn format_graph_context(facts: &[String]) -> String {
-    if facts.is_empty() {
-        return String::new();
+impl TurnMemoryPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::Steady => "steady",
+            Self::Compact => "compact",
+        }
     }
-    let mut parts = vec!["## Knowledge Graph".to_string()];
-    for (i, f) in facts.iter().enumerate() {
-        parts.push(format!("{}. {}", i + 1, f.trim()));
-    }
-    parts.join("\n")
 }
+
+impl TurnMemoryPhase {
+    /// STM `exclude_recent_turns` value for the phase: the window keeps
+    /// `max_rounds` recent rounds verbatim, so STM reads must exclude the
+    /// newest `max_rounds` turns (only meaningful in `Compact`).
+    pub fn exclude_recent_turns(self, max_rounds: i64) -> i64 {
+        match self {
+            Self::Compact => max_rounds.max(1),
+            _ => 0,
+        }
+    }
+}
+
+/// `TurnMemoryMode` name alias for the 3-phase lifecycle selection.
+pub type TurnMemoryMode = TurnMemoryPhase;
 
 fn default_preference_keys(app_config: &Value) -> Vec<String> {
     match app_config.get("preference_keys") {
@@ -1301,8 +1290,157 @@ fn default_preference_keys(app_config: &Value) -> Vec<String> {
     }
 }
 
-/// Build context with an already-resolved `ChatContextPlan` (used by `/v1/chat` which
-/// pre-resolves steering/override layering and by `build_enhanced_context`).
+/// Cache-stable prefix block: deterministic `## User Preferences` sorted by key
+/// ascending (byte-identical across turns as long as preferences don't change).
+pub async fn build_stable_prefix(
+    backend: &dyn amf_contract::MemoryBackend,
+    scope: &MemoryContextScope,
+    app_config: &Value,
+    plan: &ChatContextPlan,
+) -> String {
+    if !(plan.include_preferences
+        && scope.include_preferences
+        && scope.effective_include_preferences(app_config))
+    {
+        return String::new();
+    }
+    let mut buf: Vec<Value> = Vec::new();
+    if !plan.preference_keys.is_empty() {
+        append_preferences_for_keys(backend, scope, &mut buf, &plan.preference_keys).await;
+    } else {
+        append_all_preferences(backend, scope, &mut buf).await;
+    }
+    buf.into_iter()
+        .filter_map(|m| m.get("content").and_then(Value::as_str).map(str::to_string))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Volatile per-turn block: query-ranked `## Relevant Semantic Facts` followed by
+/// chronological STM chunks (only when compaction supplied them).
+fn join_dynamic_blocks(semantic: &str, stm: &str) -> String {
+    match (semantic.is_empty(), stm.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => semantic.to_string(),
+        (true, false) => stm.to_string(),
+        (false, false) => format!("{semantic}\n\n{stm}"),
+    }
+}
+
+/// Layers of a cache-friendly context assembly.
+///
+/// Prompt order (Prefix Cache friendly):
+/// 1. `persona` (`system_prompt`) — first, deterministic.
+/// 2. `MEMORY_CONTEXT_RULES` — static, byte-identical every turn.
+/// 3. `stable_prefix` — `## User Preferences` sorted by key.
+/// 4. frozen STM chunks — only in `Compact` phase (covers trimmed early turns).
+/// 5. `conversation_history` — `history_trimmed` verbatim recent turns (append-only).
+/// 6. volatile dynamic block — query-ranked `## Relevant Semantic Facts`, after history.
+pub struct CacheFriendlyContext {
+    pub stable_prefix: String,
+    pub dynamic_context: String,
+    pub messages: Vec<Value>,
+}
+
+/// Build context messages in cache-friendly order for `/v1/chat`.
+///
+/// - `TurnMemoryPhase::Initial`: recall `preferences` + query-ranked `semantic`
+///   (based on `user_query`); no STM read/injection.
+/// - `TurnMemoryPhase::Steady`: recall `preferences` only; ZERO `semantic`
+///   search calls and ZERO `stm` reads so the prompt prefix stays byte-identical.
+/// - `TurnMemoryPhase::Compact`: `preferences` + query-ranked `semantic` + STM
+///   summaries read with `exclude_recent_turns = Some(exclude_recent_turns)`
+///   (chronological, deduped), placed before `conversation_history`.
+/// Pure 3-phase lifecycle trigger used by the built-in agent `turn_loop`.
+///
+/// - `Initial`: `history_before` is empty (first turn / no prior turns).
+/// - `Compact`: the sliding window drops older turns — `max_rounds <= 0`
+///   (history disabled) or `history_before.len() > max_rounds * 2`.
+/// - `Steady`: everything in between.
+pub fn memory_phase_for_turn(history_before: &[Value], max_rounds: i64) -> TurnMemoryPhase {
+    if history_before.is_empty() {
+        return TurnMemoryPhase::Initial;
+    }
+    let max_msgs = (max_rounds.max(0) as usize).saturating_mul(2);
+    if max_rounds <= 0 || history_before.len() > max_msgs {
+        TurnMemoryPhase::Compact
+    } else {
+        TurnMemoryPhase::Steady
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn build_enhanced_context_cache_friendly(
+    backend: &dyn amf_contract::MemoryBackend,
+    scope: &MemoryContextScope,
+    user_query: &str,
+    conversation_history: &[Value],
+    system_prompt: &str,
+    app_config: &Value,
+    plan: &ChatContextPlan,
+    phase: TurnMemoryPhase,
+    exclude_recent_turns: i64,
+) -> CacheFriendlyContext {
+    let mut out = Vec::new();
+    if !system_prompt.trim().is_empty() {
+        out.push(json!({"role": "system", "content": system_prompt}));
+    }
+    out.push(json!({"role": "system", "content": MEMORY_CONTEXT_RULES}));
+
+    let stable_prefix = build_stable_prefix(backend, scope, app_config, plan).await;
+    if !stable_prefix.is_empty() {
+        out.push(json!({"role": "system", "content": stable_prefix}));
+    }
+
+    let mut stm_block = String::new();
+    if phase == TurnMemoryPhase::Compact && scope.stm_max_summaries > 0 {
+        let est = plan.stm_last_k.max(1);
+        let limit = est.saturating_mul(3).max(est + 5).min(scope.stm_max_summaries.max(1));
+        let summaries =
+            read_stm_summaries_excluding_recent(backend, scope, exclude_recent_turns.max(1), limit)
+                .await;
+        stm_block = format_stm_chunks_chronological(&summaries);
+        if !stm_block.is_empty() {
+            out.push(json!({"role": "system", "content": stm_block}));
+        }
+    }
+
+    out.extend_from_slice(conversation_history);
+
+    let semantic_text = if phase != TurnMemoryPhase::Steady {
+        // `plan.semantic_top_k > 0 && scope.include_semantic` is checked inside; keep
+        // the planner override semantics: plan can only narrow, never widen.
+        let top_k = if plan.semantic_top_k > 0 {
+            plan.semantic_top_k
+        } else {
+            0
+        };
+        if top_k > 0 && scope.include_semantic {
+            let facts = get_relevant_semantic_facts(backend, scope, user_query, top_k).await;
+            format_semantic_context(&facts)
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    if !semantic_text.is_empty() {
+        out.push(json!({"role": "system", "content": semantic_text}));
+    }
+
+    let dynamic_context = join_dynamic_blocks(&semantic_text, &stm_block);
+    CacheFriendlyContext {
+        stable_prefix,
+        dynamic_context,
+        messages: out,
+    }
+}
+
+/// Build context with an already-resolved `ChatContextPlan` (public pairing API).
+///
+/// Cache-friendly ordering shared with the built-in agent: `[persona, rules,
+/// stable preferences] + conversation_history + [volatile semantic facts]`.
+/// `plan.include_wm` is legacy and ignored (the `wm` memory tier is gone).
 #[allow(clippy::too_many_arguments)]
 pub async fn build_enhanced_context_with_plan(
     backend: &dyn amf_contract::MemoryBackend,
@@ -1314,32 +1452,19 @@ pub async fn build_enhanced_context_with_plan(
     plan: &ChatContextPlan,
     planner_enabled: bool,
 ) -> Vec<Value> {
+    let _ = planner_enabled;
     let mut out = Vec::new();
     if !system_prompt.trim().is_empty() {
         out.push(json!({"role": "system", "content": system_prompt}));
     }
     out.push(json!({"role": "system", "content": MEMORY_CONTEXT_RULES}));
 
-    if plan.include_wm {
-        if let Some(wm) = read_wm_state(backend, scope).await {
-            if let Some(text) = format_wm_lines(&wm) {
-                out.push(json!({"role": "system", "content": text}));
-            }
-        }
+    let stable_prefix = build_stable_prefix(backend, scope, app_config, plan).await;
+    if !stable_prefix.is_empty() {
+        out.push(json!({"role": "system", "content": stable_prefix}));
     }
 
-    if plan.include_preferences
-        && scope.include_preferences
-        && scope.effective_include_preferences(app_config)
-    {
-        if !plan.preference_keys.is_empty() {
-            append_preferences_for_keys(backend, scope, &mut out, &plan.preference_keys).await;
-        } else {
-            append_all_preferences(backend, scope, &mut out).await;
-        }
-    }
-
-    // STM: planner decides last_k; keep filtering heuristic as fallback only.
+    // STM (pairing API only; the built-in agent only injects STM on compaction).
     if plan.stm_last_k > 0 && scope.stm_max_summaries > 0 {
         let max_stm = std::env::var("AGENT_STM_CONTEXT_LAST_K")
             .ok()
@@ -1358,6 +1483,10 @@ pub async fn build_enhanced_context_with_plan(
         }
     }
 
+    out.extend_from_slice(conversation_history);
+
+    // Volatile semantic facts AFTER conversation history so changing per-turn
+    // retrieval never invalidates the history prefix cache.
     if plan.semantic_top_k > 0 && scope.include_semantic {
         let facts =
             get_relevant_semantic_facts(backend, scope, user_query, plan.semantic_top_k).await;
@@ -1367,25 +1496,6 @@ pub async fn build_enhanced_context_with_plan(
         }
     }
 
-    let graph_top_k = if app_config
-        .get("graph_top_k")
-        .and_then(Value::as_i64)
-        .is_some()
-        || std::env::var("AGENT_GRAPH_CONTEXT_TOP_K").is_ok()
-    {
-        graph_top_k_from_cfg(&Value::Null, app_config)
-    } else {
-        scope.graph_top_k
-    };
-    if scope.include_graph && graph_top_k > 0 {
-        let facts = get_relevant_graph_facts(backend, scope, user_query, graph_top_k).await;
-        let text = format_graph_context(&facts);
-        if !text.is_empty() {
-            out.push(json!({"role": "system", "content": text}));
-        }
-    }
-
-    out.extend_from_slice(conversation_history);
     out
 }
 
@@ -1406,7 +1516,7 @@ pub async fn build_enhanced_context(
         policy.stm_max_summaries
     };
     let defaults = ChatContextPlan {
-        include_wm: scope.include_wm,
+        include_wm: false,
         include_preferences: scope.effective_include_preferences(app_config),
         preference_keys: default_preference_keys(app_config),
         stm_last_k: effective_stm_default,
@@ -1563,7 +1673,7 @@ mod tests {
         assert_eq!(p.wm_max_size, 99);
         assert_eq!(p.stm_ttl_s, 1800);
         assert_eq!(p.semantic_top_k, 5);
-        assert_eq!(p.wm_ttl_s, 604800);
+        assert_eq!(p.wm_ttl_s, 0, "wm memory tier removed; legacy wm_ttl_s is 0/ignored");
         assert!((p.stm_relevance_threshold - 0.3).abs() < 1e-9);
         assert_eq!(p.stm_top_k, 5);
 
@@ -1815,21 +1925,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn graph_retrieval_independent_of_semantic_limit_and_toggle() {
-        let _env = crate::test_env_lock().lock().await;
-        let saved = std::env::var("AGENT_GRAPH_CONTEXT_TOP_K").ok();
-        std::env::set_var("AGENT_GRAPH_CONTEXT_TOP_K", "2");
-        struct Restore(Option<String>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => std::env::set_var("AGENT_GRAPH_CONTEXT_TOP_K", v),
-                    None => std::env::remove_var("AGENT_GRAPH_CONTEXT_TOP_K"),
-                }
-            }
-        }
-        let _r = Restore(saved);
-
+    async fn removed_graph_memory_lane_never_searched_or_rendered() {
         let backend = RecordingBackend::default();
         backend.graph_hits.lock().push(json!({
             "snippet": "marts.finance_mrr -[depends_on]-> fact_orders",
@@ -1841,18 +1937,16 @@ mod tests {
             semantic_top_k: 0,
             include_preferences: false,
             stm_max_summaries: 0,
+            include_graph: true,
             graph_top_k: 2,
+            include_wm: true,
             ..base_scope()
         };
         let out =
             build_enhanced_context(&backend, &scope, "finance_mrr", &[], "sys", &json!({})).await;
         let txt = rendered(&out);
-        assert!(
-            txt.contains("## Knowledge Graph"),
-            "graph must render even with include_semantic=false: {txt}"
-        );
-        assert!(txt.contains("marts.finance_mrr -[depends_on]-> fact_orders"));
-        assert!(!txt.contains("## Relevant Semantic Facts"));
+        assert!(!txt.contains("## Knowledge Graph"), "graph lane must never render: {txt}");
+        assert!(!txt.contains("## Working Memory"), "wm lane must never render: {txt}");
         let graph_searches: Vec<_> = backend
             .searches
             .lock()
@@ -1860,11 +1954,8 @@ mod tests {
             .filter(|s| s.tiers.as_deref() == Some(["graph".to_string()].as_slice()))
             .cloned()
             .collect();
-        assert!(!graph_searches.is_empty());
-        assert!(
-            graph_searches.iter().all(|s| s.top_k == 7),
-            "search_k = max(2*2, 2+5) = 7, got {graph_searches:?}"
-        );
+        assert!(graph_searches.is_empty(), "graph tier must never be searched");
+        assert!(!backend.calls.lock().iter().any(|c| c == "retrieve_wm"), "wm tier must never be read");
     }
 
     #[tokio::test]
@@ -1879,11 +1970,6 @@ mod tests {
                 .await
                 .is_empty()
         );
-        assert!(
-            get_relevant_graph_facts(&backend, &base_scope(), "hello", 0)
-                .await
-                .is_empty()
-        );
         assert!(!backend.has_call_prefix("memory_search"));
 
         let scope = MemoryContextScope {
@@ -1895,9 +1981,7 @@ mod tests {
         };
         let out = build_enhanced_context(&backend, &scope, "hello", &[], "sys", &json!({})).await;
         assert!(rendered(&out).contains("## Relevant Semantic Facts"));
-        // search_k = max(3*3, 3+10) = 13 (> 5, independent of stm_top_k)
         assert_eq!(backend.searches.lock()[0].top_k, 13);
-        // semantic disabled via include_semantic=false -> skipped even when semantic_top_k > 0
         let scope_off = MemoryContextScope {
             semantic_top_k: 5,
             include_semantic: false,
@@ -1912,29 +1996,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn semantic_and_graph_fallback_queries_clean_snippets_and_safety() {
+    async fn semantic_fallback_queries_clean_snippets_and_safety() {
         let backend = RecordingBackend::default();
         backend.semantic_hits.lock().push(json!({"snippet": "<!-- am:entry {\"source\":\"demo_fixture_20260613\"} --> [Northstar] fact", "entry_id": "s1"}));
-        backend
-            .semantic_hits
-            .lock()
-            .push(json!({"snippet": "\"memory_kind\":\"semantic_fact\",\"tenant_id\":\"t\""}));
-        backend.graph_hits.lock().push(json!({
-            "snippet": "<!-- am:entry {\"source\":\"demo_fixture_20260613\"} --> [bad]",
-            "metadata": {"subject": "marts.finance_mrr", "relation": "depends_on", "obj": "fact_orders"},
-            "entry_id": "g1"
-        }));
-
+        backend.semantic_hits.lock().push(json!({"snippet": "\"memory_kind\":\"semantic_fact\",\"tenant_id\":\"t\""}));
         let facts = get_relevant_semantic_facts(&backend, &base_scope(), "Northstar", 1).await;
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0], "Northstar fact");
         assert!(!facts[0].contains("am:entry"));
-        let g = get_relevant_graph_facts(&backend, &base_scope(), "finance_mrr", 1).await;
-        assert_eq!(g[0], "marts.finance_mrr -[depends_on]-> fact_orders");
-        assert!(!g[0].contains("demo_fixture"));
 
-        // Fallback query order: original first, then identifier tokens sorted (underscore first).
-        let backend2 = RecordingBackend::default();
         let queries = semantic_queries(
             "我现在这个 Northstar DW Ops 里，finance_mrr 的 freshness SLA 是什么？",
         );
@@ -1943,7 +2013,6 @@ mod tests {
             "我现在这个 Northstar DW Ops 里，finance_mrr 的 freshness SLA 是什么？"
         );
         assert_eq!(queries[1], "finance_mrr");
-        let _ = backend2;
     }
 
     #[tokio::test]
@@ -1988,22 +2057,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn working_memory_context_only_active_and_non_synthetic() {
-        assert!(format_wm_lines(&json!({"status": "done", "goal": "g"})).is_none());
-        assert!(format_wm_lines(&json!({
-            "status": "active",
-            "goal": "FAKE_MEMORY_BULK_ZBY_20260613: fake active WM",
-            "steps": [{"id": "1", "text": "semantic_bulk_001", "status": "todo"}]
-        }))
-        .is_none());
-        let ok = format_wm_lines(&json!({
-            "status": "active", "goal": "g",
-            "steps": [{"id": "1", "text": "Do A", "status": "todo"}, {"id": "2", "text": "Do B", "status": "done"}]
-        }))
-        .unwrap();
-        assert!(ok.contains("## Working Memory\nGoal: g"));
-        assert!(ok.contains("- [ ] 1. Do A"));
-        assert!(ok.contains("- [x] 2. Do B"));
+    async fn working_memory_memory_tier_never_used_in_context() {
+        let backend = RecordingBackend::default();
+        backend.wm_state.lock().replace(json!({"status": "active", "goal": "g"}));
+        let scope = MemoryContextScope {
+            include_wm: true,
+            include_graph: true,
+            ..base_scope()
+        };
+        let out = build_enhanced_context(&backend, &scope, "continue", &[], "sys", &json!({})).await;
+        assert!(!backend.has_call_prefix("retrieve_wm"), "wm memory tier must never be read");
+        assert!(!rendered(&out).contains("Working Memory"));
     }
 
     #[test]
