@@ -564,12 +564,28 @@ fn normalize_search_hits(
             .unwrap_or_default(),
         _ => Vec::new(),
     };
+    let fallback_tier: Option<&str> = tiers
+        .as_ref()
+        .and_then(|t| if t.len() == 1 { Some(t[0].as_str()) } else { None });
     let mut out = Vec::new();
     for hit in raw_hits {
         if !item_passes_filters(&hit, filters) {
             continue;
         }
-        let Some(normalized) = normalize_search_hit(&hit) else {
+        let mut owned_hit;
+        let hit_ref = if hit.get("tier").and_then(Value::as_str).is_none()
+            && hit.get("metadata").and_then(|m| m.get("tier")).and_then(Value::as_str).is_none()
+            && fallback_tier.is_some()
+        {
+            owned_hit = hit.clone();
+            if let Some(obj) = owned_hit.as_object_mut() {
+                obj.insert("tier".to_string(), json!(fallback_tier.unwrap()));
+            }
+            &owned_hit
+        } else {
+            &hit
+        };
+        let Some(normalized) = normalize_search_hit(hit_ref) else {
             // Non-canonical tiers (`wm`, `graph`, unknown) are dropped.
             continue;
         };
@@ -622,7 +638,7 @@ fn build_write_body(req: &WriteRequest, norm: &NormalizedWrite) -> Value {
             }
         }
     }
-    if let Some(key) = &req.key {
+    if let Some(key) = &norm.key {
         body.insert("key".into(), json!(key));
     }
     if let Some(value) = &req.value {

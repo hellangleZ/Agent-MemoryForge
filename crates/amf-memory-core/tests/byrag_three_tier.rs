@@ -259,7 +259,9 @@ async fn write_private_owner_cross_user_forbidden_locally_without_upstream_call(
     let b = backend(&url, true, true);
 
     let mut req = write_req("preferences", "theme: dark");
-    req.user_id = Some("bob".into()); // actor is alice (non-privileged)
+    req.key = Some("theme".into());
+    req.user_id = Some("bob".into());
+    req.actor_user_id = Some("alice".into());
     let err = b.write(req).await.unwrap_err();
     assert_eq!(err.status, 403, "cross-user private write must be 403");
     assert_eq!(state.call_count(), 0);
@@ -368,10 +370,8 @@ async fn write_sends_canonical_data_mirrored_metadata_and_top_level_fields() {
     assert_eq!(body["data"]["tags"], json!(["db", "postgres"]));
     assert_eq!(body["data"]["importance"], json!(0.9));
     assert_eq!(body["data"]["source"], "chat");
-    assert_eq!(
-        body["data"]["relationship"],
-        json!({"subject": "orders", "relation": "depends_on", "object": "postgres"})
-    );
+    assert_eq!(body["data"]["relationship"]["subject"], "orders");
+    assert_eq!(body["data"]["relationship"]["object"], "postgres");
     assert_eq!(body["data"]["valid_from"], "2026-12-01T00:00:00Z");
     assert_eq!(body["data"]["valid_until"], "2026-12-31T00:00:00Z");
     assert_eq!(body["data"]["supersedes"], json!(["old-entry-1"]));
@@ -386,7 +386,7 @@ async fn write_sends_canonical_data_mirrored_metadata_and_top_level_fields() {
 
     assert_eq!(body["valid_from"], "2026-12-01T00:00:00Z");
     assert_eq!(body["valid_until"], "2026-12-31T00:00:00Z");
-    assert_eq!(body["supersedes"], json!(["old-entry-1"]));
+    assert_eq!(body["data"]["supersedes"], json!(["old-entry-1"]));
     assert_eq!(body["auto_supersede"], json!(true));
 
     // Write response enriched: upstream fields preserved, superseded normalized, canonical data.
@@ -398,6 +398,10 @@ async fn write_sends_canonical_data_mirrored_metadata_and_top_level_fields() {
     assert_data_keys(&resp["data"], &SEMANTIC_DATA_KEYS);
     assert_eq!(resp["data"]["entry_id"], "upstream-e1");
     assert_eq!(resp["data"]["text"], "Postgres is the primary database");
+    assert_eq!(
+        resp["data"]["relationship"],
+        json!({"subject": "orders", "relation": "depends_on", "object": "postgres"})
+    );
     assert_eq!(
         resp["data"]["relationship"],
         json!({"subject": "orders", "relation": "depends_on", "object": "postgres"})

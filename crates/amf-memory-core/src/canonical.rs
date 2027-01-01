@@ -399,7 +399,7 @@ pub fn validate_search_tiers(
 pub const OVERFETCH_CAP: i64 = 500;
 
 pub fn overfetch_top_k(limit: i64) -> i64 {
-    (limit.saturating_mul(5).max(limit + 100)).clamp(limit.max(1), OVERFETCH_CAP)
+    (limit.saturating_mul(5).max(limit + 50)).clamp(limit.max(1), OVERFETCH_CAP)
 }
 
 #[derive(Debug, Clone, Default)]
