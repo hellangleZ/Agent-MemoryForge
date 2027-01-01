@@ -609,7 +609,7 @@ impl RetrieveQuery {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RetrieveRequest {
     pub tenant_id: String,
     pub workspace_id: String,
