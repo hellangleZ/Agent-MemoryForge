@@ -106,8 +106,14 @@ impl ConversationValueFilter {
                 Some(r"(?i)^(好的{1,2}|知道了|收到|明白了?)$"),
                 r"^(好的{1,2}|知道了|收到|明白了?)$",
             ),
-            (Some(r"(?i)^[!！。.，,、？?]{1,5}$"), r"^[!！。.，,、？?]{1,5}$"),
-            (Some(r"(?i)^(再见|拜拜|88|下次见)$"), r"^(再见|拜拜|88|下次见)$"),
+            (
+                Some(r"(?i)^[!！。.，,、？?]{1,5}$"),
+                r"^[!！。.，,、？?]{1,5}$",
+            ),
+            (
+                Some(r"(?i)^(再见|拜拜|88|下次见)$"),
+                r"^(再见|拜拜|88|下次见)$",
+            ),
             (None, r"(天气|吃饭了吗|在吗|忙吗)(?!.*工作)"),
             (Some(r"(?i)^.{1,3}$"), r"^.{1,3}$"),
             (Some(r"(?i)^(谢谢|thank|thx)$"), r"^(谢谢|thank|thx)$"),
@@ -158,10 +164,22 @@ impl ConversationValueFilter {
     fn keyword_scoring_detail(&self, content: &str) -> (i64, f64, String) {
         let lower = content.to_lowercase();
         let categories: [(&str, &[&str]); 4] = [
-            ("preference", &["喜欢", "不喜欢", "偏好", "习惯", "倾向于", "更愿意"]),
-            ("procedural", &["流程", "步骤", "方法", "如何", "怎么", "操作"]),
-            ("semantic", &["概念", "原理", "理论", "分析", "思考", "观点"]),
-            ("temporal", &["会议", "时间", "日期", "安排", "计划", "项目"]),
+            (
+                "preference",
+                &["喜欢", "不喜欢", "偏好", "习惯", "倾向于", "更愿意"],
+            ),
+            (
+                "procedural",
+                &["流程", "步骤", "方法", "如何", "怎么", "操作"],
+            ),
+            (
+                "semantic",
+                &["概念", "原理", "理论", "分析", "思考", "观点"],
+            ),
+            (
+                "temporal",
+                &["会议", "时间", "日期", "安排", "计划", "项目"],
+            ),
         ];
         let mut score = 0.0f64;
         let mut found: Vec<String> = Vec::new();
@@ -287,7 +305,10 @@ impl ConversationValueFilter {
                 .unwrap_or_default();
             let out = FilterResult {
                 memory_level: obj.get("level").and_then(|v| v.as_i64()).unwrap_or(3),
-                confidence: obj.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.7),
+                confidence: obj
+                    .get("confidence")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.7),
                 reasoning: format!("Level2关键词评分: {reasoning}"),
                 processing_time: elapsed,
                 filter_stage: "Level2_KeywordScore".into(),
@@ -311,7 +332,10 @@ impl ConversationValueFilter {
             .unwrap_or_default();
         let out = FilterResult {
             memory_level: obj.get("level").and_then(|v| v.as_i64()).unwrap_or(3),
-            confidence: obj.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.5),
+            confidence: obj
+                .get("confidence")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.5),
             reasoning: format!("Level3LLM分析: {reasoning}"),
             processing_time: elapsed,
             filter_stage: "Level3_LLMAnalysis".into(),
@@ -566,7 +590,11 @@ mod tests {
             assert_eq!(r.confidence, 0.88);
             assert_eq!(r.filter_stage, "Level2_KeywordScore");
             assert_eq!(r.reasoning, format!("Level2关键词评分: L2-{lv}"));
-            assert_eq!(calls.load(Ordering::SeqCst), 1, "must not call LLM a second time");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "must not call LLM a second time"
+            );
             assert_eq!(f.stats_counters()["level2_filtered"], 1);
             assert_eq!(f.stats_counters()["level3_analyzed"], 0);
         }
@@ -585,7 +613,10 @@ mod tests {
         assert_eq!(f.stats_counters()["level2_filtered"], 1);
         assert_eq!(f.stats_counters()["level3_analyzed"], 0);
 
-        let r2 = f.filter_conversation(&item("另一个全新的测试文本内容", 0.0), |_, _| Some(json!({})));
+        let r2 = f.filter_conversation(
+            &item("另一个全新的测试文本内容", 0.0),
+            |_, _| Some(json!({})),
+        );
         assert_eq!(r2.filter_stage, "Level2_KeywordScore");
         assert_eq!(f.stats_counters()["level2_filtered"], 2);
     }
@@ -615,7 +646,10 @@ mod tests {
         assert_eq!(f.level1_quick_filter("THX"), Some(1));
         assert_eq!(f.level1_quick_filter("今天天气不错"), Some(1));
         assert_eq!(f.level1_quick_filter("工作累了，今天天气不错"), Some(1));
-        assert_eq!(f.level1_quick_filter("今天天气不错，我们讨论工作进度"), None);
+        assert_eq!(
+            f.level1_quick_filter("今天天气不错，我们讨论工作进度"),
+            None
+        );
         assert_eq!(f.level1_quick_filter("嗯嗯嗯嗯"), None);
     }
 }

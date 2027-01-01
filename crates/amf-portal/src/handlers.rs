@@ -202,7 +202,11 @@ fn pydantic_bool(v: &Value) -> Option<bool> {
 }
 
 /// Python Pydantic `Optional[int]` lax-mode validation/coercion for `limit` and `top_k`.
-fn coerce_optional_int_field(obj: &Map<String, Value>, field: &str, errors: &mut Vec<Value>) -> Option<i64> {
+fn coerce_optional_int_field(
+    obj: &Map<String, Value>,
+    field: &str,
+    errors: &mut Vec<Value>,
+) -> Option<i64> {
     let v = obj.get(field)?;
     if v.is_null() {
         return None;
@@ -687,8 +691,13 @@ pub async fn token_refresh(
             return unauth("user lookup failed");
         }
     };
-    match issue_token_pair(&state, &current_user.username, &current_user.tenant_id, &rec.family_id)
-        .await
+    match issue_token_pair(
+        &state,
+        &current_user.username,
+        &current_user.tenant_id,
+        &rec.family_id,
+    )
+    .await
     {
         Ok(tokens) => {
             let cookies = cookie_headers(
@@ -836,15 +845,18 @@ static TOOLS_DISCOVERY_CACHE: std::sync::LazyLock<parking_lot::Mutex<ToolCacheMa
     std::sync::LazyLock::new(|| parking_lot::Mutex::new(BTreeMap::new()));
 
 fn tools_cache_ttl_s() -> f64 {
-    ["AGENT_MCP_TOOL_DISCOVERY_CACHE_TTL_S", "PORTAL_TOOLS_DISCOVERY_CACHE_TTL_S"]
-        .into_iter()
-        .find_map(|name| {
-            std::env::var(name)
-                .ok()
-                .and_then(|s| s.trim().parse::<f64>().ok())
-                .filter(|v| v.is_finite())
-        })
-        .unwrap_or(300.0)
+    [
+        "AGENT_MCP_TOOL_DISCOVERY_CACHE_TTL_S",
+        "PORTAL_TOOLS_DISCOVERY_CACHE_TTL_S",
+    ]
+    .into_iter()
+    .find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    })
+    .unwrap_or(300.0)
 }
 
 /// Python `datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()`.
@@ -875,12 +887,7 @@ fn tools_cache_entry(cache_key: &str) -> Option<(Value, Option<String>, Option<S
     let ttl_s = tools_cache_ttl_s();
     let now = amf_store::now_ts_s();
     let stale = ttl_s > 0.0 && cached_at_s > 0.0 && now - cached_at_s > ttl_s;
-    Some((
-        payload,
-        warning,
-        Some(iso_py(cached_at_s)),
-        stale,
-    ))
+    Some((payload, warning, Some(iso_py(cached_at_s)), stale))
 }
 
 fn tools_discovery_meta(cache_key: &str) -> Value {
@@ -1037,7 +1044,9 @@ pub async fn tools_status(
         && state
             .applied_mcp
             .get(&id.tenant_id, &ws)
-            .and_then(|snap| build_workspace_mcp_specs(&snap, &id.tenant_id, &ws, state.is_production).ok())
+            .and_then(|snap| {
+                build_workspace_mcp_specs(&snap, &id.tenant_id, &ws, state.is_production).ok()
+            })
             .map(|specs| !specs.is_empty())
             .unwrap_or(false);
     let workspace_applied = ns_applied || snap_applied;
@@ -2160,7 +2169,10 @@ async fn proxy_memory(
     let body_obj: Map<String, Value> = match &parsed_body {
         None => {
             if kind == "read" {
-                return validation_error_response(vec![err_missing(vec![json!("body")], &Value::Null)]);
+                return validation_error_response(vec![err_missing(
+                    vec![json!("body")],
+                    &Value::Null,
+                )]);
             }
             Map::new()
         }
@@ -2240,11 +2252,7 @@ async fn proxy_memory(
             .cloned()
             .unwrap_or(Value::Null);
         if matches!(tier_lc.as_str(), "preferences" | "stm" | "wm") {
-            let requested_user = user_id_val
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let requested_user = user_id_val.as_str().unwrap_or("").trim().to_string();
             if !requested_user.is_empty() && requested_user != id.sub && id.role != "admin" {
                 return forbidden("preference user scope denied");
             }
@@ -2259,7 +2267,12 @@ async fn proxy_memory(
             payload.insert(f.into(), body_obj.get(f).cloned().unwrap_or(Value::Null));
         }
         for f in ["limit", "top_k"] {
-            payload.insert(f.into(), coerce_optional_int_field(&body_obj, f, &mut Vec::new()).map(Value::from).unwrap_or(Value::Null));
+            payload.insert(
+                f.into(),
+                coerce_optional_int_field(&body_obj, f, &mut Vec::new())
+                    .map(Value::from)
+                    .unwrap_or(Value::Null),
+            );
         }
         let scopes = body_obj
             .get("scopes")
@@ -2271,7 +2284,11 @@ async fn proxy_memory(
         payload.insert("actor_user_id".into(), json!(id.sub));
         payload.insert(
             "actor_role".into(),
-            json!(if id.role.is_empty() { "user" } else { id.role.as_str() }),
+            json!(if id.role.is_empty() {
+                "user"
+            } else {
+                id.role.as_str()
+            }),
         );
     } else {
         payload.insert("tenant_id".into(), json!(id.tenant_id));

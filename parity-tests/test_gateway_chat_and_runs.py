@@ -658,11 +658,10 @@ def test_full_chain_logs_and_stream_with_temp_log_files(server_factory) -> None:
             "FULL_CHAIN_CONTROL_ALLOWED_ACTIONS": "logs,logs_stream",
         }
     )
-    # Original portal_helpers.py:50 _REPO_ROOT is the source checkout root (parents[3] of
-    # portal_helpers.py), NOT process cwd, and portal_helpers.py:148-154 scopes logs_dir to
-    # _REPO_ROOT / "logs" / "full_chain" / "t_<tenant>__ws_<ws>" (full_chain_manager.py:123-132).
-    # Write the fixture log to that exact Python path and clean it up in finally.
-    logs_root = REPO_ROOT / "logs"
+    # Scoped logs live under `<repo_root>/logs/full_chain/t_<tenant>__ws_<ws>` with the
+    # manager scope `t_admin__ws_ws1`. Use the spawned server's runtime cwd as its
+    # deployment root (never write into the test runner's repository root).
+    logs_root = srv.workdir / "logs"
     scoped_dir = logs_root / "full_chain" / "t_admin__ws_ws1"
     created_logs_root = not logs_root.exists()
     created_fc_dir = not (logs_root / "full_chain").exists()

@@ -1,11 +1,11 @@
 //! Per-IP sliding-window limiter for auth endpoints, matching Python `gateway/rate_limit.py`.
 
 use axum::{
-    Json,
     extract::{ConnectInfo, Request, State},
-    http::{StatusCode, header::HeaderValue},
+    http::{header::HeaderValue, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
+    Json,
 };
 use parking_lot::Mutex;
 use serde_json::json;
@@ -434,7 +434,7 @@ mod tests {
 
     #[tokio::test]
     async fn middleware_isolates_connect_info_peers() {
-        use axum::{Router, body::Body, middleware, routing::post};
+        use axum::{body::Body, middleware, routing::post, Router};
         use tower::ServiceExt;
 
         let limiter = std::sync::Arc::new(RateLimiter::new(2, 60.0, vec![]));

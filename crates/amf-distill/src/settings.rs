@@ -177,10 +177,7 @@ impl DistillSettings {
         } else {
             host.to_string()
         };
-        let mut base = format!(
-            "redis://{}:{}/{}",
-            host_fmt, self.redis_port, self.redis_db
-        );
+        let mut base = format!("redis://{}:{}/{}", host_fmt, self.redis_port, self.redis_db);
         if let Ok(pw) = std::env::var("REDIS_PASSWORD") {
             let pw = pw.trim();
             if !pw.is_empty() {

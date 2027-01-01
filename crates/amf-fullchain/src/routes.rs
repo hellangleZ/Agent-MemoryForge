@@ -673,8 +673,14 @@ fn build_services_with_key(
     // `AGENT_MEMORY_SERVICE_API_KEY` with an empty `MEMORY_SERVICE_API_KEY` (audit H10:
     // `lib.rs` checks `MEMORY_SERVICE_API_KEY` before `AGENT_MEMORY_SERVICE_API_KEY`).
     if let Some(key) = service_key {
-        memory_env.insert("MEMORY_SERVICE_API_KEY".into(), Value::String(key.to_string()));
-        memory_env.insert("AGENT_MEMORY_SERVICE_API_KEY".into(), Value::String(key.to_string()));
+        memory_env.insert(
+            "MEMORY_SERVICE_API_KEY".into(),
+            Value::String(key.to_string()),
+        );
+        memory_env.insert(
+            "AGENT_MEMORY_SERVICE_API_KEY".into(),
+            Value::String(key.to_string()),
+        );
     } else {
         // Parent has neither key set: remove any empty shadowing key rather than set `""`.
         memory_env.insert("MEMORY_SERVICE_API_KEY".into(), Value::Null);
@@ -692,8 +698,14 @@ fn build_services_with_key(
         Value::String(mem_url.clone()),
     );
     if let Some(key) = service_key {
-        gateway_env.insert("MEMORY_SERVICE_API_KEY".into(), Value::String(key.to_string()));
-        gateway_env.insert("AGENT_MEMORY_SERVICE_API_KEY".into(), Value::String(key.to_string()));
+        gateway_env.insert(
+            "MEMORY_SERVICE_API_KEY".into(),
+            Value::String(key.to_string()),
+        );
+        gateway_env.insert(
+            "AGENT_MEMORY_SERVICE_API_KEY".into(),
+            Value::String(key.to_string()),
+        );
     } else {
         gateway_env.insert("MEMORY_SERVICE_API_KEY".into(), Value::Null);
     }
@@ -952,7 +964,10 @@ mod tests {
         ];
         for (tenant, ws, expected_scope) in cases {
             let m = state.scoped_manager(tenant, ws);
-            assert_eq!(m.config.logs_dir, root.join("logs/full_chain").join(expected_scope));
+            assert_eq!(
+                m.config.logs_dir,
+                root.join("logs/full_chain").join(expected_scope)
+            );
             assert_eq!(
                 m.config.pid_dir,
                 root.join(".runtime/full_chain").join(expected_scope)
@@ -1030,9 +1045,7 @@ mod tests {
     #[test]
     fn spawned_memory_and_gateway_env_keys_are_coherent() {
         let tmp = TestDir::new();
-        let mgr = FullChainManager::new(FullChainConfig::from_env(Some(
-            tmp.0.clone(),
-        )));
+        let mgr = FullChainManager::new(FullChainConfig::from_env(Some(tmp.0.clone())));
         let req = FullChainStartRequest {
             memory_port: 18081,
             gateway_port: 18080,
@@ -1045,13 +1058,19 @@ mod tests {
         assert_eq!(mem_env["MEMORY_SERVICE_URL"], json!(""));
         assert_eq!(mem_env["AMF_GATEWAY_UPSTREAM"], json!(""));
         assert_eq!(mem_env["MEMORY_SERVICE_API_KEY"], json!("agent-key-123"));
-        assert_eq!(mem_env["AGENT_MEMORY_SERVICE_API_KEY"], json!("agent-key-123"));
+        assert_eq!(
+            mem_env["AGENT_MEMORY_SERVICE_API_KEY"],
+            json!("agent-key-123")
+        );
         assert_eq!(
             gw_env["AMF_GATEWAY_UPSTREAM"],
             json!("http://127.0.0.1:18081")
         );
         assert_eq!(gw_env["MEMORY_SERVICE_API_KEY"], json!("agent-key-123"));
-        assert_eq!(gw_env["AGENT_MEMORY_SERVICE_API_KEY"], json!("agent-key-123"));
+        assert_eq!(
+            gw_env["AGENT_MEMORY_SERVICE_API_KEY"],
+            json!("agent-key-123")
+        );
 
         let services_unset = build_services_with_key(&req, &mgr, None);
         // Must never set MEMORY_SERVICE_API_KEY: "" which would shadow AGENT_MEMORY_SERVICE_API_KEY.
@@ -1061,12 +1080,24 @@ mod tests {
 
     #[test]
     fn health_check_url_and_redirect_policy_are_hardened() {
-        assert!(crate::manager::is_safe_health_check_url("http://127.0.0.1:8001"));
-        assert!(crate::manager::is_safe_health_check_url("https://localhost:8001/mem"));
-        assert!(!crate::manager::is_safe_health_check_url("file:///etc/passwd"));
-        assert!(!crate::manager::is_safe_health_check_url("ftp://127.0.0.1/x"));
-        assert!(!crate::manager::is_safe_health_check_url("http://user:pass@127.0.0.1:8001"));
-        assert!(!crate::manager::is_safe_health_check_url("http://user@127.0.0.1:8001"));
+        assert!(crate::manager::is_safe_health_check_url(
+            "http://127.0.0.1:8001"
+        ));
+        assert!(crate::manager::is_safe_health_check_url(
+            "https://localhost:8001/mem"
+        ));
+        assert!(!crate::manager::is_safe_health_check_url(
+            "file:///etc/passwd"
+        ));
+        assert!(!crate::manager::is_safe_health_check_url(
+            "ftp://127.0.0.1/x"
+        ));
+        assert!(!crate::manager::is_safe_health_check_url(
+            "http://user:pass@127.0.0.1:8001"
+        ));
+        assert!(!crate::manager::is_safe_health_check_url(
+            "http://user@127.0.0.1:8001"
+        ));
         assert!(!crate::manager::is_safe_health_check_url("not a url"));
     }
 

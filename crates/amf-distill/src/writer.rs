@@ -189,7 +189,13 @@ impl MemoryBackend for HttpMemoryBackend {
                         .filter(|s| !s.trim().is_empty())
                 });
             if let Some(uid) = owner {
-                if !req.user_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                if !req
+                    .user_id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
                     obj.insert("user_id".into(), Value::String(uid.clone()));
                 }
                 let mut meta = obj

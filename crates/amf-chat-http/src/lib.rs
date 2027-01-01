@@ -9,8 +9,8 @@ use amf_agent::{
 
 use amf_agent::models::{RunTraceResponse, TraceEvent, TraceResponse, TraceSpan};
 use amf_store::{
-    assert_workspace_access_in_config, resolve_portal_identity, AuditEvent, AuditQuery, MetricPoint,
-    MetricQuery, ObsStore, PortalIdentity,
+    assert_workspace_access_in_config, resolve_portal_identity, AuditEvent, AuditQuery,
+    MetricPoint, MetricQuery, ObsStore, PortalIdentity,
 };
 use axum::{
     extract::{Path, Request, State},
@@ -155,17 +155,22 @@ async fn assert_workspace_access_for(
 }
 
 fn perr_item(kind: &str, loc: Vec<Value>, input: &Value) -> Value {
-    perr_msg(kind, loc, input, match kind {
-        "missing" => "Field required",
-        "string_type" => "Input should be a valid string",
-        "list_type" => "Input should be a valid list",
-        "model_attributes_type" => {
-            "Input should be a valid dictionary or object to extract fields from"
-        }
-        "literal_error" => "Input should be 'system', 'user', 'assistant' or 'tool'",
-        "json_invalid" => "JSON decode error",
-        _ => "Input is invalid",
-    })
+    perr_msg(
+        kind,
+        loc,
+        input,
+        match kind {
+            "missing" => "Field required",
+            "string_type" => "Input should be a valid string",
+            "list_type" => "Input should be a valid list",
+            "model_attributes_type" => {
+                "Input should be a valid dictionary or object to extract fields from"
+            }
+            "literal_error" => "Input should be 'system', 'user', 'assistant' or 'tool'",
+            "json_invalid" => "JSON decode error",
+            _ => "Input is invalid",
+        },
+    )
 }
 
 fn perr_msg(kind: &str, loc: Vec<Value>, input: &Value, msg: &str) -> Value {
@@ -179,9 +184,11 @@ fn perr_msg(kind: &str, loc: Vec<Value>, input: &Value, msg: &str) -> Value {
 /// Pydantic `ChatRequest` validation with exact field order and error shapes.
 fn parse_chat_request_bytes(bytes: &[u8]) -> Result<ChatRequest, Response> {
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        return Err(unprocessable_detail(json!([
-            perr_item("missing", vec![json!("body")], &Value::Null)
-        ])));
+        return Err(unprocessable_detail(json!([perr_item(
+            "missing",
+            vec![json!("body")],
+            &Value::Null
+        )])));
     }
     let value: Value = serde_json::from_slice(bytes).map_err(|e| {
         unprocessable_detail(json!([perr_msg(
@@ -192,21 +199,29 @@ fn parse_chat_request_bytes(bytes: &[u8]) -> Result<ChatRequest, Response> {
         )]))
     })?;
     if value.is_null() {
-        return Err(unprocessable_detail(json!([
-            perr_item("missing", vec![json!("body")], &Value::Null)
-        ])));
+        return Err(unprocessable_detail(json!([perr_item(
+            "missing",
+            vec![json!("body")],
+            &Value::Null
+        )])));
     }
     let Some(obj) = value.as_object() else {
-        return Err(unprocessable_detail(json!([
-            perr_item("model_attributes_type", vec![json!("body")], &value)
-        ])));
+        return Err(unprocessable_detail(json!([perr_item(
+            "model_attributes_type",
+            vec![json!("body")],
+            &value
+        )])));
     };
 
     let mut errors: Vec<Value> = Vec::new();
     // Field order in `chat_models.ChatRequest`: `agent`, `user_id`, `conversation_id`, `messages`, ...
     if let Some(v) = obj.get("agent") {
         if !v.is_string() {
-            errors.push(perr_item("string_type", vec![json!("body"), json!("agent")], v));
+            errors.push(perr_item(
+                "string_type",
+                vec![json!("body"), json!("agent")],
+                v,
+            ));
         }
     }
     match obj.get("user_id") {
@@ -251,10 +266,7 @@ fn parse_chat_request_bytes(bytes: &[u8]) -> Result<ChatRequest, Response> {
                         errors.push(perr_item("missing", l, m));
                     }
                     Some(v) => {
-                        let ok = v
-                            .as_str()
-                            .map(ChatMessage::is_valid_role)
-                            .unwrap_or(false);
+                        let ok = v.as_str().map(ChatMessage::is_valid_role).unwrap_or(false);
                         if !ok {
                             let mut l = loc.clone();
                             l.push(json!("role"));
@@ -465,8 +477,15 @@ async fn execute_chat_with_audits(
                     .and_then(|v| v.as_array().cloned())
                 {
                     for s in servers {
-                        let has_conn = s.get("url").and_then(Value::as_str).map(|u| !u.trim().is_empty()).unwrap_or(false)
-                            || s.get("command").and_then(Value::as_str).map(|c| !c.trim().is_empty()).unwrap_or(false);
+                        let has_conn = s
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .map(|u| !u.trim().is_empty())
+                            .unwrap_or(false)
+                            || s.get("command")
+                                .and_then(Value::as_str)
+                                .map(|c| !c.trim().is_empty())
+                                .unwrap_or(false);
                         if has_conn {
                             mcp_namespaces.push(
                                 s.get("namespace")
@@ -769,10 +788,7 @@ fn parse_int_query(raw: Option<&String>, field: &str, default: i64) -> Result<i6
     ))
 }
 
-pub async fn list_runs_handler(
-    State(state): State<Arc<ChatHttpState>>,
-    req: Request,
-) -> Response {
+pub async fn list_runs_handler(State(state): State<Arc<ChatHttpState>>, req: Request) -> Response {
     let params = query_params_from_uri(&req);
     let headers = req.headers().clone();
     let (id, _ws, _) = match authenticate(&state, &headers, false).await {
@@ -1205,11 +1221,14 @@ impl ObsStore for ToolIntentEnrichingObsStore {
                         .collect();
                     detail.insert("memory_tools_visible".into(), json!(mem));
                     detail.insert("external_tools_visible".into(), json!(ext));
-                    detail.entry("tenant_id")
+                    detail
+                        .entry("tenant_id")
                         .or_insert_with(|| json!(self.tenant_id));
-                    detail.entry("user_id")
+                    detail
+                        .entry("user_id")
                         .or_insert_with(|| json!(event.actor));
-                    detail.entry("workspace_id")
+                    detail
+                        .entry("workspace_id")
                         .or_insert_with(|| json!(self.workspace_id));
                 }
                 event.detail = Some(detail);
@@ -1279,7 +1298,10 @@ async fn emit_distill_enqueue_audit(
         .and_then(|s| s.trim().parse::<i64>().ok())
         .unwrap_or(1)
         .max(1);
-    let assistant_count = full_history.iter().filter(|m| m.role == "assistant").count() as i64;
+    let assistant_count = full_history
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .count() as i64;
     let mut round_id = assistant_count.max(1);
     if let Ok(Some(rec)) = runtime.deps.conversation_store.get(store_conv_id).await {
         if let Some(ct) = rec.metadata.get("chat_turn_count").and_then(Value::as_i64) {
@@ -1412,7 +1434,9 @@ fn content_fingerprint_hex(
         "messages".into(),
         Value::Array(messages.iter().cloned().map(Value::Object).collect()),
     );
-    hex_16(&sha256_raw(canonical_json_py(&Value::Object(payload)).as_bytes()))
+    hex_16(&sha256_raw(
+        canonical_json_py(&Value::Object(payload)).as_bytes(),
+    ))
 }
 
 fn stable_job_id_hex(
@@ -1429,18 +1453,20 @@ fn stable_job_id_hex(
 /// Compact FIPS 180-4 SHA-256 so `chat-http` stays within its declared `Cargo.toml` deps.
 fn sha256_raw(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let mut msg = data.to_vec();
     let bit_len = (msg.len() as u64).wrapping_mul(8);

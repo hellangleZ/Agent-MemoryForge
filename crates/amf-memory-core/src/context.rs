@@ -368,11 +368,11 @@ fn format_wm_section(data: Option<&Value>, include_sources: bool) -> String {
         return String::new();
     }
     if let Some(obj) = data.as_object() {
-        if obj.contains_key("hits")
-            || obj.contains_key("results")
-            || obj.get("state").is_some()
-        {
-            if obj.contains_key("state") && !obj.contains_key("hits") && !obj.contains_key("results") {
+        if obj.contains_key("hits") || obj.contains_key("results") || obj.get("state").is_some() {
+            if obj.contains_key("state")
+                && !obj.contains_key("hits")
+                && !obj.contains_key("results")
+            {
                 let state = obj.get("state").unwrap_or(data);
                 return format_wm_section(Some(state), include_sources);
             }

@@ -1,16 +1,16 @@
 //! Integration tests for the 39 `/portal/v1/*` routes in `amf-portal`.
 
 use axum::{
-    Router,
     body::Body,
     http::{Request, StatusCode},
     routing::post,
+    Router,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tower::ServiceExt;
 
-use amf_portal::{PORTAL_V1_ENDPOINTS, PortalState, portal_router};
+use amf_portal::{portal_router, PortalState, PORTAL_V1_ENDPOINTS};
 use amf_store::{
     AuthStore, FileConfigStore, InMemoryAuthStore, InMemoryConversationStore, InMemoryObsStore,
     SqliteUsageStore,
@@ -352,12 +352,10 @@ async fn workspace_secrets_inline_extraction_and_apply_ssrf_stdio() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert!(
-        body["detail"]
-            .as_str()
-            .unwrap()
-            .contains("stdio MCP is disabled")
-    );
+    assert!(body["detail"]
+        .as_str()
+        .unwrap()
+        .contains("stdio MCP is disabled"));
 }
 
 #[tokio::test]
@@ -611,12 +609,10 @@ async fn memory_proxy_forwards_and_enforces_allowlist_and_scope() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert!(
-        body["detail"]
-            .as_str()
-            .unwrap()
-            .contains("memory_url override is not allowed")
-    );
+    assert!(body["detail"]
+        .as_str()
+        .unwrap()
+        .contains("memory_url override is not allowed"));
 
     h.auth
         .create_user("bob", "password123", "t_bob", Some("user"))

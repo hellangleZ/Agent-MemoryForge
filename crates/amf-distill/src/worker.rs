@@ -83,7 +83,9 @@ pub fn is_non_retryable_error(err: &str) -> bool {
 
 fn has_http_status_token(lower: &str, code: u16) -> bool {
     let needle = code.to_string();
-    lower.split(|c: char| !c.is_ascii_digit()).any(|tok| tok == needle)
+    lower
+        .split(|c: char| !c.is_ascii_digit())
+        .any(|tok| tok == needle)
 }
 
 fn worker_backoff_sleep_s(attempt: i64) -> f64 {
@@ -518,7 +520,10 @@ mod retry_tests {
             "model_not_found: no such model",
             "deploymentnotfound",
         ] {
-            assert!(is_non_retryable_error(non_retry), "expected non-retryable: {non_retry}");
+            assert!(
+                is_non_retryable_error(non_retry),
+                "expected non-retryable: {non_retry}"
+            );
         }
         for retryable in [
             "HTTP 500: Internal server error",
@@ -528,8 +533,10 @@ mod retry_tests {
             "HTTP 408: request timeout",
             "timeout connecting to LLM",
         ] {
-            assert!(!is_non_retryable_error(retryable), "expected retryable: {retryable}");
+            assert!(
+                !is_non_retryable_error(retryable),
+                "expected retryable: {retryable}"
+            );
         }
     }
 }
-

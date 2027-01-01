@@ -87,7 +87,10 @@ impl MemoryBackend for StubBackend {
                         (true, json!([{"final_answer": "批量 STM 摘要"}]))
                     }
                 }
-                Some("semantic") => (true, json!([{"snippet": "sem hit", "path": "s.md", "line": 2}])),
+                Some("semantic") => (
+                    true,
+                    json!([{"snippet": "sem hit", "path": "s.md", "line": 2}]),
+                ),
                 Some("graph") => (true, json!([{"subject": "A", "relation": "b", "obj": "C"}])),
                 _ => (true, Value::Null),
             };
@@ -191,7 +194,9 @@ async fn section_order_headings_sources_and_stm_owner_match_python_sdk() {
 async fn batch_retrieve_stm_query_carries_user_id() {
     let backend = StubBackend::new("byrag_http");
     let data = build_context_for(&backend, base_req()).await.unwrap();
-    assert!(data.content.contains("## Recent Conversation Memory\n- 批量 STM 摘要"));
+    assert!(data
+        .content
+        .contains("## Recent Conversation Memory\n- 批量 STM 摘要"));
     let seen = backend.seen_retrieve.lock().unwrap();
     let stm_q = seen[0]
         .queries
@@ -210,7 +215,16 @@ async fn max_chars_truncation_matches_python_slice_rstrip_and_suffix() {
     full_req.max_chars = 0;
     let full = build_context_for(&backend, full_req).await.unwrap();
 
-    for cap in [1, 4, 15, 40, 120, full.content.chars().count() - 1, full.content.chars().count(), 50_000] {
+    for cap in [
+        1,
+        4,
+        15,
+        40,
+        120,
+        full.content.chars().count() - 1,
+        full.content.chars().count(),
+        50_000,
+    ] {
         let mut r = base_req();
         r.include_sources = false;
         r.system_prompt = Some("系统提示  ABC".into());
@@ -229,9 +243,24 @@ async fn non_wm_expired_metadata_is_not_filtered_in_context_assembly() {
     r.include_wm = true;
     r.task_id = Some("task-1".into());
     let out = build_context_for(&backend, r).await.unwrap();
-    assert!(out.content.contains("- theme: dark"), "past pref expires_at_s ignored");
-    assert!(out.content.contains("第一轮结论"), "past STM expires_at_s ignored");
-    assert!(out.content.contains("semantic fact with score"), "past semantic expires_at_s ignored");
-    assert!(out.content.contains("Auth -[uses]-> OAuth"), "past graph expires_at_s ignored");
-    assert!(!out.content.contains("## Working Memory"), "expired WM skipped");
+    assert!(
+        out.content.contains("- theme: dark"),
+        "past pref expires_at_s ignored"
+    );
+    assert!(
+        out.content.contains("第一轮结论"),
+        "past STM expires_at_s ignored"
+    );
+    assert!(
+        out.content.contains("semantic fact with score"),
+        "past semantic expires_at_s ignored"
+    );
+    assert!(
+        out.content.contains("Auth -[uses]-> OAuth"),
+        "past graph expires_at_s ignored"
+    );
+    assert!(
+        !out.content.contains("## Working Memory"),
+        "expired WM skipped"
+    );
 }

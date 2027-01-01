@@ -6,7 +6,7 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -947,7 +947,11 @@ fn resolve_stdio_binary(command: &str) -> Result<PathBuf, anyhow::Error> {
     }
     let found = if cmd.contains('/') || cmd.contains('\\') {
         let p = PathBuf::from(cmd);
-        if p.is_file() { Some(p) } else { None }
+        if p.is_file() {
+            Some(p)
+        } else {
+            None
+        }
     } else {
         which_in_path(cmd)
     }

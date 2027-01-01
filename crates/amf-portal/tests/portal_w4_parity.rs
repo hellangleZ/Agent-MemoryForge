@@ -5,11 +5,7 @@ use axum::{
     routing::{post, Router},
 };
 use serde_json::{json, Value};
-use std::{
-    collections::BTreeMap,
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 use tower::ServiceExt;
 
@@ -19,8 +15,7 @@ use amf_store::{
     InMemoryObsStore, SqliteUsageStore,
 };
 
-static ENV_LOCK: std::sync::LazyLock<Mutex<()>> =
-    std::sync::LazyLock::new(|| Mutex::new(()));
+static ENV_LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
 
 struct EnvGuard(Vec<(String, Option<String>)>);
 
@@ -152,9 +147,16 @@ async fn req(
     } else {
         Vec::new()
     };
-    let resp = h.app.clone().oneshot(b.body(Body::from(bytes)).unwrap()).await.unwrap();
+    let resp = h
+        .app
+        .clone()
+        .oneshot(b.body(Body::from(bytes)).unwrap())
+        .await
+        .unwrap();
     let st = resp.status();
-    let raw = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024).await.unwrap();
+    let raw = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
     (st, serde_json::from_slice(&raw).unwrap_or(Value::Null))
 }
 
@@ -162,7 +164,9 @@ async fn req(
 async fn portal_memory_proxy_matches_python_bodies_roles_and_responses() {
     let _guard = ENV_LOCK.lock().await;
     let _env = EnvGuard::apply(&[("PORTAL_SECRETS_KEY", Some("w4-test-portal-secrets-key"))]);
-    let seen = Arc::new(Mutex::new(Vec::<(String, BTreeMap<String, String>, Value)>::new()));
+    let seen = Arc::new(Mutex::new(
+        Vec::<(String, BTreeMap<String, String>, Value)>::new(),
+    ));
     let seen_bg = seen.clone();
 
     let app = Router::new().route(
@@ -225,7 +229,11 @@ async fn portal_memory_proxy_matches_python_bodies_roles_and_responses() {
     assert_eq!(inner["user_id"], "other");
     assert_eq!(inner["actor_user_id"], "boss");
     assert_eq!(inner["actor_role"], "admin");
-    assert_eq!(inner["scopes"], Value::Null, "empty scopes list -> None in Python");
+    assert_eq!(
+        inner["scopes"],
+        Value::Null,
+        "empty scopes list -> None in Python"
+    );
     assert!(inner.get("metadata").is_none());
     {
         let s = seen.lock().await;
@@ -243,7 +251,11 @@ async fn portal_memory_proxy_matches_python_bodies_roles_and_responses() {
         Some(json!({"tier": "semantic", "query": "hello"})),
     )
     .await;
-    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "upstream status propagated: {body}");
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "upstream status propagated: {body}"
+    );
     assert_eq!(body["detail"], "Unsupported tier: semantic");
     assert_eq!(body["code"], "upstream_422");
     {
@@ -268,7 +280,15 @@ async fn portal_memory_proxy_matches_python_bodies_roles_and_responses() {
     assert_eq!(body["detail"], "preference user scope denied");
 
     // stats: exact {tenant_id, workspace_id} only (no actor_user_id / metadata).
-    let (st, body) = req(&h, "POST", "/portal/v1/memory/stats", &member, "ws_shared", Some(json!({}))).await;
+    let (st, body) = req(
+        &h,
+        "POST",
+        "/portal/v1/memory/stats",
+        &member,
+        "ws_shared",
+        Some(json!({})),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(
         body["data"],
@@ -306,7 +326,15 @@ async fn portal_memory_proxy_matches_python_bodies_roles_and_responses() {
     );
 
     // Missing body -> 422 loc ["body"]; service key alone -> 401.
-    let (st, body) = req(&h, "POST", "/portal/v1/memory/read", &boss, "ws_default", None).await;
+    let (st, body) = req(
+        &h,
+        "POST",
+        "/portal/v1/memory/read",
+        &boss,
+        "ws_default",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body["detail"][0]["loc"], json!(["body"]));
 }
@@ -336,10 +364,21 @@ async fn secret_status_decrypts_ciphertext_and_apply_lifecycle_drives_applied_re
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(!h.applied.contains_key("tenant_1", "ws_default"), "draft save must not activate MCP");
+    assert!(
+        !h.applied.contains_key("tenant_1", "ws_default"),
+        "draft save must not activate MCP"
+    );
 
     // Secrets are decrypted to report configured=true; corrupt ciphertext is omitted.
-    let (st, sec) = req(&h, "GET", "/portal/v1/workspace/secrets", &boss, "ws_default", None).await;
+    let (st, sec) = req(
+        &h,
+        "GET",
+        "/portal/v1/workspace/secrets",
+        &boss,
+        "ws_default",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(sec["data"]["configured"], json!({"CONTEXT7_API_KEY": true}));
 
@@ -349,29 +388,53 @@ async fn secret_status_decrypts_ciphertext_and_apply_lifecycle_drives_applied_re
                 json!({"v": "1", "alg": "fernet-sha256", "ciphertext": "corrupt-ciphertext"});
             c["tenant_workspace_mcp_secrets"]["tenant_1"]["ws_default"]["LEGACY_PLAIN"] =
                 json!("plain-legacy-token");
-            c["tenant_workspace_mcp_secrets"]["tenant_1"]["ws_default"]["LEGACY_EMPTY"] =
-                json!("");
+            c["tenant_workspace_mcp_secrets"]["tenant_1"]["ws_default"]["LEGACY_EMPTY"] = json!("");
         }))
         .await
         .unwrap();
-    let (st, sec_after) =
-        req(&h, "GET", "/portal/v1/workspace/secrets", &boss, "ws_default", None).await;
+    let (st, sec_after) = req(
+        &h,
+        "GET",
+        "/portal/v1/workspace/secrets",
+        &boss,
+        "ws_default",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{sec_after}");
     assert_eq!(sec_after["data"]["configured"]["CONTEXT7_API_KEY"], true);
     assert_eq!(sec_after["data"]["configured"]["LEGACY_PLAIN"], true);
-    assert!(sec_after["data"]["configured"].get("LEGACY_EMPTY").is_none());
+    assert!(sec_after["data"]["configured"]
+        .get("LEGACY_EMPTY")
+        .is_none());
     assert!(
         sec_after["data"]["configured"].get("BROKEN_KEY").is_none(),
         "corrupt ciphertext must not report configured=true: {sec_after}"
     );
 
     // Apply activates AppliedMcpRegistry snapshot.
-    let (st, body) = req(&h, "POST", "/portal/v1/workspace/apply", &boss, "ws_default", None, ).await;
+    let (st, body) = req(
+        &h,
+        "POST",
+        "/portal/v1/workspace/apply",
+        &boss,
+        "ws_default",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["namespaces"], json!(["context7"]));
     assert!(h.applied.contains_key("tenant_1", "ws_default"));
 
-    let (_, status) = req(&h, "GET", "/portal/v1/tools/status", &boss, "ws_default", None).await;
+    let (_, status) = req(
+        &h,
+        "GET",
+        "/portal/v1/tools/status",
+        &boss,
+        "ws_default",
+        None,
+    )
+    .await;
     assert_eq!(status["data"]["workspace_applied"], true);
 
     // Saving secrets deactivates MCP until re-applied (Python `pop(_workspace_mcp_clients)`).
@@ -386,7 +449,15 @@ async fn secret_status_decrypts_ciphertext_and_apply_lifecycle_drives_applied_re
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(!h.applied.contains_key("tenant_1", "ws_default"));
-    let (_, status2) = req(&h, "GET", "/portal/v1/tools/status", &boss, "ws_default", None).await;
+    let (_, status2) = req(
+        &h,
+        "GET",
+        "/portal/v1/tools/status",
+        &boss,
+        "ws_default",
+        None,
+    )
+    .await;
     assert_eq!(status2["data"]["workspace_applied"], false);
 }
 
@@ -402,27 +473,54 @@ async fn tools_default_is_empty_and_stdio_env_discovers_real_tools_with_sanitize
         ("AGENT_MCP_TOOL_DISCOVERY_CACHE_TTL_S", None),
         ("PORTAL_TOOLS_DISCOVERY_CACHE_TTL_S", None),
         ("AGENT_WORKSPACE_MCP_USE_OPERATOR_FALLBACK", Some("0")),
-        ("PARENT_SUPER_SECRET_SHOULD_NOT_LEAK", Some("canary-secret-999")),
+        (
+            "PARENT_SUPER_SECRET_SHOULD_NOT_LEAK",
+            Some("canary-secret-999"),
+        ),
     ]);
     let h = make_harness("http://127.0.0.1:59997", Some("svc")).await;
     let boss = login(&h, "boss", "AdminPass123!").await;
 
     // 1. No MCP configured -> `data` and `tools_by_namespace` are `{}`, NOT builtin_memory_tools.
-    let (st, cold) = req(&h, "GET", "/portal/v1/tools?refresh=false", &boss, "ws_default", None).await;
+    let (st, cold) = req(
+        &h,
+        "GET",
+        "/portal/v1/tools?refresh=false",
+        &boss,
+        "ws_default",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cold["data"], json!({}));
     assert_eq!(cold["tools_by_namespace"], json!({}));
     assert_eq!(cold["discovery"]["cached"], false);
 
-    let (st, refreshed) = req(&h, "GET", "/portal/v1/tools?refresh=true", &boss, "ws_default", None).await;
+    let (st, refreshed) = req(
+        &h,
+        "GET",
+        "/portal/v1/tools?refresh=true",
+        &boss,
+        "ws_default",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{refreshed}");
-    assert_eq!(refreshed["data"], json!({}), "no builtin fallback when MCP absent");
+    assert_eq!(
+        refreshed["data"],
+        json!({}),
+        "no builtin fallback when MCP absent"
+    );
     assert_eq!(refreshed["tools_by_namespace"], json!({}));
     assert_eq!(refreshed["warning"], Value::Null);
 
     // 2. Write a tiny self-contained newline JSON-RPC stdio MCP server script (no external packages).
     let py = "/Users/chilikevin/miniconda3/bin/python";
-    let py = if std::path::Path::new(py).exists() { py } else { "python3" };
+    let py = if std::path::Path::new(py).exists() {
+        py
+    } else {
+        "python3"
+    };
     let script_path = h.dir.join("fake_mcp.py");
     std::fs::write(
         &script_path,
@@ -457,14 +555,27 @@ for line in sys.stdin:
     })
     .to_string();
     let _env2 = EnvGuard::apply(&[("AGENT_MEMORY_MCP_STDIO", Some(stdio_cfg.as_str()))]);
-    let (st, r2) = req(&h, "GET", "/portal/v1/tools?refresh=true", &boss, "ws_default", None).await;
+    let (st, r2) = req(
+        &h,
+        "GET",
+        "/portal/v1/tools?refresh=true",
+        &boss,
+        "ws_default",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{r2}");
     assert_eq!(r2["warning"], Value::Null);
-    let tools = r2["data"]["mcp"].as_array().expect("mcp namespace tools array");
+    let tools = r2["data"]["mcp"]
+        .as_array()
+        .expect("mcp namespace tools array");
     assert_eq!(tools.len(), 1, "{r2}");
     assert_eq!(tools[0]["name"], "mcp.ping_env");
     assert_eq!(tools[0]["schema"]["description"], "canary= flag=stdio-on");
-    assert!(!r2.to_string().contains("canary-secret-999"), "parent env secret leaked to stdio child!");
+    assert!(
+        !r2.to_string().contains("canary-secret-999"),
+        "parent env secret leaked to stdio child!"
+    );
 
     // 3. AGENT_MEMORY_MCP_SERVERS with "type":"stdio" and namespace "customns" -> group "customns".
     let servers_cfg = json!([{
@@ -479,15 +590,33 @@ for line in sys.stdin:
         ("AGENT_MEMORY_MCP_SERVERS", Some(servers_cfg.as_str())),
         ("AGENT_MCP_TOOL_DISCOVERY_CACHE_TTL_S", Some("0")),
     ]);
-    let (st, r3) = req(&h, "GET", "/portal/v1/tools?refresh=true", &boss, "ws_default", None).await;
+    let (st, r3) = req(
+        &h,
+        "GET",
+        "/portal/v1/tools?refresh=true",
+        &boss,
+        "ws_default",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{r3}");
-    let arr = r3["data"]["customns"].as_array().expect("customns namespace");
+    let arr = r3["data"]["customns"]
+        .as_array()
+        .expect("customns namespace");
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0]["name"], "customns.ping_env");
     assert_eq!(arr[0]["schema"]["description"], "canary= flag=servers-on");
 
     // Non-refresh read hits cache -> `discovery.cached = true` with microsecond ISO `updated_at`.
-    let (_, cached) = req(&h, "GET", "/portal/v1/tools?refresh=false", &boss, "ws_default", None).await;
+    let (_, cached) = req(
+        &h,
+        "GET",
+        "/portal/v1/tools?refresh=false",
+        &boss,
+        "ws_default",
+        None,
+    )
+    .await;
     assert_eq!(cached["discovery"]["cached"], true);
     let updated_at = cached["discovery"]["updated_at"].as_str().unwrap();
     assert!(updated_at.ends_with("+00:00"), "{updated_at}");

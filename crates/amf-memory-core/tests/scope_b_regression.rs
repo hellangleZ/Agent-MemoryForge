@@ -263,13 +263,13 @@ async fn ttl_expires_only_wm_on_read_and_not_other_tiers() {
     );
     let hit = &sem["hits"][0];
     assert_eq!(hit["metadata"]["expires_at_s"], future);
-    let sem_expired = backend.search(search_req("ttl_semantic_expired")).await.unwrap();
+    let sem_expired = backend
+        .search(search_req("ttl_semantic_expired"))
+        .await
+        .unwrap();
     assert_eq!(sem_expired["hits"].as_array().unwrap().len(), 1);
     assert_eq!(
-        backend
-            .search(search_req("ttl_graph"))
-            .await
-            .unwrap()["hits"]
+        backend.search(search_req("ttl_graph")).await.unwrap()["hits"]
             .as_array()
             .unwrap()
             .len(),
@@ -295,7 +295,11 @@ async fn ttl_expires_only_wm_on_read_and_not_other_tiers() {
         })
         .await
         .unwrap();
-    assert_eq!(pref, json!("dark"), "preferences with past expires_at_s must remain readable");
+    assert_eq!(
+        pref,
+        json!("dark"),
+        "preferences with past expires_at_s must remain readable"
+    );
 
     let stm = backend
         .read(ReadRequest {
@@ -400,7 +404,9 @@ async fn ttl_expires_only_wm_on_read_and_not_other_tiers() {
     ctx_exp.query = "ttl_semantic_expired".into();
     let ctx_exp = build_context_for(&backend, ctx_exp).await.unwrap();
     assert!(
-        ctx_exp.content.contains("ttl_semantic_expired unique_token_s1"),
+        ctx_exp
+            .content
+            .contains("ttl_semantic_expired unique_token_s1"),
         "non-WM semantic past expires_at_s must remain in context: {}",
         ctx_exp.content
     );

@@ -329,10 +329,15 @@ async fn max_chars_slices_chars_with_ellipsis_and_zero_is_unlimited() {
     full_req.max_chars = 0;
     let full = build_context_for(&local, full_req).await.unwrap();
     assert_eq!(full.prompt_chars, full.content.chars().count());
-    assert!(full.content.starts_with("ABCDEFGHIJKLMNOPQRSTUVWXYZ\n\n## Memory Use Rules"));
+    assert!(full
+        .content
+        .starts_with("ABCDEFGHIJKLMNOPQRSTUVWXYZ\n\n## Memory Use Rules"));
     assert!(!full.content.ends_with("\n..."));
     assert_eq!(full.messages[0]["content"], json!(full.content));
-    assert!(!full.prefix_stable, "volatile STM requested -> prefix_stable false");
+    assert!(
+        !full.prefix_stable,
+        "volatile STM requested -> prefix_stable false"
+    );
 
     for max_chars in [1, 5, 50, 120] {
         let mut req = ctx_req("query");

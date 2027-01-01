@@ -404,9 +404,7 @@ impl McpServer {
         };
 
         self.inject_identity(&mut args);
-        if name == "memory_write"
-            && args.get("scope").map(|v| v.is_null()).unwrap_or(true)
-        {
+        if name == "memory_write" && args.get("scope").map(|v| v.is_null()).unwrap_or(true) {
             args.insert("scope".into(), Value::String("project".into()));
         }
         validate_args(name, &args)?;

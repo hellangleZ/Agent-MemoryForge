@@ -155,8 +155,14 @@ where
     }
     out.push_str("\r\n");
     out.push_str(&body);
-    if let Err(e) = stream.write_all(out.as_bytes()).and_then(|_| stream.flush()) {
-        eprintln!("mock write response failed (body {} bytes): {e}", body.len());
+    if let Err(e) = stream
+        .write_all(out.as_bytes())
+        .and_then(|_| stream.flush())
+    {
+        eprintln!(
+            "mock write response failed (body {} bytes): {e}",
+            body.len()
+        );
         return;
     }
     // Send FIN cleanly after the response body, then drain any trailing client bytes briefly so
@@ -278,7 +284,9 @@ fn chat_reply(content: &str) -> String {
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n");
-    format!("{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":\"{escaped}\"}}}}]}}")
+    format!(
+        "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":\"{escaped}\"}}}}]}}"
+    )
 }
 
 #[test]
@@ -287,11 +295,19 @@ fn binary_once_writes_four_tiers_with_user_actor_and_env_file() {
     let llm = MockHttp::start(|_| (200, vec![], chat_reply(DISTILL_REPLY)));
     let mem = MockHttp::start(|req| {
         if req.path.contains("/search") {
-            (200, vec![], "{\"status\":\"success\",\"data\":{\"hits\":[]}}".into())
+            (
+                200,
+                vec![],
+                "{\"status\":\"success\",\"data\":{\"hits\":[]}}".into(),
+            )
         } else if req.path.contains("/read") {
             (200, vec![], "{\"status\":\"success\",\"data\":[]}".into())
         } else {
-            (200, vec![], "{\"status\":\"success\",\"data\":{\"entry_id\":\"e1\"}}".into())
+            (
+                200,
+                vec![],
+                "{\"status\":\"success\",\"data\":{\"entry_id\":\"e1\"}}".into(),
+            )
         }
     });
 
@@ -371,7 +387,10 @@ fn binary_once_writes_four_tiers_with_user_actor_and_env_file() {
 
     for w in &writes {
         assert_eq!(w.method, "POST");
-        assert_eq!(w.header("x-agent-memory-service-key"), Some("svc-secret-key-123"));
+        assert_eq!(
+            w.header("x-agent-memory-service-key"),
+            Some("svc-secret-key-123")
+        );
         assert_eq!(json_field(&w.body, "actor_user_id"), Some("alice"));
         assert_eq!(json_field(&w.body, "actor_role"), Some("user"));
         assert!(w.body.contains("\"t_dist\""));
@@ -403,7 +422,11 @@ fn binary_does_not_follow_redirects_with_service_key() {
     let evil_redirect_target = evil.url();
     let mem = MockHttp::start(move |req| {
         if req.path.contains("/search") || req.path.contains("/read") {
-            (200, vec![], "{\"status\":\"success\",\"data\":{\"hits\":[]}}".into())
+            (
+                200,
+                vec![],
+                "{\"status\":\"success\",\"data\":{\"hits\":[]}}".into(),
+            )
         } else {
             (
                 302,
@@ -454,9 +477,17 @@ fn binary_once_failed_job_exits_zero_like_python_and_disabled_exits_two() {
     let tmp = TempDir::new();
     let mem = MockHttp::start(|req| {
         if req.path.contains("/search") || req.path.contains("/read") {
-            (200, vec![], "{\"status\":\"success\",\"data\":{\"hits\":[]}}".into())
+            (
+                200,
+                vec![],
+                "{\"status\":\"success\",\"data\":{\"hits\":[]}}".into(),
+            )
         } else {
-            (403, vec![], "{\"detail\":\"memory user scope denied\"}".into())
+            (
+                403,
+                vec![],
+                "{\"detail\":\"memory user scope denied\"}".into(),
+            )
         }
     });
     let state_path = tmp.path().join("queue.json");
@@ -468,7 +499,9 @@ fn binary_once_failed_job_exits_zero_like_python_and_disabled_exits_two() {
         (
             200,
             vec![],
-            chat_reply("{\"stm_summary\":{\"final_answer\":\"summary text for redirect contract check\"}}"),
+            chat_reply(
+                "{\"stm_summary\":{\"final_answer\":\"summary text for redirect contract check\"}}",
+            ),
         )
     });
     let env = vec![

@@ -1,19 +1,19 @@
 use axum::{
-    Router,
     body::Body,
     http::{Request, StatusCode},
     routing::post,
+    Router,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::{
-    Arc,
     atomic::{AtomicUsize, Ordering},
+    Arc,
 };
 use tokio::sync::Mutex;
 use tower::ServiceExt;
 
-use amf_portal::mcp::{McpClientSpec, McpTransportConfig, discover_client_tools};
-use amf_portal::{PortalState, portal_router};
+use amf_portal::mcp::{discover_client_tools, McpClientSpec, McpTransportConfig};
+use amf_portal::{portal_router, PortalState};
 use amf_store::{
     AuthStore, FileConfigStore, InMemoryAuthStore, InMemoryConversationStore, InMemoryObsStore,
     SqliteUsageStore,

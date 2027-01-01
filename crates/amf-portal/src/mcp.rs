@@ -4,7 +4,7 @@
 //! `_validate_workspace_mcp_http_url`, `_validate_workspace_mcp_stdio_command`,
 //! and `plugins.discover_tools_from_mcp` / `discover_tools_grouped`.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
@@ -953,8 +953,7 @@ pub async fn discover_client_tools(spec: &McpClientSpec) -> Result<Vec<Value>, S
             else {
                 unreachable!()
             };
-            mcp_stdio_tools_list(command, args, env, cwd.as_deref(), Duration::from_secs(5))
-                .await
+            mcp_stdio_tools_list(command, args, env, cwd.as_deref(), Duration::from_secs(5)).await
         }
     }?;
     let mut out = Vec::new();
@@ -986,7 +985,10 @@ async fn mcp_stdio_tools_list(
     let fut = mcp_stdio_session(command, args, env, cwd);
     match tokio::time::timeout(timeout_s, fut).await {
         Ok(res) => res,
-        Err(_) => Err(format!("stdio MCP discovery timed out after {}s", timeout_s.as_secs())),
+        Err(_) => Err(format!(
+            "stdio MCP discovery timed out after {}s",
+            timeout_s.as_secs()
+        )),
     }
 }
 
@@ -1006,14 +1008,19 @@ async fn mcp_stdio_session(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    for key in ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"] {
+    for key in [
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
+    ] {
         if let Ok(val) = std::env::var(key) {
             if !val.is_empty() {
                 cmd.env(key, val);
             }
         }
     }
-    cmd.env("TERM", std::env::var("TERM").unwrap_or_else(|_| "xterm".into()));
+    cmd.env(
+        "TERM",
+        std::env::var("TERM").unwrap_or_else(|_| "xterm".into()),
+    );
     if !env.contains_key("PATH") && std::env::var("PATH").is_err() {
         cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
     }
@@ -1024,7 +1031,9 @@ async fn mcp_stdio_session(
         cmd.current_dir(dir);
     }
 
-    let mut child = cmd.spawn().map_err(|e| format!("stdio spawn failed: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("stdio spawn failed: {e}"))?;
     let result = async {
         let mut stdin = child
             .stdin
@@ -1294,7 +1303,10 @@ fn push_grouped_unique(
     for t in raw_tools {
         if let Some(meta) = mcp_tool_metadata(namespace, &t) {
             let name = meta["name"].as_str().unwrap_or("").to_string();
-            if !entry.iter().any(|m| m["name"].as_str() == Some(name.as_str())) {
+            if !entry
+                .iter()
+                .any(|m| m["name"].as_str() == Some(name.as_str()))
+            {
                 entry.push(meta);
             }
         }

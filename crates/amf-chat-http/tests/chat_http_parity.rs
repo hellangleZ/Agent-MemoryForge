@@ -6,7 +6,7 @@ use amf_contract::{
     RetrieveRequest, SearchRequest, WriteRequest,
 };
 use amf_store::{
-    create_portal_access_token, AuthStore, AuditEvent, ConfigStore, FileConfigStore,
+    create_portal_access_token, AuditEvent, AuthStore, ConfigStore, FileConfigStore,
     InMemoryAuthStore, InMemoryConversationStore, InMemoryObsStore, ObsStore, SqliteUsageStore,
 };
 use axum::{
@@ -89,7 +89,10 @@ impl MemoryBackend for MockMemory {
     {
         Box::pin(async { Ok(json!({})) })
     }
-    fn retrieve<'life0, 'async_trait>(&'life0 self, _: RetrieveRequest) -> BoxRetrieveFut<'async_trait>
+    fn retrieve<'life0, 'async_trait>(
+        &'life0 self,
+        _: RetrieveRequest,
+    ) -> BoxRetrieveFut<'async_trait>
     where
         'life0: 'async_trait,
         Self: 'async_trait,
@@ -142,8 +145,7 @@ async fn spawn_mock_llm() -> String {
                         return;
                     }
                 }
-                let body =
-                    br#"{"choices":[{"message":{"role":"assistant","content":"OK"}}]}"#;
+                let body = br#"{"choices":[{"message":{"role":"assistant","content":"OK"}}]}"#;
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -172,8 +174,7 @@ impl Drop for Harness {
 }
 
 async fn harness_with_snapshot(snapshot: Option<Value>) -> Harness {
-    let dir =
-        std::env::temp_dir().join(format!("amf-w4-chat-{}", uuid::Uuid::new_v4().simple()));
+    let dir = std::env::temp_dir().join(format!("amf-w4-chat-{}", uuid::Uuid::new_v4().simple()));
     let config_path = dir.join("portal_config.json");
     let cfg_store = Arc::new(FileConfigStore::new(&config_path, [5u8; 32]).unwrap());
     if let Some(snap) = &snapshot {
@@ -231,15 +232,7 @@ async fn harness_with_snapshot(snapshot: Option<Value>) -> Harness {
 }
 
 fn token(sub: &str, tenant: &str) -> String {
-    create_portal_access_token(
-        "w4-test-jwt-secret",
-        "HS256",
-        "portal",
-        sub,
-        tenant,
-        3600,
-    )
-    .unwrap()
+    create_portal_access_token("w4-test-jwt-secret", "HS256", "portal", sub, tenant, 3600).unwrap()
 }
 
 async fn call(
@@ -367,7 +360,10 @@ async fn m20_missing_messages_and_user_id_return_422_empty_messages_return_200_e
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body["detail"][0]["type"], "literal_error");
-    assert_eq!(body["detail"][0]["loc"], json!(["body", "messages", 0, "role"]));
+    assert_eq!(
+        body["detail"][0]["loc"],
+        json!(["body", "messages", 0, "role"])
+    );
 
     let (st, _) = call(
         &h.state,

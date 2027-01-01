@@ -8,11 +8,10 @@ use amf_agent::mcp::{
     validate_workspace_mcp_stdio_command,
 };
 use amf_agent::{McpClient, McpServerConfig, StdioMcpClient, StreamableHttpMcpClient};
-use axum::{Router, http::HeaderMap, routing::post};
+use axum::{http::HeaderMap, routing::post, Router};
 use serde_json::json;
 
-static ENV_LOCK: std::sync::LazyLock<Mutex<()>> =
-    std::sync::LazyLock::new(|| Mutex::new(()));
+static ENV_LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
 static HIT_COUNTER: StdAtomicUsize = StdAtomicUsize::new(0);
 
 struct EnvGuard {

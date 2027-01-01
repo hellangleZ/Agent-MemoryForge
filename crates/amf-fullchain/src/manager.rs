@@ -52,9 +52,7 @@ pub struct FullChainConfig {
 
 impl FullChainConfig {
     pub fn from_env(repo_root: Option<PathBuf>) -> Self {
-        let root = repo_root
-            .clone()
-            .unwrap_or_else(Self::default_repo_root);
+        let root = repo_root.clone().unwrap_or_else(Self::default_repo_root);
         let parse_list = |name: &str| {
             std::env::var(name).ok().and_then(|s| {
                 let v: Vec<String> = s
@@ -97,10 +95,7 @@ impl FullChainConfig {
         let scope = scope_slug(tenant_id, workspace_id);
         let mut out = self.clone();
         out.logs_dir = self.repo_root.join("logs/full_chain").join(&scope);
-        out.pid_dir = self
-            .repo_root
-            .join(".runtime/full_chain")
-            .join(&scope);
+        out.pid_dir = self.repo_root.join(".runtime/full_chain").join(&scope);
         out
     }
 

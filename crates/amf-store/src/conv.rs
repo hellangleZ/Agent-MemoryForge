@@ -183,9 +183,16 @@ mod tests {
         let rec = store.get(&cid2).await.unwrap().unwrap();
         assert!(!rec.messages.is_empty());
         for m in &rec.messages {
-            assert!(m.get("role").is_some() && m.get("content").is_some(), "{m:?}");
+            assert!(
+                m.get("role").is_some() && m.get("content").is_some(),
+                "{m:?}"
+            );
         }
-        assert_eq!(rec.messages.len() % 2, 0, "no half-batch interleaving: {rec:?}");
+        assert_eq!(
+            rec.messages.len() % 2,
+            0,
+            "no half-batch interleaving: {rec:?}"
+        );
 
         // P1-9 regression on live Lua path: history > 200 messages.
         let cid_big = format!("conv-big-{}", uuid::Uuid::new_v4().simple());
@@ -196,14 +203,23 @@ mod tests {
         full_252.push(json!({"role": "assistant", "id": 251}));
         store.put(&cid_big, "u1", &full_252, &meta).await.unwrap();
         let after_resend = store.get(&cid_big).await.unwrap().unwrap();
-        assert_eq!(after_resend.messages.len(), 252, "full resend 252 must not DEL/wipe or duplicate: {}", after_resend.messages.len());
+        assert_eq!(
+            after_resend.messages.len(),
+            252,
+            "full resend 252 must not DEL/wipe or duplicate: {}",
+            after_resend.messages.len()
+        );
         assert_eq!(after_resend.messages[0]["id"], json!(0));
         assert_eq!(after_resend.messages[251]["id"], json!(251));
 
         // Stale full-history resend (200 messages) after concurrent writer appended 3 -> must NOT wipe ids 200..202!
         store.put(&cid_big, "u1", &big_hist, &meta).await.unwrap();
         let after_stale = store.get(&cid_big).await.unwrap().unwrap();
-        assert!(after_stale.messages.len() >= 252, "stale full resend wiped newer messages: {}", after_stale.messages.len());
+        assert!(
+            after_stale.messages.len() >= 252,
+            "stale full resend wiped newer messages: {}",
+            after_stale.messages.len()
+        );
 
         // Windowed tail: last 100 messages of current 252 + 2 new -> appends only 2.
         let mut win = after_stale.messages[after_stale.messages.len() - 100..].to_vec();
@@ -226,7 +242,10 @@ mod tests {
         full_252.push(json!({"id": 251}));
         assert_eq!(compute_overlap(&hist, &hist[50..], &full_252), 250);
         // Stale full 200 vs stored 252 (head 200 matches incoming 200) -> overlap 200 (append 0, NO DEL).
-        assert_eq!(compute_overlap(&hist[..200], &hist[50..], &hist[..200]), 200);
+        assert_eq!(
+            compute_overlap(&hist[..200], &hist[50..], &hist[..200]),
+            200
+        );
         // Windowed last 100 + 2 new -> overlap 100 via tail-prefix rule.
         let mut win = hist[150..].to_vec();
         win.push(json!({"id": 250}));
