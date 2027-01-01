@@ -173,7 +173,12 @@ fn fernet_interop_with_python_cryptography() {
 
     // Rust encrypt -> Python decrypt via cryptography.Fernet.
     let rust_token = f.encrypt(b"rust-generated-secret");
-    let py_out = Command::new("/Users/chilikevin/miniconda3/bin/python")
+    let py_bin = if std::path::Path::new("/Users/chilikevin/miniconda3/bin/python").exists() {
+        "/Users/chilikevin/miniconda3/bin/python".to_string()
+    } else {
+        "python3".to_string()
+    };
+    let py_out = Command::new(&py_bin)
         .arg("-c")
         .arg("import sys,base64,hashlib; from cryptography.fernet import Fernet; k=base64.urlsafe_b64encode(hashlib.sha256(b'interop-secret-material').digest()); print(Fernet(k).decrypt(sys.argv[1].encode()).decode())")
         .arg(&rust_token)

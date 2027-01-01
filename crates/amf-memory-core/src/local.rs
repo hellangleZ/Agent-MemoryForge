@@ -624,10 +624,7 @@ impl LocalFileBackend {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            #[cfg(target_os = "macos")]
-            opts.custom_flags(0x100);
-            #[cfg(target_os = "linux")]
-            opts.custom_flags(0o200000);
+            opts.custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = opts
             .open(&abs)
@@ -2706,10 +2703,7 @@ fn read_regular_no_symlink(abs: &Path) -> Result<String, BackendError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "macos")]
-        opts.custom_flags(0x100);
-        #[cfg(target_os = "linux")]
-        opts.custom_flags(0o200000);
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = opts
         .open(abs)

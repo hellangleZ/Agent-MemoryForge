@@ -2,12 +2,20 @@
 
 use amf_agent::replay::{ReplayBundle, RepoContext, RunRecorder};
 use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root")
+        .to_path_buf()
+}
 
 fn python_bin() -> Option<String> {
     [
         std::env::var("PYTHON_BIN").ok(),
-        Some("/Users/chilikevin/miniconda3/bin/python".to_string()),
         Some("python3".to_string()),
     ]
     .into_iter()
@@ -33,7 +41,7 @@ fn python_written_bundle_hashes_identically_in_rust() {
 
     let script = r#"
 import sys, json
-sys.path.insert(0, "/tmp/amf-src-d5519-0")
+sys.path.insert(0, sys.argv[2])
 from agent_memory_framework.replay import RunRecorder, RepoContext
 rec = RunRecorder(
     name="cross-lang-你好😀",
@@ -47,6 +55,7 @@ rec.write_json(sys.argv[1])
         .arg("-c")
         .arg(script)
         .arg(&out_file)
+        .arg(repo_root())
         .output()
         .expect("run python");
     assert!(
@@ -106,7 +115,7 @@ fn rust_written_bundle_hashes_identically_in_python() {
 
     let script = r#"
 import sys, json, hashlib
-sys.path.insert(0, "/tmp/amf-src-d5519-0")
+sys.path.insert(0, sys.argv[2])
 from agent_memory_framework.replay import ReplayBundle, RepoContext
 payload = json.loads(open(sys.argv[1], encoding="utf-8").read())
 repo = RepoContext(**payload["repo"])
@@ -118,6 +127,7 @@ print("OK")
         .arg("-c")
         .arg(script)
         .arg(&out_file)
+        .arg(repo_root())
         .output()
         .expect("run python");
     assert!(
