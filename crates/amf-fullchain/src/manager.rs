@@ -84,24 +84,12 @@ impl FullChainConfig {
         }
     }
 
-    /// Root directory for `logs/full_chain` (Python `_REPO_ROOT`, independent of process cwd).
+    /// Root directory for `logs/full_chain`.
     pub fn log_root_from(explicit: Option<PathBuf>) -> PathBuf {
         if let Some(explicit) = explicit {
             return explicit;
         }
-        for key in ["FULL_CHAIN_REPO_ROOT", "AMF_REPO_ROOT"] {
-            if let Ok(v) = std::env::var(key) {
-                if !v.trim().is_empty() {
-                    return PathBuf::from(v.trim());
-                }
-            }
-        }
-        if let Some(m) = compile_manifest_repo_root() {
-            if m.join("crates").is_dir() {
-                return m;
-            }
-        }
-        std::env::current_dir().unwrap_or_default()
+        Self::default_repo_root()
     }
 
     /// Python `_full_chain_manager_for_ctx`: `t_<tenant>__ws_<workspace>` slug.
@@ -116,9 +104,9 @@ impl FullChainConfig {
         out
     }
 
-    /// Python `_REPO_ROOT` for full-chain logs (`portal_helpers.py` parents[3]) is independent
-    /// of process cwd. Priority: `FULL_CHAIN_REPO_ROOT` / `AMF_REPO_ROOT` env -> source checkout
-    /// root (`CARGO_MANIFEST_DIR/../..` when `crates/` exists) -> current working directory.
+    /// Root directory for full-chain logs/pids in the running deployment.
+    /// Priority: `FULL_CHAIN_REPO_ROOT` / `AMF_REPO_ROOT` env -> runtime current working
+    /// directory. Never embeds the build machine's `CARGO_MANIFEST_DIR` into deployed binaries.
     pub fn default_repo_root() -> PathBuf {
         for key in ["FULL_CHAIN_REPO_ROOT", "AMF_REPO_ROOT"] {
             if let Ok(v) = std::env::var(key) {
@@ -127,20 +115,8 @@ impl FullChainConfig {
                 }
             }
         }
-        if let Some(m) = compile_manifest_repo_root() {
-            if m.join("crates").is_dir() {
-                return m;
-            }
-        }
         std::env::current_dir().unwrap_or_default()
     }
-}
-
-fn compile_manifest_repo_root() -> Option<PathBuf> {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .map(PathBuf::from)
 }
 
 fn slug_fragment(value: &str) -> String {

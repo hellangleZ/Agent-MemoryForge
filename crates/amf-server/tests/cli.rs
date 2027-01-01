@@ -451,7 +451,7 @@ fn explicit_unauth_local_dev_opt_in_and_memory_service_url_not_upstream() {
     // 1a. Without explicit opt-in, missing service key is NOT silently unauthenticated (500).
     let port0 = free_port().to_string();
     let mut closed_srv = spawn_server(
-        &["--host", "127.0.0.1", "--port", &port0],
+        &["--host", "127.0.0.1", "--port", &port0, "--auth-mode", "service"],
         &[("APP_ENV", "development")],
         None,
     );

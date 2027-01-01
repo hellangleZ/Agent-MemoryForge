@@ -510,6 +510,8 @@ async fn gateway_tenant_and_workspace_isolation_end_to_end() {
 
 #[tokio::test]
 async fn service_key_path_and_envelopes_and_status_and_rebuild() {
+    // Python file_first.py gates rebuild on dynamic env AGENT_MEMORY_INDEX_REBUILD_ENABLED=1.
+    std::env::set_var("AGENT_MEMORY_INDEX_REBUILD_ENABLED", "1");
     let (url, _dir) = spawn_server(base_config()).await;
     let c = reqwest::Client::new();
 
@@ -610,7 +612,8 @@ async fn service_key_path_and_envelopes_and_status_and_rebuild() {
         &json!({"tenant_id": "t", "workspace_id": "w"}),
     )
     .await;
-    assert_eq!(s, 200);
+    std::env::remove_var("AGENT_MEMORY_INDEX_REBUILD_ENABLED");
+    assert_eq!(s, 200, "{rb}");
     assert_eq!(rb["data"]["status"], "success");
 
     // Service-key callers must stay in their request body's tenant_id (not a

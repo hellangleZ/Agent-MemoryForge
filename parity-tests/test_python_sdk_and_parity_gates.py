@@ -196,7 +196,10 @@ def test_original_memory_client_roundtrip_against_rust(amf_binary: Path) -> None
         binary=amf_binary,
         auth_mode="unified",
         service_key=DEFAULT_SERVICE_KEY,
-        env={"AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV": "0"},
+        env={
+            "AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV": "0",
+            "AGENT_MEMORY_INDEX_REBUILD_ENABLED": "1",
+        },
     )
     try:
         # Unauthenticated public health check.
