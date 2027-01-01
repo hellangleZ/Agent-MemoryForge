@@ -15,10 +15,8 @@ import {
   Loader2,
   RefreshCw,
   Brain,
-  Layers,
   FileText,
   Hash,
-  Network,
   X
 } from 'lucide-react';
 import { getMemoryStats, memorySearch, memoryGet, rebuildMemoryIndex, MemorySearchResult, MemoryStats } from '@/lib/api';
@@ -198,21 +196,19 @@ function MemoryContent() {
     amber: neutralStatTone,
   };
 
+  // Three canonical memory tiers only: preferences, semantic, stm.
+  // `ltm` is the server-side rollup of preferences + semantic.
   const stm = stats?.stm;
-  const wm = stats?.wm;
   const ltm = stats?.ltm;
-  const graph = stats?.knowledge_graph;
+  const preferences = stats?.preferences;
+  const semantic = stats?.semantic;
   const totalTierSize =
     statValue(stm?.size_bytes) +
-    statValue(wm?.size_bytes) +
     statValue(ltm?.size_bytes);
-  const totalStorageSize = totalTierSize + statValue(graph?.size_bytes);
+  const totalStorageSize = totalTierSize;
   const totalRecords =
     statValue(stm?.count) +
-    statValue(wm?.count) +
-    statValue(ltm?.count) +
-    statValue(graph?.nodes) +
-    statValue(graph?.edges);
+    statValue(ltm?.count);
   const index = indexStatus(stats?.file_first?.index);
   const statsAvailable = Boolean(stats);
 
@@ -262,12 +258,13 @@ function MemoryContent() {
 
     setSearching(true);
     try {
+      // Only the three canonical tiers exist: preferences, semantic, stm.
       const tierMap: Record<string, string[] | undefined> = {
         all: undefined,
         stm: ['stm'],
-        wm: ['wm'],
+        preferences: ['preferences'],
+        semantic: ['semantic'],
         ltm: ['semantic', 'preferences'],
-        kg: ['graph'],
       };
 
       const tiers = tierMap[searchType] ?? undefined;
@@ -445,27 +442,27 @@ function MemoryContent() {
                   </div>
                 </Card>
 
-                {/* WM */}
+                {/* Preferences */}
                 <Card className="p-4">
                   <div className="flex items-center gap-3 mb-3">
                     <div className={cn("w-10 h-10 rounded-xl flex items-center justify-center", statColors.cyan.bg)}>
-                      <Layers className={cn("w-5 h-5", statColors.cyan.icon)} />
+                      <FileText className={cn("w-5 h-5", statColors.cyan.icon)} />
                     </div>
                     <div>
-                      <h3 className={cn("font-medium transition-colors duration-300", isDark ? "text-white" : "text-slate-900")}>WM</h3>
-                      <p className={cn("text-xs transition-colors duration-300", isDark ? "text-slate-500" : "text-slate-500")}>Working Memory</p>
+                      <h3 className={cn("font-medium transition-colors duration-300", isDark ? "text-white" : "text-slate-900")}>Preferences</h3>
+                      <p className={cn("text-xs transition-colors duration-300", isDark ? "text-slate-500" : "text-slate-500")}>User Preferences</p>
                     </div>
                   </div>
                   <div className="space-y-2">
                     <div className="flex justify-between text-sm">
                       <span className={cn("transition-colors duration-300", isDark ? "text-slate-400" : "text-slate-600")}>Items</span>
-                      <span className={cn("font-mono transition-colors duration-300", isDark ? "text-white" : "text-slate-900")}>{statsAvailable ? statValue(wm?.count) : '-'}</span>
+                      <span className={cn("font-mono transition-colors duration-300", isDark ? "text-white" : "text-slate-900")}>{statsAvailable ? statValue(preferences?.count) : '-'}</span>
                     </div>
                     <div className="flex justify-between text-sm">
                       <span className={cn("transition-colors duration-300", isDark ? "text-slate-400" : "text-slate-600")}>Size</span>
-                      <span className={cn("font-mono transition-colors duration-300", isDark ? "text-white" : "text-slate-900")}>{statsAvailable ? formatBytes(statValue(wm?.size_bytes)) : '-'}</span>
+                      <span className={cn("font-mono transition-colors duration-300", isDark ? "text-white" : "text-slate-900")}>{statsAvailable ? formatBytes(statValue(preferences?.size_bytes)) : '-'}</span>
                     </div>
-                    <TierProgress value={memoryTierProgress(wm, totalTierSize)} isDark={isDark} />
+                    <TierProgress value={memoryTierProgress(preferences, totalTierSize)} isDark={isDark} />
                   </div>
                 </Card>
 
@@ -477,7 +474,7 @@ function MemoryContent() {
                     </div>
                     <div>
                       <h3 className={cn("font-medium transition-colors duration-300", isDark ? "text-white" : "text-slate-900")}>LTM</h3>
-                      <p className={cn("text-xs transition-colors duration-300", isDark ? "text-slate-500" : "text-slate-500")}>Long-term Memory</p>
+                      <p className={cn("text-xs transition-colors duration-300", isDark ? "text-slate-500" : "text-slate-500")}>Long-term Memory (preferences + semantic)</p>
                     </div>
                   </div>
                   <div className="space-y-2">
@@ -493,30 +490,27 @@ function MemoryContent() {
                   </div>
                 </Card>
 
-                {/* Knowledge Graph */}
+                {/* Semantic */}
                 <Card className="p-4">
                   <div className="flex items-center gap-3 mb-3">
                     <div className={cn("w-10 h-10 rounded-xl flex items-center justify-center", statColors.pink.bg)}>
-                      <Network className={cn("w-5 h-5", statColors.pink.icon)} />
+                      <Database className={cn("w-5 h-5", statColors.pink.icon)} />
                     </div>
                     <div>
-                      <h3 className={cn("font-medium transition-colors duration-300", isDark ? "text-white" : "text-slate-900")}>Knowledge Graph</h3>
-                      <p className={cn("text-xs transition-colors duration-300", isDark ? "text-slate-500" : "text-slate-500")}>Graph Database</p>
+                      <h3 className={cn("font-medium transition-colors duration-300", isDark ? "text-white" : "text-slate-900")}>Semantic</h3>
+                      <p className={cn("text-xs transition-colors duration-300", isDark ? "text-slate-500" : "text-slate-500")}>Facts & Decisions (workspace-shared)</p>
                     </div>
                   </div>
                   <div className="space-y-2">
                     <div className="flex justify-between text-sm">
-                      <span className={cn("transition-colors duration-300", isDark ? "text-slate-400" : "text-slate-600")}>Nodes</span>
-                      <span className={cn("font-mono transition-colors duration-300", isDark ? "text-white" : "text-slate-900")}>{statsAvailable ? statValue(graph?.nodes) : '-'}</span>
-                    </div>
-                    <div className="flex justify-between text-sm">
-                      <span className={cn("transition-colors duration-300", isDark ? "text-slate-400" : "text-slate-600")}>Edges</span>
-                      <span className={cn("font-mono transition-colors duration-300", isDark ? "text-white" : "text-slate-900")}>{statsAvailable ? statValue(graph?.edges) : '-'}</span>
+                      <span className={cn("transition-colors duration-300", isDark ? "text-slate-400" : "text-slate-600")}>Items</span>
+                      <span className={cn("font-mono transition-colors duration-300", isDark ? "text-white" : "text-slate-900")}>{statsAvailable ? statValue(semantic?.count) : '-'}</span>
                     </div>
                     <div className="flex justify-between text-sm">
                       <span className={cn("transition-colors duration-300", isDark ? "text-slate-400" : "text-slate-600")}>Size</span>
-                      <span className={cn("font-mono transition-colors duration-300", isDark ? "text-white" : "text-slate-900")}>{statsAvailable ? formatBytes(statValue(graph?.size_bytes)) : '-'}</span>
+                      <span className={cn("font-mono transition-colors duration-300", isDark ? "text-white" : "text-slate-900")}>{statsAvailable ? formatBytes(statValue(semantic?.size_bytes)) : '-'}</span>
                     </div>
+                    <TierProgress value={memoryTierProgress(semantic, totalTierSize)} isDark={isDark} />
                   </div>
                 </Card>
 
@@ -632,10 +626,10 @@ function MemoryContent() {
                       )}
                     >
                       <option value="all">All Types</option>
+                      <option value="preferences">Preferences</option>
+                      <option value="semantic">Semantic</option>
                       <option value="stm">STM</option>
-                      <option value="wm">WM</option>
                       <option value="ltm">LTM</option>
-                      <option value="kg">Knowledge Graph</option>
                     </select>
                     <Button onClick={handleSearch} disabled={searching}>
                       {searching ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}

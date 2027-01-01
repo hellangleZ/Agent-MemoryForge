@@ -9,6 +9,91 @@ Rules:
 - Keep original Python files unchanged so parity tests and workers can read them as reference.
 - Do not push the scaffold branch without coordinator authorization.
 
+## 0. 3-tier canonical JSON memory + bitemporal lifecycle (Rust evolved beyond legacy Python)
+
+### Python original vs Rust in this release
+
+- **Python AMF original source** (`agent_memory_framework/`, `agent_memory_service/`, `agent_runtime/`, and
+  `tests/unit`) is **preserved read-only** for reference. CI's `python-original-tests` job runs `tests/unit` against
+  that untouched Python code; it does not test the Rust binaries.
+- The **Rust implementation** has intentionally **evolved beyond legacy Python** in this release:
+  1. **Removed `wm` and `graph` memory tiers** — the supported memory tiers are **exactly `preferences`,
+     `semantic`, `stm`**.
+  2. **Canonical JSON `data` + bitemporal fields** — every `data` object is strict fixed-field (11 keys for
+     `preferences`, 15 for `semantic`, 15 for `stm`) with `occurred_at` / `occurred_from` / `occurred_to` /
+     `valid_from` / `valid_until` / `recorded_at` / `created_at` / `updated_at` / `expires_at` and `relationship`
+     (`{subject, relation, object}`) inline on `semantic` / `stm`.
+  3. **Tolerant salvage** — malformed LLM-extracted fields are repaired with `metadata.format_repaired = true` and
+     `metadata.format_notes`; hard 422 is reserved for removed tiers, truly empty writes, malformed JSON / missing
+     scope, and invalid `as_of` / `valid_at` query formats.
+- Therefore black-box parity tests (`parity-tests -m "not live"`) assert the **new 3-tier Rust contract**, not legacy
+  Python behavior: explicit **422** on `wm` / `graph` (`tier`, `target`, or explicit `tiers`), canonical `data` on
+  `/search` hits, 15-key STM items on `/read`, `exclude_recent_turns`, `as_of` / `valid_at`, `supersedes` /
+  `superseded_by` / `auto_supersede`, TTL on all 3 tiers, and `/context` `stable_prefix` / `dynamic_context`.
+- The former `wm` / `graph` parity assertions were **intentionally replaced** by removal / rejection regression
+  tests (owner-directed breaking change, **zero silent fallback** — `wm`/`graph` writes are never silently stored
+  into `stm` or `semantic`).
+
+### Removed vs replaced (exact contract)
+
+| Legacy concept | New behavior |
+| --- | --- |
+| `POST /v1/memory/write` `tier: "wm"` or `"graph"`, or `target: "wm"` / `"graph"` | **HTTP 422** `"Unsupported tier: wm"` / `"Unsupported tier: graph"` |
+| `POST /v1/memory/read` `tier: "wm"` or `"graph"` | **HTTP 422** `"Unsupported tier: ..."` |
+| `POST /v1/memory/search` explicit `tiers` containing `"wm"` or `"graph"` | **HTTP 422** `"Unsupported tier: ..."` |
+| `task_id` on request bodies | Still accepted (JSON compatibility, never 422 for unknown field); optional metadata tag only — never routed to a `wm` tier |
+| Legacy `wm/` / `graph/` files on disk or rows in older upstream `byrag-mem` | Never appear in `/read`, `/search`, `/retrieve`, `/context`, `/get`, `/stats` |
+| `stats` keys `wm`, `knowledge_graph`, `graph_enabled` | **Gone**. `stats` reports `preferences`, `semantic`, `stm`, `ltm` (`preferences + semantic`), `entries` (total canonical entries), `file_first` |
+| Working memory / task state (`wm`) | Agent runtime / skills / checkpointers. In AMF: built-in Agent step-mode state in conversation session metadata; `amf-task-graph` task artifacts/snapshots in local task-run JSON files (`AMF_TASK_ARTIFACT_DIR`) |
+| `graph` memory tier (`kg_relations` triples, `subject`/`relation`/`obj` writes) | Inline nullable `relationship` field `{subject, relation, object}` inside each `semantic` / `stm` record; queryable via `entity` / `relation` search filters. No `kg_relations` list in distill output anymore |
+| `include_graph`, `include_wm`, `graph_top_k` on `ContextRequest` | Legacy **accepted-and-ignored** — never fetch/return `wm` or `graph` lanes |
+| `AGENT_MEMORY_GRAPH_ENABLED`, `MEMORY_DISTILL_GRAPH_MIN_CONFIDENCE`, `AGENT_MEMORY_WM_TTL_S` | Deprecated & ignored / removed |
+| BY_RAG **document** Neo4j knowledge graph (`graph_context` on `/api/retrieve`) | **NOT removed** — separate document-QA capability; `AGENT_MEMORY_BYRAG_DOCS_*` document fanout unchanged |
+
+### Canonical `data` key sets (locked)
+
+- `preferences` (11): `key`, `value`, `type`, `user_id`, `valid_from`, `valid_until`, `recorded_at`, `created_at`, `updated_at`, `expires_at`, `entry_id`
+- `semantic` (15): `text`, `category`, `tags`, `importance`, `source`, `user_id`, `occurred_at`, `valid_from`, `valid_until`, `recorded_at`, `created_at`, `expires_at`, `supersedes`, `relationship`, `entry_id`
+- `stm` (15): `summary`, `content`, `covers_from_turn`, `covers_to_turn`, `round_id`, `conversation_id`, `key_points`, `occurred_at`, `occurred_from`, `occurred_to`, `recorded_at`, `created_at`, `expires_at`, `relationship`, `entry_id`
+
+Shared contract types live in `crates/amf-contract/src/lib.rs` (`WriteRequest` accepts optional top-level `data`
+(or alias `json`), `supersedes`, `auto_supersede`, `occurred_at`, `occurred_from`, `occurred_to`, `valid_from`,
+`valid_until`, `expires_at`, `ttl_s`, `task_id`; `SearchRequest` adds `as_of`, `valid_at`, `include_superseded`,
+`entity`, `relation`; `ReadRequest` adds `exclude_recent_turns`, `as_of`, `valid_at`, `include_superseded`;
+`ContextRequest` adds `exclude_recent_turns`, `as_of`, `valid_at`, `include_superseded`). Shared canonical helpers
+live in `crates/amf-memory-core/src/canonical.rs` (`PREFERENCES_DATA_KEYS`, `SEMANTIC_DATA_KEYS`, `STM_DATA_KEYS`,
+`normalize_write`, `normalize_search_hit`, `stm_read_item_normalized`, `apply_exclude_recent_turns`,
+`TimeFilters`, `SINGLE_VALUED_RELATIONS`).
+
+### Wire response shapes changed by the refactor
+
+- `/read` `tier: "preferences"`: without `key` → JSON object map `{"<key>": <native value>}`; with `key` → native JSON
+  value (`null` when not found).
+- `/read` `tier: "semantic"` → **422** `"semantic memories are read through search"` on both profiles.
+- `/read` `tier: "stm"` → requires `conversation_id` (422 if missing); JSON array of canonical 15-key items,
+  chronological oldest → newest, `limit` and `exclude_recent_turns` applied.
+- `/search` `data.hits[]`: outer keys `score`, `snippet`, `path`, `line`, `entry_id`, `tier`, `scope`, `memory_kind`,
+  `created_at`, `metadata` **plus `data`** (exact 11/15/15 keys); `snippet` is clean readable text.
+- `/retrieve`: per-query params (`exclude_recent_turns`, `as_of`, `valid_at`, `include_superseded`, `entity`,
+  `relation`) go **inside `queries[]` items**, never on the envelope; `kind: "search"` lanes return hit lists with
+  `data`; `kind: "read"` lanes mirror `/read`; a read lane on `semantic` yields lane-level `ok: false` 422.
+- `/write` response `data`: `entry_id`, `path`, `created_at`, `line_start` (where applicable) plus `superseded`
+  (array of actually superseded `entry_id`s) and `data` (canonical tier JSON object).
+- `/context` response `data`: keeps `content`, `messages`, `backend_calls`, `prefix_stable`, `prompt_chars`,
+  `degraded`, `state` and adds `stable_prefix` (preferences-only, sorted by key) and `dynamic_context` (semantic
+  then STM). `prefix_stable` is `true` only when `!degraded && !truncated && !include_sources` and `content`
+  contains no semantic and no STM lane.
+- Distill `DistillResult`: only `stm_summary`, `semantic_facts`, `preferences`; job summary `written` /
+  `candidate_counts` contain only `"stm"`, `"semantic"`, `"preferences"` (no `"graph"`).
+- `sdk-compat/amf-sdk`: SDK helpers target `preferences`, `semantic`, and `stm` (any `wm` helper methods are
+  removed/deprecated).
+
+Full schema tables, JSON examples, salvage vs 422 rules, and the Prefix Cache best-practice layout are in
+`docs/API_REFERENCE.md` ("Memory tiers and canonical `data` schemas" through "AMF built-in Agent 3-phase memory
+lifecycle"); environment variables and the removed legacy keys are in `docs/CONFIG_REFERENCE.md`.
+
+---
+
 ## 1. Crate and ownership map (5 parallel workers, disjoint write sets)
 
 | Worker | Owned paths (write ONLY here) | Owned HTTP routes | Reference Python source |
@@ -3864,7 +3949,7 @@ v
 | `AGENT_MEMORY_FILE_ROOT` | Honored in Rust (`local.rs:32`) | ``~/.agent_memory_service/workspaces` (Python) / configured root` | agent_memory_service/backends/file_first.py |
 | `AGENT_MEMORY_GATEWAY_ACCESS_TOKEN` | Not read by Rust | `see Python source (agent_memory_lib/client.py)` | agent_memory_lib/client.py |
 | `AGENT_MEMORY_GATEWAY_URL` | Not read by Rust | `see Python source (examples/langchain_gateway_agent.py)` | examples/langchain_gateway_agent.py |
-| `AGENT_MEMORY_GRAPH_ENABLED` | Not read by Rust | `see Python source (agent_memory_service/backends/file_first.py)` | agent_memory_service/backends/file_first.py |
+| `AGENT_MEMORY_GRAPH_ENABLED` | Deprecated & ignored — the `graph` memory tier (`kg_relation`) was removed in the 3-tier refactor; setting it has no effect | `see Python source (agent_memory_service/backends/file_first.py)` | agent_memory_service/backends/file_first.py |
 | `AGENT_MEMORY_INDEX_AUTO_REBUILD_FAILURE_BACKOFF_S` | Not read by Rust | `see Python source (agent_memory_service/backends/file_first.py)` | agent_memory_service/backends/file_first.py |
 | `AGENT_MEMORY_INDEX_AUTO_REBUILD_STALE_CHECK_INTERVAL_S` | Not read by Rust | `see Python source (agent_memory_service/backends/file_first.py)` | agent_memory_service/backends/file_first.py |
 | `AGENT_MEMORY_INDEX_AUTO_REBUILD_STALE_COOLDOWN_S` | Not read by Rust | `see Python source (agent_memory_service/backends/file_first.py)` | agent_memory_service/backends/file_first.py |
@@ -4151,16 +4236,19 @@ Parity with `git show 9496a68:scripts/run_task_graph.py` and `agent_memory_frame
     `__role__...` suffix from base workspace id first) while snapshots stay in the base workspace.
   - Artifact metadata matches Python (`kind: "task_artifact"`, `run_id`, `task_id`, `role`, `agent_id`,
     `depends_on`, `artifact_name`, plus `user_id` in metadata), and snapshot metadata uses `kind: "task_run_snapshot"`.
-  - **Intentional parity adjustments for functional reliability**:
-    1. Per owner/task requirement, `--no-artifacts` suppresses **all** memory writes, including tracking snapshots
-       (in upstream Python `--no-artifacts` left `tracking_enabled=True`, which still wrote snapshots). Normal
-       runs (`--no-artifacts` off) keep `tracking_enabled=True` and persist snapshots just like Python.
-    2. Python's `orchestrator.py` passes `target="wm"` unconditionally, which causes Python and Rust memory
-       services to reject `semantic` (`must use target 'daily'`) and `graph` (`must use target 'graph'`) artifact
-       tiers. This CLI maps each tier to its canonical target (`wm` -> `wm`, `semantic` -> `daily`,
-       `graph` -> `graph`, etc.) and derives `subject`/`relation`/`obj` for `graph` tier writes when the DAG
-       artifact spec omits them, so `wm`, `semantic`, and `graph` artifact persistence all succeed against real
-       storage backends.
+  - **Intentional parity adjustments for functional reliability (3-tier refactor)**:
+    1. Per owner/task requirement, `--no-artifacts` suppresses **all** artifact/snapshot persistence (in upstream
+       Python `--no-artifacts` left `tracking_enabled=True`, which still wrote snapshots).
+    2. Task artifacts and Task Run snapshots are **task state, not memory**. There is no `wm` memory tier and no
+       `graph` memory tier anymore: the Rust `TaskGraphOrchestrator` (`crates/amf-agent/src/task_graph.rs`)
+       persists artifacts/snapshots to **local task-run JSON files** under `AMF_TASK_ARTIFACT_DIR` (fallback
+       `<temp_dir>/amf-task-artifacts`):
+       `<root>/<safe_run_id>/artifacts/<safe_task_id>__<safe_name>.json` and
+       `<root>/<safe_run_id>/snapshots/snapshot_<seq:04>.json`. Artifact `path` is the absolute file path;
+       `entry_id`/`line_start`/`citation` are `null`. Zero `/v1/memory/write` calls are issued for task state, so
+       orchestration never pollutes `semantic` recall. `TaskArtifactSpec.tier` is kept for JSON compatibility
+       (default `"task_state"`) and ignored for routing (the old `wm`/`graph` target mapping and
+       `subject`/`relation`/`obj` derivation were deleted).
 - **`--planner-md` behavior**: reads and uses the file contents verbatim when present. When the default
   `workflows/AUTO_TASK_GRAPH.md` is absent (for example when running an installed binary outside a repo checkout),
   it falls back to embedded default coordinator instructions (exact contents of `workflows/AUTO_TASK_GRAPH.md`
