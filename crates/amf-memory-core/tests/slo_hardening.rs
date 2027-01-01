@@ -24,6 +24,7 @@ fn ctx_req(query: &str) -> ContextRequest {
         query: query.into(),
         user_id: Some("u1".into()),
         conversation_id: Some("c1".into()),
+        task_id: None,
         system_prompt: Some("FIXED_SYSTEM_PROMPT".into()),
         top_k: 5,
         semantic_top_k: None,
@@ -198,7 +199,11 @@ async fn context_times_out_quickly_with_valid_degraded_content_and_no_muse() {
         "context timeout took too long: {elapsed:?}"
     );
     assert!(ctx.degraded, "timeout must mark context degraded");
-    assert!(ctx.prefix_stable);
+    assert!(
+        !ctx.prefix_stable,
+        "degraded context cannot claim prefix_stable"
+    );
+    assert_eq!(ctx.state, "degraded");
     assert!(!ctx.content.is_empty());
     assert!(ctx.content.contains(SDK_MEMORY_CONTEXT_RULES));
     assert!(ctx.content.contains("FIXED_SYSTEM_PROMPT"));

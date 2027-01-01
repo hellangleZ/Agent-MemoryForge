@@ -22,6 +22,7 @@ fn ctx_req(query: &str) -> ContextRequest {
         query: query.into(),
         user_id: Some("u1".into()),
         conversation_id: Some("c1".into()),
+        task_id: None,
         system_prompt: Some("FIXED_SYSTEM_PROMPT_V1".into()),
         top_k: 5,
         semantic_top_k: None,
@@ -141,7 +142,11 @@ async fn retrieve_batch_single_http_call_assembles_exact_context_and_no_jwt() {
         "no per-tier calls on batch success"
     );
     assert_eq!(ctx.backend_calls, 1);
-    assert!(ctx.prefix_stable);
+    assert!(
+        !ctx.prefix_stable,
+        "volatile STM + sources cannot claim prefix_stable"
+    );
+    assert_eq!(ctx.state, "ok");
     assert!(ctx.prompt_chars <= 6000);
     assert_eq!(
         ctx.content.chars().count(),
@@ -154,7 +159,7 @@ async fn retrieve_batch_single_http_call_assembles_exact_context_and_no_jwt() {
     let pos_rules = ctx.content.find(SDK_MEMORY_CONTEXT_RULES).unwrap();
     let pos_pref = ctx.content.find("## User Preferences").unwrap();
     let pos_sem = ctx.content.find("## Relevant Semantic Facts").unwrap();
-    let pos_graph = ctx.content.find("## Knowledge Graph").unwrap();
+    let pos_graph = ctx.content.find("## Relation Triple Memory").unwrap();
     let pos_stm = ctx.content.find("## Recent Conversation Memory").unwrap();
     assert!(pos_sys < pos_rules && pos_rules < pos_pref);
     assert!(pos_pref < pos_sem && pos_sem < pos_graph && pos_graph < pos_stm);
@@ -318,7 +323,7 @@ async fn max_chars_is_strict_and_preserves_fixed_prefix() {
         let ctx = build_context_for(&local, req).await.unwrap();
         assert!(ctx.content.chars().count() <= max_chars);
         assert_eq!(ctx.prompt_chars, ctx.content.chars().count());
-        assert!(ctx.prefix_stable);
+        assert!(!ctx.prefix_stable);
         if max_chars >= 10 {
             assert!(ctx.content.starts_with("ABCDE"));
         } else if max_chars == 5 {

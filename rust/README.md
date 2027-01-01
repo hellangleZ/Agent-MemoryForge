@@ -38,7 +38,7 @@ AMF ships as a single binary (`amf`) with two first-class deployment profiles se
 
 `AGENT_MEMORY_BACKEND` (`file_first` / `byrag_http`) is retained as a legacy alias. If both `AMF_PROFILE` / `--profile` and `AGENT_MEMORY_BACKEND` are set and conflict, `AMF_PROFILE` / `--profile` wins and AMF emits a warning log.
 
-`GET /health`, `GET /readyz`, and `GET /v1/memory/status` expose standardized `mode`, `profile`, `backend`, and `checks{store,retrieve,fts,vector,rerank,decision,llm}` plus `degraded`. `/v1/memory/status` keeps the `{"status":"success","data":...}` envelope and includes `mode`, `profile`, `backend`, `store`, `retrieve`, `bulk_retrieve`, `fts`, `vector`, `rerank`, `decision`, `llm`, `degraded`, `upstream`, `vector_enabled`, `embedding_model`, `rerank_model`, `decision_model`, `llm_model`, `file_root`, and `index_rebuild_required` inside `data`.
+`GET /health`, `GET /readyz`, and `GET /v1/memory/status` all require authentication (`x-agent-memory-service-key` or gateway Bearer JWT; `/metrics` and `/metrics.json` remain unauthenticated for scraping). They expose `mode`, `profile`, `backend`, `degraded`, and real `checks` (`store`, `retrieve`, plus `fts`/`vector`/`decision` when applicable). `/v1/memory/status` keeps the `{"status":"success","data":...}` envelope and reports real capabilities only: `fts`, `vector`, `decision`, `vector_enabled`, `decision_model`, `storage_profile_dual_configured`, `file_root`, and `index_rebuild_required` on `simple`, and `delegated_capabilities` on `byrag` (Qdrant/Neo4j/rerank/vector are reported by upstream BY_RAG under `upstream`, not claimed by AMF). Unused `rerank*`/`llm*`/`embedding_model` (when vector is off) flags are not fabricated from env vars.
 
 ```bash
 # Simple (default) - self-contained, zero external service dependencies
@@ -102,12 +102,12 @@ export MEMORY_SERVICE_API_KEY='<internal-service-key>'
 
 ## External HTTP Contract
 
-Unauthenticated probes: `GET /health` -> `{"status":"healthy",...,"degraded":false}` when healthy; for `byrag` profile it checks upstream `/v1/memory/status` (<=500ms) and bulk retrieve support, returning `"status":"degraded"`, `degraded: true`, `checks.store: false` and `checks.retrieve: false` when BY_RAG is unreachable or `retrieve` degraded when bulk retrieve is disabled. `GET /readyz` -> `200 {"status":"ready"}` (or `503` when the configured BY_RAG upstream is degraded).
+Authenticated probes (`401` without credentials, `401` for bad service keys): `GET /health` -> `200 {"status":"healthy",...,"degraded":false}` when healthy; for `byrag` profile it checks upstream `/v1/memory/status` (<=500ms) and bulk retrieve support, returning `503` with `"status":"degraded"`, `degraded: true`, `checks.store: false` when BY_RAG is unreachable. `GET /readyz` -> `200 {"status":"ready"}` (or `503` `{"status":"not_ready"}` when the configured BY_RAG upstream is degraded).
 
 Authenticated endpoints accept either:
 
-1. **Service-key mode**: `x-agent-memory-service-key: <MEMORY_SERVICE_API_KEY>` with `tenant_id` and `workspace_id` in the JSON body, or
-2. **Gateway JWT mode**: `Authorization: Bearer <jwt>` (HS256 with `AUTH_JWT_SECRET`, audience `portal`, required `sub` + `tenant_id` + `exp`) plus `x-workspace-id` header. Tenant, workspace and `actor_user_id`/`actor_role` are enforced server-side; client-supplied `tenant_id` is ignored.
+1. **Service-key mode**: `x-agent-memory-service-key: <MEMORY_SERVICE_API_KEY>` with `tenant_id` and `workspace_id` in the JSON body (preserved for tenant scoping). Actor identity is server-derived (`actor_user_id="service"`, `actor_role="service"`, or `"admin"` only when `AGENT_MEMORY_SERVICE_ALLOW_PRIVILEGED_SERVICE_ACTOR=1` outside production). Client-supplied `actor_user_id` or privileged `actor_role` (`service`/`admin`/`system`) is rejected with `403`.
+2. **Gateway JWT mode**: `Authorization: Bearer <jwt>` (HS256 with `AUTH_JWT_SECRET`, audience `portal`, required `sub` + `tenant_id` + `exp`) plus `x-workspace-id` header. Tenant, workspace and `actor_user_id`/`actor_role` are derived server-side and always override request body fields; client attempts to elevate `actor_user_id`/`actor_role` are rejected with `403`.
 
 | Method & Path | `data` shape |
 |---|---|
@@ -119,7 +119,7 @@ Authenticated endpoints accept either:
 | `POST /v1/memory/index/rebuild` | `{status: "success", indexed_entries}` (gated by `AGENT_MEMORY_INDEX_REBUILD_ENABLED`) |
 | `GET /v1/memory/status` | `{backend: "file_first" | "byrag_http", ...}` |
 | `POST /v1/memory/delete` | `{deleted: true, path}` (`path` may be `""` or omitted when `entry_id` is given; `simple` resolves `entry_id` within the workspace via the index/disk lookup and applies the same owner ACL; `key` requires `path`; missing both `path` and `entry_id` returns `400`; removes stale index rows) |
-| `POST /v1/memory/context` (alias `/v1/memory/build_context`) | `{messages: [{role: "system", content}], content, backend_calls}` |
+| `POST /v1/memory/context` (alias `/v1/memory/build_context`) | `{messages: [{role: "system", content}], content, backend_calls, prefix_stable, prompt_chars, degraded, state}` |
 
 All error responses use the FastAPI-compatible `{"detail": "..."}` shape with matching status codes (`401`, `403`, `404`, `422`, etc.).
 
@@ -128,20 +128,22 @@ All error responses use the FastAPI-compatible `{"detail": "..."}` shape with ma
 `POST /v1/memory/context` (alias `/v1/memory/build_context`):
 
 - **Batch retrieve path (`byrag` profile)**: when `AGENT_MEMORY_BYRAG_RETRIEVE_ENABLED=true` (default), AMF sends **one** HTTP `POST <AGENT_MEMORY_BYRAG_BASE_URL>/v1/memory/retrieve` request with `{tenant_id, workspace_id, actor_user_id, actor_role, queries:[{name, kind:"read"|"search", tier?, ...}], timeout_ms}` and assembles the exact existing context payload (`backend_calls: 1`). Upstream `404`/`501` or `AGENT_MEMORY_BYRAG_RETRIEVE_ENABLED=false` transparently falls back to the concurrent per-tier fan-out (**at most 4** calls). Per-query `ok: false` results fail open for that section only.
-- **Local `simple` profile**: runs preferences read, STM read, semantic search and graph search concurrently in-process (<=4 backend calls).
+- **Local `simple` profile**: runs preferences read, STM read, semantic search and graph search concurrently in-process (<=4 backend calls), plus WM read when `include_wm=true` and `task_id` is set (<=5 calls when WM is requested). WM is never read without an explicit `task_id`.
 - **Context planner (A102 `/decide` only)**: disabled by default (`CONTEXT_PLANNER_ENABLED=false`) and never calls Muse or an LLM on context, search, or retrieve paths. When `CONTEXT_PLANNER_ENABLED=true`, `ContextPlanner` calls `DECISION_API_URL` (default `http://40.162.41.233:8031/decide`) with `DECISION_API_KEY` Bearer auth (if set), using single-flight concurrency, bounded `429` retries inside a wall-clock budget clamped to **<=150ms** (`CONTEXT_PLANNER_TIMEOUT_MS`, default **150ms**) and per-attempt timeout. Any timeout, non-429 error, exhausted 429s, or low-confidence/unparseable response produces a deterministic **no-plan** fallback (request defaults are preserved).
-- **Retrieve timeout and degraded context**: context `/v1/memory/retrieve` `timeout_ms` defaults to **900ms**, is configurable via `AGENT_MEMORY_BYRAG_RETRIEVE_TIMEOUT_MS`, and is clamped to **100..1000ms**. This is also the total context retrieval budget: when `CONTEXT_PLANNER_ENABLED=true`, the planner consumes at most 150ms of it first and retrieve receives the remaining budget in `timeout_ms` (or returns a valid rules-only degraded context immediately if the planner budget already exhausted it). The budget bounds the client-side wait on batch retrieve and on 404/501 fallback fan-out, so planner + BY_RAG together stay under the <1s SLO. On timeout or upstream failure with `fail_open=true`, AMF returns a valid context payload (`content`, `messages`, `prefix_stable: true`) with `degraded: true` (and `SDK_MEMORY_CONTEXT_RULES` + `system_prompt` always present).
+- **Retrieve timeout and degraded context**: context `/v1/memory/retrieve` `timeout_ms` defaults to **900ms**, is configurable via `AGENT_MEMORY_BYRAG_RETRIEVE_TIMEOUT_MS`, and is clamped to **100..1000ms**. This is also the total context retrieval budget: when `CONTEXT_PLANNER_ENABLED=true`, the planner consumes at most 150ms of it first and retrieve receives the remaining budget in `timeout_ms` (or returns a valid rules-only degraded context immediately if the planner budget already exhausted it). The budget bounds the client-side wait on batch retrieve and on 404/501 fallback fan-out, so planner + BY_RAG together stay under the <1s SLO. On timeout or transient upstream failure with `fail_open=true`, AMF returns a valid context payload (`state: "degraded"`, `degraded: true`, `prefix_stable: false`) with `SDK_MEMORY_CONTEXT_RULES` + `system_prompt` present. `401`/`403` upstream auth errors propagate verbatim even when `fail_open=true`.
 - **Simple-profile query-vector cache**: when `AGENT_MEMORY_VECTOR_ENABLED=true`, the local `simple` vector path caches query embeddings by normalized query (lowercased, whitespace-collapsed) for **60s**. Only the embedding vector is cached, never private memory search results or context results.
 - **Stable prefix and prompt budget**: output order is deterministic:
   1. caller `system_prompt` (if non-empty) followed immediately by `SDK_MEMORY_CONTEXT_RULES`
   2. stable preferences (keys sorted alphabetically)
-  3. stable semantic facts and knowledge graph hits
+  3. stable semantic facts and relation triple memory hits (`## Relation Triple Memory`, wire keys remain `graph` / `kg_relation` / `graph/relations`)
   4. volatile STM and WM sections last
-  `max_chars` is strictly enforced (`content.chars().count() <= max_chars`, `0` yields empty). Responses include `prefix_stable: true` and `prompt_chars`, and counters `context_prefix_stable_total`, `context_retrieve_batch_success`, and `context_retrieve_fanout_fallback` are exported in `/metrics`.
+  `max_chars` is strictly enforced (`content.chars().count() <= max_chars`, `0` yields empty). Under tight budgets stable sections are prioritized over volatile STM/WM and entries are deduplicated across sections. `include_sources: true` appends stable `[am:entry:<entry_id>]` citations. `state` is `"ok"`, `"degraded"`, or `"empty"`; `prefix_stable` is `true` only when retrieval is non-degraded, non-truncated, and no volatile sections or sources were requested. Counters `context_prefix_stable_total`, `context_retrieve_batch_success`, and `context_retrieve_fanout_fallback` are exported in `/metrics`.
 
 ### MCP server for Codex and Claude Code (`amf mcp`)
 
 `amf mcp` is a first-class MCP adapter built into the `amf` binary. It speaks JSON-RPC 2.0 over stdio (`initialize`, `ping`, `tools/list`, `tools/call`, plus notifications and standard JSON-RPC error codes) and can optionally expose a minimal streamable HTTP endpoint at `POST /mcp` via `--http-addr 127.0.0.1:8010` (or `MEMORY_MCP_HTTP_ADDR`). Both transports share the exact same tool schemas and gateway handler. Stdio diagnostics go to stderr only, keeping stdout clean for JSON-RPC frames.
+
+**HTTP MCP authentication:** streamable HTTP MCP requires credentials on every request (including `/mcp` and any other path on that listener — there is no unauthenticated HTTP health route). Set `MEMORY_SERVICE_API_KEY` / `--service-key` (service-key mode; takes precedence over JWT) or `MEMORY_JWT_TOKEN` (`Authorization: Bearer <token>`). Starting `amf mcp --http-addr ...` without credentials fails fast, and an unconfigured router returns `503` while bad/missing caller credentials return `401`.
 
 **MCP boundary (no Muse / no final-answer LLM calls):** when AMF or BY_RAG is exposed to a coding agent over MCP, **final answer generation belongs to the client LLM (Codex, Claude Code, etc.)**, not to AMF. `amf mcp` only exposes the eight memory/context tools `memory_context`, `memory_write`, `memory_search`, `memory_read`, `memory_get`, `memory_delete`, `memory_stats`, `memory_status`, forwarding exclusively to `/v1/memory/*` routes. Neither `amf mcp` nor the AMF `/v1/memory/context` and `/v1/memory/retrieve` paths call Muse, chat completions, or `/api/query`. Optional external models on these paths are limited to A102 **Jina** (query/document embeddings and reranking when vector/rerank flags are enabled) and A102 **Decision** (`/decide` context planner, only when `CONTEXT_PLANNER_ENABLED=true`). `MUSE_*` environment variables are never read or invoked by `amf mcp` or the memory context path; `MuseClient` is only a standalone client utility in `amf-clients`.
 
@@ -155,13 +157,13 @@ Tool input field names are forwarded verbatim to the AMF gateway; there is no ca
 
 | MCP tool | Gateway route | Required fields | Optional wire fields (in addition to env-injected identity fields) |
 |---|---|---|---|
-| `memory_context` | `POST /v1/memory/context` | `query` | `conversation_id`, `user_id`, `workspace_id`, `max_chars`, `top_k`, `tiers`, `scopes`, `memory_kinds`, `path_prefixes`, `tenant_id`, `actor_user_id`, `actor_role` |
-| `memory_write` | `POST /v1/memory/write` | `tier`, `content` | `scope`, `key`, `value`, `subject`, `relation`, `obj`, `metadata`, `conversation_id`, `task_id`, `user_id`, `workspace_id`, `tenant_id`, `actor_user_id`, `actor_role` |
-| `memory_search` | `POST /v1/memory/search` | `query` | `top_k`, `tiers`, `scopes`, `memory_kinds`, `path_prefixes`, `conversation_id`, `task_id`, `user_id`, `workspace_id`, `tenant_id`, `actor_user_id`, `actor_role` |
-| `memory_read` | `POST /v1/memory/read` | `tier` | `query`, `key`, `scopes`, `limit`, `top_k`, `conversation_id`, `task_id`, `user_id`, `workspace_id`, `tenant_id`, `actor_user_id`, `actor_role` |
-| `memory_get` | `POST /v1/memory/get` | `path` | `start_line`, `max_lines`, `user_id`, `workspace_id`, `tenant_id`, `actor_user_id`, `actor_role` |
-| `memory_delete` | `POST /v1/memory/delete` | none (`path` or `entry_id` selects entries; `path` may be `""` or omitted with `entry_id`) | `path`, `key`, `entry_id`, `workspace_id`, `tenant_id`, `actor_user_id`, `actor_role` |
-| `memory_stats` | `POST /v1/memory/stats` | none (`tenant_id`/`workspace_id` may come from env or gateway auth) | `tenant_id`, `workspace_id`, `actor_user_id`, `actor_role` |
+| `memory_context` | `POST /v1/memory/context` | `query` | `conversation_id`, `task_id` (required for WM), `user_id`, `workspace_id`, `max_chars`, `top_k`, `tiers`, `scopes`, `memory_kinds`, `path_prefixes`, `tenant_id` |
+| `memory_write` | `POST /v1/memory/write` | `tier`, `content` | `scope`, `key`, `value`, `subject`, `relation`, `obj`, `metadata`, `conversation_id`, `task_id`, `user_id`, `workspace_id`, `tenant_id` |
+| `memory_search` | `POST /v1/memory/search` | `query` | `top_k`, `tiers`, `scopes`, `memory_kinds`, `path_prefixes`, `conversation_id`, `task_id`, `user_id`, `workspace_id`, `tenant_id` |
+| `memory_read` | `POST /v1/memory/read` | `tier` | `query`, `key`, `scopes`, `limit`, `top_k`, `conversation_id`, `task_id`, `user_id`, `workspace_id`, `tenant_id` |
+| `memory_get` | `POST /v1/memory/get` | `path` | `start_line`, `max_lines`, `user_id`, `workspace_id`, `tenant_id` |
+| `memory_delete` | `POST /v1/memory/delete` | none (`path` or `entry_id` selects entries; `path` may be `""` or omitted with `entry_id`) | `path`, `key`, `entry_id`, `workspace_id`, `tenant_id` |
+| `memory_stats` | `POST /v1/memory/stats` | none (`tenant_id`/`workspace_id` may come from env or gateway auth) | `tenant_id`, `workspace_id` |
 | `memory_status` | `GET /v1/memory/status` | none (no arguments) | none (configured `MEMORY_WORKSPACE_ID` is sent as the `x-workspace-id` header) |
 
 `memory_context` returns the AMF gateway response JSON unchanged (`structuredContent` and JSON text content), shaped like `{"status":"success","data":{"messages":[{"role":"system","content":"..."}],"content":"...","backend_calls":1,"prefix_stable":true,"prompt_chars":123,"degraded":false}}` (the context string lives at `data.content`, not a top-level `context` key).

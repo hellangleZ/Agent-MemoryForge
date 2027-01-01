@@ -20,7 +20,6 @@ use uuid::Uuid;
 const CANONICAL_TIERS: [&str; 5] = ["stm", "wm", "preferences", "semantic", "graph"];
 const PRIVATE_TIERS: [&str; 3] = ["stm", "wm", "preferences"];
 const PRIVILEGED_ROLES: [&str; 3] = ["admin", "system", "service"];
-
 #[derive(Clone)]
 pub struct LocalConfig {
     pub file_root: PathBuf,
@@ -69,7 +68,8 @@ pub struct LocalFileBackend {
     negative_cache: DashMap<String, (Instant, Value)>,
     query_vec_cache: DashMap<String, (Instant, Vec<f32>)>,
     commit_tx: OnceLock<mpsc::Sender<CommitJob>>,
-    embedder: Option<Arc<amf_clients::JinaClient>>,
+    embedder: Arc<amf_clients::JinaClient>,
+    vector_enabled_for_test: bool,
 }
 
 const QUERY_VECTOR_TTL: Duration = Duration::from_secs(60);
@@ -176,12 +176,10 @@ impl LocalFileBackend {
             negative_cache: DashMap::new(),
             query_vec_cache: DashMap::new(),
             commit_tx: OnceLock::new(),
-            embedder: if env_flag("AGENT_MEMORY_VECTOR_ENABLED") {
-                let http = amf_clients::build_http_client(10, 32);
-                Some(Arc::new(amf_clients::JinaClient::from_env(http)))
-            } else {
-                None
-            },
+            embedder: Arc::new(amf_clients::JinaClient::from_env(
+                amf_clients::build_http_client(10, 32),
+            )),
+            vector_enabled_for_test: false,
         })
     }
 
@@ -190,12 +188,50 @@ impl LocalFileBackend {
     }
 
     pub fn with_embedder_for_test(mut self, embedder: Arc<amf_clients::JinaClient>) -> Self {
-        self.embedder = Some(embedder);
+        self.embedder = embedder;
+        self.vector_enabled_for_test = true;
         self
+    }
+
+    /// True when the local vector embedding client is actually used on retrieval.
+    pub fn vector_enabled(&self) -> bool {
+        self.vector_enabled_for_test || env_flag("AGENT_MEMORY_VECTOR_ENABLED")
     }
 
     pub fn cached_query_vector_count(&self) -> usize {
         self.query_vec_cache.len()
+    }
+
+    /// Reconcile every workspace derived index under `file_root` from Markdown
+    /// source-of-truth files. Returns the number of workspaces reconciled.
+    pub fn reconcile_all_workspaces(&self) -> Result<usize, BackendError> {
+        let mut reconciled = 0usize;
+        let entries = std::fs::read_dir(&self.config.file_root)
+            .map_err(|e| BackendError::internal(format!("file_root read_dir: {e}")))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_ws_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                && entry.file_name().to_string_lossy().starts_with("t_")
+                && entry.file_name().to_string_lossy().contains("__ws_");
+            if !is_ws_dir {
+                continue;
+            }
+            let key = path.to_string_lossy().to_string();
+            let idx = if let Some(i) = self.indexes.get(&key) {
+                i.value().clone()
+            } else {
+                let opened = Arc::new(
+                    WorkspaceIndex::open(&path)
+                        .map_err(|e| BackendError::internal(format!("index open: {e}")))?,
+                );
+                self.indexes.insert(key.clone(), opened.clone());
+                opened
+            };
+            self.reconcile_index(&path, &idx)?;
+            self.invalidate_path(&path);
+            reconciled += 1;
+        }
+        Ok(reconciled)
     }
 
     async fn query_embedding(&self, query: &str) -> Option<Vec<f32>> {
@@ -203,7 +239,10 @@ impl LocalFileBackend {
     }
 
     pub async fn query_embedding_with_ttl(&self, query: &str, ttl: Duration) -> Option<Vec<f32>> {
-        let emb = self.embedder.as_ref()?;
+        if !self.vector_enabled() {
+            return None;
+        }
+        let emb = self.embedder.as_ref();
         let key = normalize_vector_query(query);
         if let Some(entry) = self.query_vec_cache.get(&key) {
             if entry.value().0.elapsed() < ttl {
@@ -250,12 +289,56 @@ impl LocalFileBackend {
         if let Some(i) = self.indexes.get(&key) {
             return Ok(i.value().clone());
         }
+        let sqlite_path = ws_root.join(".index").join("index.sqlite");
+        if !sqlite_path.exists() {
+            // Remove orphaned WAL/SHM sidecars so a recreated SQLite file never
+            // attaches a WAL from a deleted database generation.
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = sqlite_path.as_os_str().to_owned();
+                sidecar.push(suffix);
+                let _ = std::fs::remove_file(PathBuf::from(sidecar));
+            }
+        }
         let idx = Arc::new(
             WorkspaceIndex::open(ws_root)
                 .map_err(|e| BackendError::internal(format!("index open: {e}")))?,
         );
+        self.reconcile_index(ws_root, &idx)?;
         self.indexes.insert(key, idx.clone());
         Ok(idx)
+    }
+
+    /// Rebuild the derived index from Markdown files whenever it is missing,
+    /// stale on disk, or has no indexed docs despite Markdown files on disk.
+    fn reconcile_index(
+        &self,
+        ws_root: &Path,
+        idx: &Arc<WorkspaceIndex>,
+    ) -> Result<(), BackendError> {
+        let index_missing = !idx.sqlite_path().exists();
+        let stale = idx.index_is_stale(ws_root);
+        let empty_with_files = idx.is_empty_with_files(ws_root);
+        if !index_missing && !stale && !empty_with_files {
+            return Ok(());
+        }
+        tracing::warn!(
+            workspace = %ws_root.display(),
+            index_missing,
+            stale,
+            empty_with_files,
+            "reconciling file-first index from Markdown files"
+        );
+        self.invalidate_path(ws_root);
+        idx.rebuild_from_files(ws_root)
+            .map_err(|e| BackendError::unavailable(format!("Search index error: {e}")))?;
+        Ok(())
+    }
+
+    fn invalidate_path(&self, ws_root: &Path) {
+        let key = ws_root.to_string_lossy().to_string();
+        self.stats_cache.retain(|k, _| !k.starts_with(&key));
+        self.negative_cache.retain(|k, _| !k.starts_with(&key));
+        self.line_counts.retain(|k, _| !k.starts_with(&key));
     }
 
     async fn lock_ws(&self, tenant: &str, ws: &str) -> OwnedMutexGuard<()> {
@@ -306,6 +389,69 @@ impl LocalFileBackend {
             .retain(|k, _| !k.starts_with(&format!("{tenant}::{ws}::")));
         self.negative_cache
             .retain(|k, _| !k.starts_with(&format!("{tenant}::{ws}::")));
+    }
+
+    /// Normalize TTL metadata for any tier and derive `expires_at_s`.
+    fn normalize_ttl_metadata(
+        &self,
+        metadata: &mut Map<String, Value>,
+    ) -> Result<(), BackendError> {
+        if let Some(ttl) = metadata.get("ttl_s") {
+            let ttl_s = ttl
+                .as_i64()
+                .or_else(|| ttl.as_str().and_then(|s| s.trim().parse().ok()));
+            let n = match ttl_s {
+                Some(n) if n > 0 => n,
+                _ => {
+                    return Err(BackendError::unprocessable(
+                        "ttl_s must be a positive integer",
+                    ))
+                }
+            };
+            metadata.insert("ttl_s".into(), Value::Number(n.into()));
+            if metadata
+                .get("expires_at_s")
+                .and_then(Value::as_f64)
+                .is_none()
+            {
+                metadata.insert("expires_at_s".into(), json!(now_secs_f64() + n as f64));
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete expired Markdown files and their derived index entries across all tiers.
+    fn purge_expired_files(&self, ws_root: &Path, tenant: &str, workspace: &str) {
+        let expired: Vec<(PathBuf, String)> = list_md_files(ws_root)
+            .into_iter()
+            .filter_map(|path| {
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    return None;
+                };
+                let entries = iter_entries(&text);
+                if entries.is_empty() || !entries.iter().all(|e| entry_expired(&e.metadata)) {
+                    return None;
+                }
+                let rel = path
+                    .strip_prefix(ws_root)
+                    .ok()?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                Some((path, rel))
+            })
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        let Ok(idx) = self.index_for(ws_root) else {
+            return;
+        };
+        for (path, rel) in expired {
+            let _ = std::fs::remove_file(&path);
+            let _ = idx.remove_by_path(&rel);
+        }
+        self.invalidate(tenant, workspace);
+        self.invalidate_path(ws_root);
     }
 
     fn append_or_overwrite(
@@ -533,6 +679,7 @@ impl LocalFileBackend {
                 .entry("task_id".to_string())
                 .or_insert(Value::String(t.clone()));
         }
+        self.normalize_ttl_metadata(&mut metadata)?;
 
         let mut content = req.content.trim().to_string();
         let ws_root = self.ws_root(&req.tenant_id, &req.workspace_id)?;
@@ -647,7 +794,8 @@ impl LocalFileBackend {
                     &req.workspace_id,
                     false,
                 )?;
-                if let Some(emb) = &self.embedder {
+                if self.vector_enabled() {
+                    let emb = &self.embedder;
                     if let Ok(Ok(vec)) =
                         tokio::time::timeout(Duration::from_millis(800), emb.embed(&content)).await
                     {
@@ -679,27 +827,6 @@ impl LocalFileBackend {
                     true,
                 )?;
                 metadata.insert("user_id".into(), Value::String(user_id.clone()));
-                if let Some(ttl) = metadata.get("ttl_s") {
-                    let ttl_s = ttl
-                        .as_i64()
-                        .or_else(|| ttl.as_str().and_then(|s| s.trim().parse().ok()));
-                    match ttl_s {
-                        Some(n) if n > 0 => {
-                            metadata.insert("ttl_s".into(), Value::Number(n.into()));
-                            let exp = (SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs_f64())
-                                + n as f64;
-                            metadata.insert("expires_at_s".into(), json!(exp));
-                        }
-                        _ => {
-                            return Err(BackendError::unprocessable(
-                                "ttl_s must be a positive integer",
-                            ))
-                        }
-                    }
-                }
                 if content.is_empty() {
                     let state_obj = coerce_wm_state(metadata.get("state"));
                     content = format!("```json\n{}\n```", Value::Object(state_obj));
@@ -743,7 +870,8 @@ impl LocalFileBackend {
                     &req.workspace_id,
                     false,
                 )?;
-                if let Some(emb) = &self.embedder {
+                if self.vector_enabled() {
+                    let emb = &self.embedder;
                     if let Ok(Ok(vec)) =
                         tokio::time::timeout(Duration::from_millis(800), emb.embed(&content)).await
                     {
@@ -797,7 +925,8 @@ impl LocalFileBackend {
                     &req.workspace_id,
                     false,
                 )?;
-                if let Some(emb) = &self.embedder {
+                if self.vector_enabled() {
+                    let emb = &self.embedder;
                     if let Ok(Ok(vec)) =
                         tokio::time::timeout(Duration::from_millis(800), emb.embed(&content)).await
                     {
@@ -829,6 +958,7 @@ impl LocalFileBackend {
         }
         let ws_root = self.ws_root(&req.tenant_id, &req.workspace_id)?;
         let viewer = viewer_for(req.actor_user_id.as_deref(), req.actor_role.as_deref());
+        self.purge_expired_files(&ws_root, &req.tenant_id, &req.workspace_id);
         let norm_prefixes: Option<Vec<String>> = req.path_prefixes.as_ref().map(|list| {
             list.iter()
                 .map(|p| p.trim_start_matches('/').to_string())
@@ -893,6 +1023,9 @@ impl LocalFileBackend {
             if !viewer_check_hit(&h.tier, &h.metadata, viewer) {
                 continue;
             }
+            if entry_expired(&h.metadata) {
+                continue;
+            }
             let k = (
                 h.path.clone(),
                 h.entry_id.clone().unwrap_or_default(),
@@ -924,6 +1057,7 @@ impl LocalFileBackend {
             )));
         }
         let ws = self.ws_root(&req.tenant_id, &req.workspace_id)?;
+        self.purge_expired_files(&ws, &req.tenant_id, &req.workspace_id);
         let requested_user = req
             .user_id
             .as_deref()
@@ -945,34 +1079,47 @@ impl LocalFileBackend {
                 false,
             )?;
             let last_k = req.limit.or(req.top_k).unwrap_or(15).max(1) as usize;
-            let rel = format!(
-                "stm/{}/{}.md",
-                safe_path_part(&owner, "_global", 32),
-                safe_path_part(&conv_id, "conversation_id", 48)
-            );
+            let mut candidate_rels = Vec::new();
+            if !owner.is_empty() {
+                candidate_rels.push(format!(
+                    "stm/{}/{}.md",
+                    safe_path_part(&owner, "_global", 32),
+                    safe_path_part(&conv_id, "conversation_id", 48)
+                ));
+            }
+            candidate_rels.push(format!("stm/{conv_id}.md"));
             let mut items = Vec::new();
-            if let Ok(text) = std::fs::read_to_string(safe_workspace_path(&ws, &rel)?) {
-                for entry in iter_entries(&text) {
-                    let meta_owner = entry
-                        .metadata
-                        .get("user_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if meta_owner != owner
-                        || !actor_can_read_private(
-                            &req.actor_user_id,
-                            req.actor_role.as_deref(),
-                            meta_owner,
-                        )
-                    {
-                        continue;
+            for rel in candidate_rels {
+                if let Ok(text) = std::fs::read_to_string(safe_workspace_path(&ws, &rel)?) {
+                    for entry in iter_entries(&text) {
+                        if entry_expired(&entry.metadata) {
+                            continue;
+                        }
+                        let meta_owner = entry
+                            .metadata
+                            .get("user_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if meta_owner.is_empty()
+                            || (!owner.is_empty() && meta_owner != owner)
+                            || !actor_can_read_private(
+                                &req.actor_user_id,
+                                req.actor_role.as_deref(),
+                                meta_owner,
+                            )
+                        {
+                            continue;
+                        }
+                        if let Some(summary) = entry
+                            .metadata
+                            .get("stm_summary")
+                            .and_then(|v| v.as_object())
+                        {
+                            items.push(Value::Object(summary.clone()));
+                        }
                     }
-                    if let Some(summary) = entry
-                        .metadata
-                        .get("stm_summary")
-                        .and_then(|v| v.as_object())
-                    {
-                        items.push(Value::Object(summary.clone()));
+                    if !items.is_empty() {
+                        break;
                     }
                 }
             }
@@ -992,17 +1139,36 @@ impl LocalFileBackend {
                 requested_user.as_deref(),
                 false,
             )?;
-            let rel = format!(
-                "wm/{}/{}.md",
-                safe_path_part(&owner, "_global", 32),
-                safe_path_part(&task_id, "task_id", 48)
-            );
-            let abs = safe_workspace_path(&ws, &rel)?;
-            let Ok(text) = std::fs::read_to_string(&abs) else {
+            let mut candidate_rels = Vec::new();
+            if !owner.is_empty() {
+                candidate_rels.push(format!(
+                    "wm/{}/{}.md",
+                    safe_path_part(&owner, "_global", 32),
+                    safe_path_part(&task_id, "task_id", 48)
+                ));
+            }
+            candidate_rels.push(format!("wm/{task_id}.md"));
+            let mut found: Option<(PathBuf, String, String)> = None;
+            for rel in candidate_rels {
+                let abs = safe_workspace_path(&ws, &rel)?;
+                if let Ok(text) = std::fs::read_to_string(&abs) {
+                    found = Some((abs, rel, text));
+                    break;
+                }
+            }
+            let Some((abs, rel, text)) = found else {
                 return Ok(Value::Null);
             };
             let entries = iter_entries(&text);
             if let Some(latest) = entries.last() {
+                if entry_expired(&latest.metadata) {
+                    let _ = std::fs::remove_file(&abs);
+                    if let Ok(index) = self.index_for(&ws) {
+                        let _ = index.remove_by_path(&rel);
+                    }
+                    self.invalidate(&req.tenant_id, &req.workspace_id);
+                    return Ok(Value::Null);
+                }
                 let meta_owner = latest
                     .metadata
                     .get("user_id")
@@ -1017,29 +1183,18 @@ impl LocalFileBackend {
                 {
                     return Err(BackendError::forbidden("memory user scope denied"));
                 }
-                if let Some(exp) = latest.metadata.get("expires_at_s").and_then(|v| v.as_f64()) {
-                    if SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs_f64()
-                        >= exp
-                    {
-                        let _ = std::fs::remove_file(&abs);
-                        let index = self.index_for(&ws)?;
-                        let _ = index.remove_by_path(&rel);
-                        self.invalidate(&req.tenant_id, &req.workspace_id);
-                        return Ok(Value::Null);
+                if let Some(state) = latest.metadata.get("state").and_then(|v| v.as_object()) {
+                    if !state.is_empty() {
+                        return Ok(Value::Object(state.clone()));
                     }
                 }
             }
-            for entry in entries.iter().rev() {
+            for entry in entries.iter().rev().filter(|e| !entry_expired(&e.metadata)) {
                 if let Some(block) = first_json_code_block(&entry.content) {
                     return Ok(Value::Object(block));
                 }
             }
-            return Ok(first_json_code_block(&text)
-                .map(Value::Object)
-                .unwrap_or(Value::Null));
+            return Ok(Value::Null);
         }
 
         if tier == "preferences" {
@@ -1070,6 +1225,9 @@ impl LocalFileBackend {
                     if let Ok(text) = std::fs::read_to_string(safe_workspace_path(&ws, &rel)?) {
                         let mut best = None;
                         for entry in iter_entries(&text) {
+                            if entry_expired(&entry.metadata) {
+                                continue;
+                            }
                             let meta = entry.metadata;
                             if meta.get("user_id").and_then(|v| v.as_str())
                                 != Some(user_id.as_str())
@@ -1114,6 +1272,9 @@ impl LocalFileBackend {
             for p in files {
                 if let Ok(text) = std::fs::read_to_string(&p) {
                     for entry in iter_entries(&text) {
+                        if entry_expired(&entry.metadata) {
+                            continue;
+                        }
                         let meta = entry.metadata;
                         if meta.get("tier").and_then(|v| v.as_str()) != Some("preferences") {
                             continue;
@@ -1176,11 +1337,18 @@ impl LocalFileBackend {
     fn get_inner(&self, req: GetRequest) -> Result<Value, BackendError> {
         require_scope(&req.tenant_id, &req.workspace_id)?;
         let ws = self.ws_root(&req.tenant_id, &req.workspace_id)?;
+        self.purge_expired_files(&ws, &req.tenant_id, &req.workspace_id);
         let rel = req.path.trim().trim_start_matches('/').replace('\\', "/");
         let abs = safe_workspace_path(&ws, &rel)?;
         let text =
             std::fs::read_to_string(&abs).map_err(|_| BackendError::not_found("Not found"))?;
         let tier = rel.split('/').next().unwrap_or("").to_lowercase();
+        if iter_entries(&text)
+            .iter()
+            .all(|e| entry_expired(&e.metadata))
+        {
+            return Err(BackendError::not_found("Not found"));
+        }
         if PRIVATE_TIERS.contains(&tier.as_str())
             && !is_privileged(&req.actor_user_id, req.actor_role.as_deref())
         {
@@ -1402,7 +1570,20 @@ impl MemoryBackend for LocalFileBackend {
         let key = format!("{tenant_id}::{workspace_id}");
         let gen = self.generation.get(&key).map(|g| *g.value()).unwrap_or(0);
         if let Some(cached) = self.stats_cache.get(&format!("{key}::{gen}")) {
-            return Ok(cached.value().1.clone());
+            let mut val = cached.value().1.clone();
+            let ws = self.ws_root(tenant_id, workspace_id)?;
+            let index_path = ws.join(".index/index.sqlite");
+            let stale = self
+                .indexes
+                .get(&ws.to_string_lossy().to_string())
+                .map(|idx| idx.index_is_stale(&ws))
+                .unwrap_or_else(|| amf_index::index_is_stale(&ws, &index_path));
+            if let Some(obj) = val.get_mut("file_first").and_then(Value::as_object_mut) {
+                if let Some(idx_obj) = obj.get_mut("index").and_then(Value::as_object_mut) {
+                    idx_obj.insert("stale".into(), Value::Bool(stale));
+                }
+            }
+            return Ok(val);
         }
         let ws = self.ws_root(tenant_id, workspace_id)?;
         let all_files = list_md_files(&ws);
@@ -1469,11 +1650,19 @@ impl MemoryBackend for LocalFileBackend {
             }
         }
         let index_path = ws.join(".index/index.sqlite");
-        let mtime = std::fs::metadata(&index_path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs_f64());
+        let index_mtime = |p: &Path| -> Option<f64> {
+            std::fs::metadata(p)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs_f64())
+        };
+        let mtime = index_mtime(&index_path);
+        let stale = self
+            .indexes
+            .get(&ws.to_string_lossy().to_string())
+            .map(|idx| idx.index_is_stale(&ws))
+            .unwrap_or_else(|| amf_index::index_is_stale(&ws, &index_path));
         let val = json!({
             "stm": {"count": count_entries(&stm), "size_bytes": size_of(&stm)},
             "wm": {"count": wm.len(), "size_bytes": size_of(&wm)},
@@ -1481,7 +1670,7 @@ impl MemoryBackend for LocalFileBackend {
             "knowledge_graph": {"nodes": nodes.len(), "edges": edges, "size_bytes": size_of(&graph)},
             "file_first": {
                 "files": all_files.len(), "size_bytes": size_of(&all_files), "root": ws.to_string_lossy(),
-                "index": {"path": index_path.to_string_lossy(), "mtime_s": mtime, "stale": false}
+                "index": {"path": index_path.to_string_lossy(), "mtime_s": mtime, "stale": stale}
             }
         });
         self.stats_cache
@@ -1508,7 +1697,7 @@ impl MemoryBackend for LocalFileBackend {
     }
 
     async fn status(&self) -> Value {
-        let vector_enabled = env_flag("AGENT_MEMORY_VECTOR_ENABLED");
+        let vector_enabled = self.vector_enabled();
         json!({
             "backend": "file_first",
             "mode": "simple",
@@ -1521,7 +1710,7 @@ impl MemoryBackend for LocalFileBackend {
             "upstream": Value::Null,
             "file_root": self.config.file_root.to_string_lossy(),
             "index_rebuild_required": false,
-            "graph_enabled": std::env::var("AGENT_MEMORY_GRAPH_ENABLED").unwrap_or_default(),
+            "storage_profile_dual_configured": dual_profile_configured(),
         })
     }
 
@@ -1867,4 +2056,77 @@ fn env_flag(name: &str) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+fn now_secs_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+/// True when an entry's TTL has elapsed.
+/// `expires_at_s` is authoritative; otherwise `created_at + ttl_s` is used when
+/// `created_at` is present, and a bare `ttl_s` with neither timestamp fails closed
+/// (local writes always derive `expires_at_s` at write time).
+pub fn entry_expired(metadata: &Map<String, Value>) -> bool {
+    if let Some(exp) = metadata.get("expires_at_s").and_then(|v| {
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    }) {
+        return now_secs_f64() >= exp;
+    }
+    if let Some(ttl) = metadata.get("ttl_s").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    }) {
+        if ttl <= 0 {
+            return true;
+        }
+        if let Some(created) = metadata.get("created_at") {
+            let created_s = created.as_f64().or_else(|| {
+                created
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+                    .map(|dt| dt.timestamp() as f64 + f64::from(dt.timestamp_subsec_nanos()) / 1e9)
+            });
+            if let Some(ts) = created_s {
+                return now_secs_f64() >= ts + ttl as f64;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// True when both local file-first and BY_RAG HTTP storage settings are present.
+/// Only one backend is authoritative per deployment; simultaneous writes are prohibited.
+pub fn dual_profile_configured() -> bool {
+    let set = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    };
+    let local = set("AGENT_MEMORY_FILE_ROOT") || set("AMF__FILE_ROOT");
+    let byrag = set("AGENT_MEMORY_BYRAG_BASE_URL")
+        || set("BYRAG_BASE_URL")
+        || set("BY_RAG_BASE_URL")
+        || set("AGENT_MEMORY_BYRAG_URL")
+        || set("AMF__BYRAG_BASE_URL")
+        || set("AGENT_MEMORY_BACKEND") && {
+            std::env::var("AGENT_MEMORY_BACKEND")
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase()
+                .starts_with("byrag")
+        }
+        || set("AMF_PROFILE") && {
+            std::env::var("AMF_PROFILE")
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase()
+                .starts_with("byrag")
+        };
+    local && byrag
 }

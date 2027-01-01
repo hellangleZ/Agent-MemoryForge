@@ -185,7 +185,7 @@ impl DecisionClient {
 
     pub async fn route_query(&self, question: &str) -> Option<Value> {
         let questions = serde_json::json!({
-            "need_graph": {"type": "choice", "instructions": "Does answering this user query benefit from Knowledge Graph entity relationships or multi-hop reasoning?", "criteria": {"yes": "Relationship or multi-hop reasoning needed", "no": "Direct fact lookup"}},
+            "need_graph": {"type": "choice", "instructions": "Does answering this user query benefit from relation triple memory or multi-hop reasoning?", "criteria": {"yes": "Relation triple or multi-hop reasoning needed", "no": "Direct fact lookup"}},
             "need_bm25": {"type": "choice", "instructions": "Does this query contain exact names, codes, identifiers, or specific keywords where BM25 lexical matching helps?", "criteria": {"yes": "Exact identifiers or keywords", "no": "Semantic concept"}},
             "need_rerank": {"type": "choice", "instructions": "Should candidate passages be refined with a Cross-Encoder reranker for higher precision?", "criteria": {"yes": "Precision-sensitive query", "no": "Broad or simple query"}}
         });

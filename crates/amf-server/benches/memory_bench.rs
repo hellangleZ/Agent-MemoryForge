@@ -118,6 +118,7 @@ fn bench_memory(c: &mut Criterion) {
                     query: "财务报销".into(),
                     user_id: Some("alice".into()),
                     conversation_id: Some("c1".into()),
+                    task_id: None,
                     system_prompt: None,
                     top_k: 5,
                     semantic_top_k: None,

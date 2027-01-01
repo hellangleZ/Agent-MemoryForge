@@ -1,3 +1,4 @@
+use crate::entry_expired;
 use amf_contract::*;
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};
@@ -293,6 +294,80 @@ fn env_bool(name: &str, default: bool) -> bool {
     }
 }
 
+/// Filter expired items from upstream BY_RAG search/read/retrieve responses when
+/// the upstream exposes `metadata.expires_at_s`, `metadata.ttl_s`, or top-level equivalents.
+fn filter_expired_value(val: Value) -> Value {
+    match val {
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(filter_expired_value)
+                .filter(|item| !item.is_null())
+                .collect(),
+        ),
+        Value::Object(mut obj) => {
+            if let Some(Value::Array(hits)) = obj.get("hits") {
+                let filtered: Vec<Value> =
+                    hits.iter().filter(|h| !item_expired(h)).cloned().collect();
+                obj.insert("hits".into(), Value::Array(filtered));
+            }
+            if let Some(Value::Array(items)) = obj.get("items") {
+                let filtered: Vec<Value> =
+                    items.iter().filter(|h| !item_expired(h)).cloned().collect();
+                obj.insert("items".into(), Value::Array(filtered));
+            }
+            if let Some(Value::Array(results)) = obj.get("results") {
+                if results.iter().any(|r| r.get("ok").is_some()) {
+                    // Batch retrieve envelope: keep every lane result (`ok`/`error`)
+                    // intact and filter expired hits inside each lane's `data`.
+                    let mut updated = results.clone();
+                    for item in &mut updated {
+                        if let Some(data) = item.get_mut("data") {
+                            let filtered = filter_expired_value(std::mem::take(data));
+                            *data = filtered;
+                        }
+                    }
+                    obj.insert("results".into(), Value::Array(updated));
+                } else {
+                    let filtered: Vec<Value> = results
+                        .iter()
+                        .filter(|h| !item_expired(h))
+                        .cloned()
+                        .collect();
+                    obj.insert("results".into(), Value::Array(filtered));
+                }
+            }
+            if obj.contains_key("hits") || obj.contains_key("results") || obj.contains_key("items")
+            {
+                Value::Object(obj)
+            } else if let Some(meta) = obj.get("metadata").and_then(Value::as_object) {
+                if entry_expired(meta) {
+                    Value::Null
+                } else {
+                    Value::Object(obj)
+                }
+            } else if entry_expired(&obj) {
+                Value::Null
+            } else {
+                Value::Object(obj)
+            }
+        }
+        other => other,
+    }
+}
+
+fn item_expired(item: &Value) -> bool {
+    let Some(obj) = item.as_object() else {
+        return false;
+    };
+    if let Some(meta) = obj.get("metadata").and_then(Value::as_object) {
+        if entry_expired(meta) {
+            return true;
+        }
+    }
+    entry_expired(obj)
+}
+
 #[async_trait::async_trait]
 impl MemoryBackend for ByragHttpBackend {
     fn name(&self) -> &str {
@@ -315,16 +390,18 @@ impl MemoryBackend for ByragHttpBackend {
         {
             Ok(v) => {
                 // Normalize raw list into {"hits": [...]} when upstream returns an array
-                if v.is_array() {
-                    Ok(json!({"hits": v}))
+                let filtered = filter_expired_value(v);
+                if filtered.is_array() {
+                    Ok(json!({"hits": filtered}))
                 } else {
-                    Ok(v)
+                    Ok(filtered)
                 }
             }
             Err(e) if self.fail_open_search && e.status != 401 && e.status != 403 => {
                 amf_metrics::METRICS.inc_counter("byrag_fail_open_search");
                 tracing::warn!(status = e.status, "BY_RAG search failed; failing open");
-                Ok(json!({"hits": [], "degraded": true}))
+                let degraded = json!({"hits": [], "degraded": true});
+                Ok(degraded)
             }
             Err(e) if e.status == 401 || e.status == 403 => {
                 amf_metrics::METRICS.inc_counter("byrag_auth_error_search");
@@ -342,7 +419,14 @@ impl MemoryBackend for ByragHttpBackend {
             .request_json(Method::POST, "/v1/memory/read", Some(&body), true)
             .await
         {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                let filtered = filter_expired_value(v);
+                if filtered.is_null() && tier == "preferences" {
+                    Ok(json!({}))
+                } else {
+                    Ok(filtered)
+                }
+            }
             Err(e) if self.fail_open_read && e.status != 401 && e.status != 403 => {
                 amf_metrics::METRICS.inc_counter("byrag_fail_open_read");
                 tracing::warn!(status = e.status, tier = %tier, "BY_RAG read failed; failing open");
@@ -365,6 +449,7 @@ impl MemoryBackend for ByragHttpBackend {
         let body = serde_json::to_value(req)?;
         self.request_json(Method::POST, "/v1/memory/get", Some(&body), true)
             .await
+            .map(filter_expired_value)
     }
 
     async fn delete(&self, req: DeleteRequest) -> Result<Value, BackendError> {
@@ -419,7 +504,7 @@ impl MemoryBackend for ByragHttpBackend {
             .request_json(Method::POST, "/v1/memory/retrieve", Some(&body), true)
             .await
         {
-            Ok(v) => v,
+            Ok(v) => filter_expired_value(v),
             Err(e) if e.status == 404 || e.status == 501 => {
                 self.retrieve_supported.store(false, Ordering::Relaxed);
                 amf_metrics::METRICS.inc_counter("byrag_retrieve_fallback");
@@ -448,6 +533,7 @@ impl MemoryBackend for ByragHttpBackend {
                 "retrieve": if self.retrieve_enabled() { "batch_or_fanout" } else { "fanout" },
                 "bulk_retrieve": self.retrieve_enabled(),
                 "upstream": v,
+                "delegated_capabilities": "Qdrant/Neo4j/rerank/vector are reported by upstream BY_RAG status",
                 "base_url": self.base_url,
                 "degraded": false,
             }),
@@ -458,6 +544,7 @@ impl MemoryBackend for ByragHttpBackend {
                     "retrieve": "fanout",
                     "bulk_retrieve": self.retrieve_enabled(),
                     "base_url": self.base_url,
+                    "delegated_capabilities": "Qdrant/Neo4j/rerank/vector are reported by upstream BY_RAG status",
                     "upstream_error": e.detail,
                     "degraded": true,
                 })

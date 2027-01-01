@@ -25,6 +25,7 @@ fn base_config() -> ApiConfig {
         },
         service_api_key: Some(SERVICE_KEY.into()),
         allow_unauth_local_dev: false,
+        allow_privileged_service_actor: false,
         is_production: false,
         portal_config_path: None,
         strict_workspace_rbac: false,
@@ -62,6 +63,7 @@ async fn simple_profile_status_and_health_expose_capability_contract() {
     let c = reqwest::Client::new();
     let h: Value = c
         .get(format!("{url}/health"))
+        .header("x-agent-memory-service-key", SERVICE_KEY)
         .send()
         .await
         .unwrap()
@@ -75,7 +77,12 @@ async fn simple_profile_status_and_health_expose_capability_contract() {
     assert_eq!(h["degraded"], false);
     assert!(h["checks"]["fts"].is_boolean());
 
-    let r = c.get(format!("{url}/readyz")).send().await.unwrap();
+    let r = c
+        .get(format!("{url}/readyz"))
+        .header("x-agent-memory-service-key", SERVICE_KEY)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 200);
 
     let s: Value = c
@@ -98,24 +105,35 @@ async fn simple_profile_status_and_health_expose_capability_contract() {
         "bulk_retrieve",
         "fts",
         "vector",
-        "rerank",
         "decision",
-        "llm",
         "degraded",
         "upstream",
         "vector_enabled",
-        "embedding_model",
-        "rerank_model",
         "decision_model",
-        "llm_model",
         "file_root",
         "index_rebuild_required",
+        "storage_profile_dual_configured",
     ] {
         assert!(
             !d[field].is_null() || field == "upstream",
             "missing field {field}"
         );
     }
+    for removed in [
+        "rerank",
+        "rerank_model",
+        "llm",
+        "llm_model",
+        "embedding_model",
+    ] {
+        assert!(
+            d.get(removed).is_none(),
+            "unused capability {removed} must not be claimed"
+        );
+    }
+    assert_eq!(h["checks"]["fts"], true);
+    assert!(h["checks"].get("rerank").is_none());
+    assert!(h["checks"].get("llm").is_none());
 }
 
 #[tokio::test]
@@ -208,7 +226,8 @@ async fn gateway_context_uses_one_retrieve_http_call_with_service_key_only() {
     assert_eq!(resp.status(), 200);
     let v: Value = resp.json().await.unwrap();
     assert_eq!(v["data"]["backend_calls"], 1);
-    assert_eq!(v["data"]["prefix_stable"], true);
+    assert_eq!(v["data"]["prefix_stable"], false);
+    assert_eq!(v["data"]["state"], "ok");
     assert!(v["data"]["content"]
         .as_str()
         .unwrap()
@@ -316,7 +335,8 @@ async fn context_http_planner_and_slow_byrag_stay_under_slo_without_muse() {
         "planner+retrieve end-to-end context exceeded 1s: {elapsed:?}"
     );
     assert_eq!(v["data"]["degraded"], true);
-    assert_eq!(v["data"]["prefix_stable"], true);
+    assert_eq!(v["data"]["prefix_stable"], false);
+    assert_eq!(v["data"]["state"], "degraded");
     assert!(v["data"]["content"]
         .as_str()
         .unwrap()
@@ -392,6 +412,7 @@ async fn byrag_health_reflects_upstream_and_retrieve_degradation() {
     b.probe_startup().await;
     let h1: Value = c
         .get(format!("{serve_url}/health"))
+        .header("x-agent-memory-service-key", SERVICE_KEY)
         .send()
         .await
         .unwrap()
@@ -409,6 +430,7 @@ async fn byrag_health_reflects_upstream_and_retrieve_degradation() {
     b.probe_startup().await;
     let h2: Value = c
         .get(format!("{serve_url}/health"))
+        .header("x-agent-memory-service-key", SERVICE_KEY)
         .send()
         .await
         .unwrap()

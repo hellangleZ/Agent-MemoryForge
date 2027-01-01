@@ -384,6 +384,7 @@ async fn build_context_makes_at_most_four_backend_calls() {
             query: "q".into(),
             user_id: Some("u".into()),
             conversation_id: Some("c".into()),
+            task_id: None,
             system_prompt: None,
             top_k: 5,
             semantic_top_k: None,
