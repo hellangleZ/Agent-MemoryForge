@@ -4,7 +4,7 @@
 //! `_validate_workspace_mcp_http_url`, `_validate_workspace_mcp_stdio_command`,
 //! and `plugins.discover_tools_from_mcp` / `discover_tools_grouped`.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
@@ -985,35 +985,50 @@ pub fn builtin_memory_tools() -> BTreeMap<String, Vec<Value>> {
             "retrieve_stm_summaries",
             "memory",
             "Retrieve recent STM summaries only when the user explicitly asks about previous conversation memory or history.",
-            obj_schema(json!({"last_k": {"type": "integer", "default": 15}}), json!([])),
+            obj_schema(
+                json!({"last_k": {"type": "integer", "default": 15}}),
+                json!([]),
+            ),
             "agent_memory_framework.demo_agent:DemoAgent._tool_retrieve_stm_summaries",
         ),
         mcp_style_metadata(
             "retrieve_ltm_preferences",
             "memory",
             "Read user long-term preferences only when the user explicitly asks about a preference, setting, remembered key, or personal memory. Do not call for greetings or general chat.",
-            obj_schema(json!({"key": {"type": "string", "description": "Optional exact preference key."}, "limit": {"type": "integer", "default": 50}}), json!([])),
+            obj_schema(
+                json!({"key": {"type": "string", "description": "Optional exact preference key."}, "limit": {"type": "integer", "default": 50}}),
+                json!([]),
+            ),
             "agent_memory_framework.demo_agent:DemoAgent._tool_retrieve_ltm_preferences",
         ),
         mcp_style_metadata(
             "search_semantic_memories",
             "memory",
             "Search durable semantic facts only when the user explicitly asks about remembered facts, decisions, requirements, or project knowledge. Do not call for greetings or general chat.",
-            obj_schema(json!({"query": {"type": "string"}, "top_k": {"type": "integer", "default": 5}}), json!(["query"])),
+            obj_schema(
+                json!({"query": {"type": "string"}, "top_k": {"type": "integer", "default": 5}}),
+                json!(["query"]),
+            ),
             "agent_memory_framework.demo_agent:DemoAgent._tool_search_semantic_memories",
         ),
         mcp_style_metadata(
             "search_graph_memories",
             "memory",
             "Search knowledge graph relations only when the user explicitly asks about remembered entity relationships or graph facts. Do not call for greetings or general chat.",
-            obj_schema(json!({"query": {"type": "string"}, "top_k": {"type": "integer", "default": 5}}), json!(["query"])),
+            obj_schema(
+                json!({"query": {"type": "string"}, "top_k": {"type": "integer", "default": 5}}),
+                json!(["query"]),
+            ),
             "agent_memory_framework.demo_agent:DemoAgent._tool_search_graph_memories",
         ),
         mcp_style_metadata(
             "manage_working_memory",
             "memory",
             "Manage conversation-scoped working memory only for an active confirmed step-mode task. Do not call for greetings, normal chat, or memory lookup.",
-            obj_schema(json!({"action": {"type": "string"}, "content": {"type": "string"}}), json!(["action"])),
+            obj_schema(
+                json!({"action": {"type": "string"}, "content": {"type": "string"}}),
+                json!(["action"]),
+            ),
             "agent_memory_framework.demo_agent:DemoAgent._tool_manage_working_memory",
         ),
     ];

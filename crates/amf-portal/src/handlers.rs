@@ -2171,27 +2171,19 @@ async fn proxy_memory(
     .await
 }
 
-fn url_host_port(url_str: &str) -> Option<String> {
-    let u = reqwest::Url::parse(url_str).ok()?;
-    let host = u.host_str()?.to_ascii_lowercase();
-    let port = u.port_or_known_default()?;
-    Some(format!("{host}:{port}"))
-}
-
 async fn proxy_memory_http(
     state: &PortalState,
     target_base: &str,
     path: &str,
     body: Value,
-    headers: &HeaderMap,
+    _headers: &HeaderMap,
     ws: &str,
-    host_header: &str,
+    _host_header: &str,
 ) -> Response {
     let url = format!("{}{}", target_base.trim_end_matches('/'), path);
     // `/v1/memory/*` is a direct memory-service route, not `/portal/v1/memory/*`, and redirects are
     // disabled below, so a self/default local target cannot loop through the portal proxy.
     // Never trust the client-supplied Host header to make proxy security decisions.
-    let _ = (host_header, url_host_port(&url));
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -2221,7 +2213,6 @@ async fn proxy_memory_http(
     if let Some(key) = service_key {
         r = r.header("x-agent-memory-service-key", key);
     }
-    let _ = headers;
 
     match r.send().await {
         Ok(resp) => {

@@ -1,16 +1,16 @@
 //! Integration tests for the 39 `/portal/v1/*` routes in `amf-portal`.
 
 use axum::{
+    Router,
     body::Body,
     http::{Request, StatusCode},
     routing::post,
-    Router,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tower::ServiceExt;
 
-use amf_portal::{portal_router, PortalState, PORTAL_V1_ENDPOINTS};
+use amf_portal::{PORTAL_V1_ENDPOINTS, PortalState, portal_router};
 use amf_store::{
     AuthStore, FileConfigStore, InMemoryAuthStore, InMemoryConversationStore, InMemoryObsStore,
     SqliteUsageStore,
@@ -351,10 +351,12 @@ async fn workspace_secrets_inline_extraction_and_apply_ssrf_stdio() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert!(body["detail"]
-        .as_str()
-        .unwrap()
-        .contains("stdio MCP is disabled"));
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("stdio MCP is disabled")
+    );
 }
 
 #[tokio::test]
@@ -579,8 +581,13 @@ async fn memory_proxy_forwards_and_enforces_allowlist_and_scope() {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
+                let service_key = headers
+                    .get("x-agent-memory-service-key")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
                 let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                axum::Json(json!({"status": "success", "data": {"echo": val, "auth": auth}}))
+                axum::Json(json!({"status": "success", "data": {"echo": val, "auth": auth, "service_key": service_key}}))
             },
         ),
     );
@@ -589,7 +596,7 @@ async fn memory_proxy_forwards_and_enforces_allowlist_and_scope() {
             .await;
     });
     let url = format!("http://{addr}");
-    let h = harness_with_url(&url, None).await;
+    let h = harness_with_url(&url, Some("test-memory-service-key")).await;
     let atok = admin_login(&h).await;
 
     let (st, _, body, _) = req(
@@ -603,10 +610,12 @@ async fn memory_proxy_forwards_and_enforces_allowlist_and_scope() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert!(body["detail"]
-        .as_str()
-        .unwrap()
-        .contains("memory_url override is not allowed"));
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("memory_url override is not allowed")
+    );
 
     h.auth
         .create_user("bob", "password123", "t_bob", Some("user"))
@@ -657,7 +666,13 @@ async fn memory_proxy_forwards_and_enforces_allowlist_and_scope() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{text}");
-    assert_eq!(body["data"]["auth"], format!("Bearer {btok}"));
+    assert_eq!(
+        body["data"]["auth"], "",
+        "caller JWT must not be forwarded to the memory service"
+    );
+    assert_eq!(body["data"]["service_key"], "test-memory-service-key");
+    assert_eq!(body["data"]["echo"]["actor_user_id"], "bob");
+    assert_eq!(body["data"]["echo"]["actor_role"], "user");
     assert_eq!(body["data"]["echo"]["tenant_id"], "t_bob");
     assert_eq!(body["data"]["echo"]["user_id"], "bob");
 }

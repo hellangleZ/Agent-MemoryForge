@@ -9,7 +9,7 @@
 //!   never colliding with `/api`, `/v1/*` or Next.js `portal-ui`).
 
 mod handlers;
-mod mcp;
+pub mod mcp;
 mod monitoring;
 
 pub use handlers::PortalMeResponse;

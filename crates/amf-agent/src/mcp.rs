@@ -6,7 +6,7 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -250,11 +250,9 @@ impl StdioMcpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        if let Some(dir) = cwd.as_deref() {
-            let cwd_path = validate_stdio_cwd(dir).map_err(|e| anyhow::anyhow!(e.detail))?;
-            if let Some(p) = cwd_path {
-                cmd.current_dir(p);
-            }
+        if let Some(dir) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let cwd_path = validate_stdio_cwd_path(dir).map_err(|e| anyhow::anyhow!(e.detail))?;
+            cmd.current_dir(cwd_path);
         }
         let mut child = cmd.spawn()?;
         let stdin = child
@@ -596,13 +594,10 @@ impl StreamableHttpMcpClient {
 }
 
 fn no_redirect_client() -> reqwest::Client {
-    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-    if let Ok(c) = builder.build() {
-        return c;
-    }
-    // Last-resort fallback must also disable redirects.
-    builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-    builder.build().unwrap_or_default()
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default()
 }
 
 async fn parse_http_rpc_response(
@@ -779,7 +774,7 @@ pub fn resolve_mcp_server_env(
     if let Some(env_obj) = server.get("env").and_then(Value::as_object) {
         for (k, v) in env_obj {
             let name = k.trim();
-            if name.is_empty() || v.is_null() {
+            if name.is_empty() || v.is_null() || unsafe_stdio_env_key(name) {
                 continue;
             }
             let text = crate::util::py_str(Some(v));
@@ -791,6 +786,9 @@ pub fn resolve_mcp_server_env(
         }
     }
     for name in string_list(server.get("env_from")) {
+        if unsafe_stdio_env_key(&name) {
+            continue;
+        }
         if let Some(v) = source.get(&name).filter(|s| !s.is_empty()) {
             resolved.insert(name, v.clone());
         }
@@ -926,7 +924,9 @@ fn stdio_child_environment(env: &HashMap<String, String>) -> HashMap<String, Str
     // Match Python MCP SDK `get_default_environment()` safe defaults plus locale/tempdir keys.
     // Never inherit AUTH_JWT_SECRET, MEMORY_SERVICE_API_KEY, OPENAI_API_KEY, or PORTAL_SECRETS_KEY.
     let mut out = HashMap::new();
-    for key in ["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER", "LANG", "TMPDIR"] {
+    for key in [
+        "HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER", "LANG", "TMPDIR",
+    ] {
         if let Some(value) = std::env::var_os(key) {
             out.insert(key.to_string(), value.to_string_lossy().into_owned());
         }
@@ -947,11 +947,7 @@ fn resolve_stdio_binary(command: &str) -> Result<PathBuf, anyhow::Error> {
     }
     let found = if cmd.contains('/') || cmd.contains('\\') {
         let p = PathBuf::from(cmd);
-        if p.is_file() {
-            Some(p)
-        } else {
-            None
-        }
+        if p.is_file() { Some(p) } else { None }
     } else {
         which_in_path(cmd)
     }
@@ -961,15 +957,18 @@ fn resolve_stdio_binary(command: &str) -> Result<PathBuf, anyhow::Error> {
 }
 
 fn validate_stdio_cwd(cwd: &str) -> Result<Option<PathBuf>, WorkspaceMcpConfigError> {
+    Ok(Some(validate_stdio_cwd_path(cwd)?))
+}
+
+fn validate_stdio_cwd_path(cwd: &str) -> Result<PathBuf, WorkspaceMcpConfigError> {
     let trimmed = cwd.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(WorkspaceMcpConfigError::bad_request(
             "Invalid workspace stdio cwd",
         ));
     }
-    let canonical = std::fs::canonicalize(trimmed).map_err(|_| {
-        WorkspaceMcpConfigError::bad_request("Workspace stdio cwd does not exist")
-    })?;
+    let canonical = std::fs::canonicalize(trimmed)
+        .map_err(|_| WorkspaceMcpConfigError::bad_request("Workspace stdio cwd does not exist"))?;
     if !canonical.is_dir() {
         return Err(WorkspaceMcpConfigError::bad_request(
             "Workspace stdio cwd must be a directory",
@@ -988,7 +987,7 @@ fn validate_stdio_cwd(cwd: &str) -> Result<Option<PathBuf>, WorkspaceMcpConfigEr
             }
         }
     }
-    Ok(Some(canonical))
+    Ok(canonical)
 }
 
 fn which_in_path(cmd: &str) -> Option<PathBuf> {
@@ -1201,18 +1200,26 @@ pub fn build_workspace_mcp_configs(
             return Ok(());
         }
         validate_workspace_mcp_stdio_command(&cmd)?;
+        let cwd = server
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cwd = match cwd {
+            Some(dir) => {
+                let checked = validate_stdio_cwd(dir)
+                    .map_err(|e| WorkspaceMcpConfigError::bad_request(e.detail))?;
+                checked.map(|p| p.to_string_lossy().into_owned())
+            }
+            None => None,
+        };
         out.clients.insert(
             namespace.clone(),
             McpServerConfig::Stdio {
                 command: cmd,
                 args,
                 env,
-                cwd: server
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
+                cwd,
             },
         );
         out.names.insert(namespace, "stdio".into());
