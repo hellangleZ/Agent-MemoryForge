@@ -547,7 +547,6 @@ impl AgentRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn schedule_distill_enqueue(
         &self,
         ctx: &ChatCallContext,

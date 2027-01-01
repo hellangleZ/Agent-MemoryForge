@@ -3107,10 +3107,7 @@ fn sqlite_file_is_valid(sqlite_path: &Path) -> bool {
     } else {
         (u64::from(page_size), ())
     };
-    if page_size == 0 || meta.len() % page_size != 0 {
-        return false;
-    }
-    true
+    page_size != 0 && meta.len() % page_size == 0
 }
 
 fn compute_index_stale_mtime(ws_root: &Path, sqlite_path: &Path) -> bool {
@@ -3258,9 +3255,9 @@ fn sha1_hex(data: &[u8]) -> String {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (i, bytes) in chunk.chunks_exact(4).enumerate() {
+        for (i, bytes) in chunk.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         }
         for i in 16..80 {

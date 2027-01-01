@@ -197,7 +197,7 @@ impl DecisionClient {
             .decide(
                 Value::String(format!(
                     "User query: {}",
-                    &question.chars().take(1500).collect::<String>()
+                    question.chars().take(1500).collect::<String>()
                 )),
                 questions,
             )

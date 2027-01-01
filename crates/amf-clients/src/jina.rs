@@ -342,7 +342,9 @@ fn parse_embedding(v: Option<&serde_json::Value>) -> Vec<f32> {
             use base64::Engine;
             match base64::engine::general_purpose::STANDARD.decode(s.as_bytes()) {
                 Ok(bytes) => bytes
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect(),
                 Err(_) => Vec::new(),

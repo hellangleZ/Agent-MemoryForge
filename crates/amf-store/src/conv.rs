@@ -86,179 +86,6 @@ fn build_redis_url(
     base
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn redis_url_env_prefers_url_and_applies_password_and_ipv6() {
-        let u = build_redis_url(
-            Some("redis://cache.internal:6380/2"),
-            None,
-            "ignored",
-            "1",
-            "0",
-        );
-        assert_eq!(u, "redis://cache.internal:6380/2");
-
-        let u = build_redis_url(
-            Some("redis://cache.internal:6380/2"),
-            Some("s3cret"),
-            "ignored",
-            "1",
-            "0",
-        );
-        assert!(u.contains("@cache.internal:6380/2"), "{u}");
-        assert!(u.contains("s3cret"), "{u}");
-        assert!(redis::Client::open(u).is_ok());
-
-        let u = build_redis_url(Some(""), Some("pw"), "::1", "6379", "0");
-        assert_eq!(u, "redis://:pw@[::1]:6379/0");
-        assert!(redis::Client::open(u).is_ok());
-
-        let u = build_redis_url(None, None, "::1", "6379", "1");
-        assert_eq!(u, "redis://[::1]:6379/1");
-        assert!(redis::Client::open(u).is_ok());
-    }
-
-    /// Requires `AMF_TEST_REDIS_URL` pointing at a real Redis server (e.g. `redis:7-alpine`).
-    /// Exercises the atomic Lua `put` path, overlap de-duplication, overwrite reset, TTLs, and
-    /// concurrent writers on one `conversation_id`.
-    #[tokio::test]
-    async fn redis_conversation_put_is_atomic_and_dedupes_overlap() {
-        let Ok(url) = std::env::var("AMF_TEST_REDIS_URL") else {
-            // Pure overlap algorithm checks run hermetically even without a live Redis server.
-            overlap_algorithm_handles_full_resend_and_windowed_tail();
-            return;
-        };
-        let store = RedisConversationStore::new(&url, 3600).unwrap();
-        let cid = format!("conv-atomic-{}", uuid::Uuid::new_v4().simple());
-        let meta: serde_json::Map<String, Value> =
-            serde_json::from_value(json!({"k": "v"})).unwrap();
-        let m1 = vec![
-            json!({"role": "user", "content": "u1"}),
-            json!({"role": "assistant", "content": "a1"}),
-        ];
-        store.put(&cid, "u1", &m1, &meta).await.unwrap();
-
-        let m2 = vec![
-            json!({"role": "assistant", "content": "a1"}),
-            json!({"role": "user", "content": "u2"}),
-        ];
-        store.put(&cid, "u1", &m2, &meta).await.unwrap();
-        let got = store.get(&cid).await.unwrap().unwrap();
-        assert_eq!(got.messages.len(), 3, "{got:?}");
-        assert_eq!(got.user_id, "u1");
-        assert_eq!(got.metadata["k"], "v");
-
-        let m3 = vec![json!({"role": "user", "content": "fresh"})];
-        store.put(&cid, "u1", &m3, &meta).await.unwrap();
-        let got2 = store.get(&cid).await.unwrap().unwrap();
-        assert_eq!(got2.messages, m3);
-
-        let ttl: i64 = redis::cmd("TTL")
-            .arg(conversation_messages_key(&cid))
-            .query_async(&mut store.conn().await.unwrap())
-            .await
-            .unwrap();
-        assert!(ttl > 0);
-
-        let cid2 = format!("conv-conc-{}", uuid::Uuid::new_v4().simple());
-        let mut handles = Vec::new();
-        for i in 0..20 {
-            let store_c = RedisConversationStore::new(&url, 3600).unwrap();
-            let cid_c = cid2.clone();
-            let meta_c = meta.clone();
-            handles.push(tokio::spawn(async move {
-                let msgs = vec![
-                    json!({"role": "user", "content": format!("turn-{i}-q")}),
-                    json!({"role": "assistant", "content": format!("turn-{i}-a")}),
-                ];
-                store_c.put(&cid_c, "u1", &msgs, &meta_c).await.unwrap();
-            }));
-        }
-        for h in handles {
-            h.await.unwrap();
-        }
-        let rec = store.get(&cid2).await.unwrap().unwrap();
-        assert!(!rec.messages.is_empty());
-        for m in &rec.messages {
-            assert!(
-                m.get("role").is_some() && m.get("content").is_some(),
-                "{m:?}"
-            );
-        }
-        assert_eq!(
-            rec.messages.len() % 2,
-            0,
-            "no half-batch interleaving: {rec:?}"
-        );
-
-        // P1-9 regression on live Lua path: history > 200 messages.
-        let cid_big = format!("conv-big-{}", uuid::Uuid::new_v4().simple());
-        let big_hist: Vec<Value> = (0..250).map(|i| json!({"role": "user", "id": i})).collect();
-        store.put(&cid_big, "u1", &big_hist, &meta).await.unwrap();
-        let mut full_252 = big_hist.clone();
-        full_252.push(json!({"role": "user", "id": 250}));
-        full_252.push(json!({"role": "assistant", "id": 251}));
-        store.put(&cid_big, "u1", &full_252, &meta).await.unwrap();
-        let after_resend = store.get(&cid_big).await.unwrap().unwrap();
-        assert_eq!(
-            after_resend.messages.len(),
-            252,
-            "full resend 252 must not DEL/wipe or duplicate: {}",
-            after_resend.messages.len()
-        );
-        assert_eq!(after_resend.messages[0]["id"], json!(0));
-        assert_eq!(after_resend.messages[251]["id"], json!(251));
-
-        // Stale full-history resend (200 messages) after concurrent writer appended 3 -> must NOT wipe ids 200..202!
-        store.put(&cid_big, "u1", &big_hist, &meta).await.unwrap();
-        let after_stale = store.get(&cid_big).await.unwrap().unwrap();
-        assert!(
-            after_stale.messages.len() >= 252,
-            "stale full resend wiped newer messages: {}",
-            after_stale.messages.len()
-        );
-
-        // Windowed tail: last 100 messages of current 252 + 2 new -> appends only 2.
-        let mut win = after_stale.messages[after_stale.messages.len() - 100..].to_vec();
-        win.push(json!({"role": "user", "id": 252}));
-        win.push(json!({"role": "assistant", "id": 253}));
-        let prev_len = after_stale.messages.len();
-        store.put(&cid_big, "u1", &win, &meta).await.unwrap();
-        let after_win = store.get(&cid_big).await.unwrap().unwrap();
-        assert_eq!(after_win.messages.len(), prev_len + 2);
-    }
-
-    #[test]
-    fn overlap_algorithm_handles_full_resend_and_windowed_tail() {
-        let hist: Vec<Value> = (0..250).map(|i| json!({"id": i})).collect();
-        // Pure 250 full resend -> overlap 250 (append 0).
-        assert_eq!(compute_overlap(&hist, &hist, &hist), 250);
-        // Full 250 + 2 new -> overlap 250 (append 2).
-        let mut full_252 = hist.clone();
-        full_252.push(json!({"id": 250}));
-        full_252.push(json!({"id": 251}));
-        assert_eq!(compute_overlap(&hist, &hist[50..], &full_252), 250);
-        // Stale full 200 vs stored 252 (head 200 matches incoming 200) -> overlap 200 (append 0, NO DEL).
-        assert_eq!(
-            compute_overlap(&hist[..200], &hist[50..], &hist[..200]),
-            200
-        );
-        // Windowed last 100 + 2 new -> overlap 100 via tail-prefix rule.
-        let mut win = hist[150..].to_vec();
-        win.push(json!({"id": 250}));
-        win.push(json!({"id": 251}));
-        assert_eq!(compute_overlap(&hist, &hist[50..], &win), 100);
-        // Unrelated replacement -> overlap 0 (replace).
-        let repl = vec![json!({"id": 900}), json!({"id": 901})];
-        assert_eq!(compute_overlap(&hist[..200], &hist[50..], &repl), 0);
-        // Empty incoming -> overlap 0, never DEL because messages is empty.
-        assert_eq!(compute_overlap(&hist[..200], &hist[50..], &[]), 0);
-    }
-}
-
 #[async_trait]
 pub trait ConversationStore: Send + Sync {
     async fn get(&self, conversation_id: &str) -> StoreResult<Option<StoredConversation>>;
@@ -811,5 +638,178 @@ impl ConversationStore for SqliteConversationStore {
         )?;
         let _ = json!(null);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redis_url_env_prefers_url_and_applies_password_and_ipv6() {
+        let u = build_redis_url(
+            Some("redis://cache.internal:6380/2"),
+            None,
+            "ignored",
+            "1",
+            "0",
+        );
+        assert_eq!(u, "redis://cache.internal:6380/2");
+
+        let u = build_redis_url(
+            Some("redis://cache.internal:6380/2"),
+            Some("s3cret"),
+            "ignored",
+            "1",
+            "0",
+        );
+        assert!(u.contains("@cache.internal:6380/2"), "{u}");
+        assert!(u.contains("s3cret"), "{u}");
+        assert!(redis::Client::open(u).is_ok());
+
+        let u = build_redis_url(Some(""), Some("pw"), "::1", "6379", "0");
+        assert_eq!(u, "redis://:pw@[::1]:6379/0");
+        assert!(redis::Client::open(u).is_ok());
+
+        let u = build_redis_url(None, None, "::1", "6379", "1");
+        assert_eq!(u, "redis://[::1]:6379/1");
+        assert!(redis::Client::open(u).is_ok());
+    }
+
+    /// Requires `AMF_TEST_REDIS_URL` pointing at a real Redis server (e.g. `redis:7-alpine`).
+    /// Exercises the atomic Lua `put` path, overlap de-duplication, overwrite reset, TTLs, and
+    /// concurrent writers on one `conversation_id`.
+    #[tokio::test]
+    async fn redis_conversation_put_is_atomic_and_dedupes_overlap() {
+        let Ok(url) = std::env::var("AMF_TEST_REDIS_URL") else {
+            // Pure overlap algorithm checks run hermetically even without a live Redis server.
+            overlap_algorithm_handles_full_resend_and_windowed_tail();
+            return;
+        };
+        let store = RedisConversationStore::new(&url, 3600).unwrap();
+        let cid = format!("conv-atomic-{}", uuid::Uuid::new_v4().simple());
+        let meta: serde_json::Map<String, Value> =
+            serde_json::from_value(json!({"k": "v"})).unwrap();
+        let m1 = vec![
+            json!({"role": "user", "content": "u1"}),
+            json!({"role": "assistant", "content": "a1"}),
+        ];
+        store.put(&cid, "u1", &m1, &meta).await.unwrap();
+
+        let m2 = vec![
+            json!({"role": "assistant", "content": "a1"}),
+            json!({"role": "user", "content": "u2"}),
+        ];
+        store.put(&cid, "u1", &m2, &meta).await.unwrap();
+        let got = store.get(&cid).await.unwrap().unwrap();
+        assert_eq!(got.messages.len(), 3, "{got:?}");
+        assert_eq!(got.user_id, "u1");
+        assert_eq!(got.metadata["k"], "v");
+
+        let m3 = vec![json!({"role": "user", "content": "fresh"})];
+        store.put(&cid, "u1", &m3, &meta).await.unwrap();
+        let got2 = store.get(&cid).await.unwrap().unwrap();
+        assert_eq!(got2.messages, m3);
+
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(conversation_messages_key(&cid))
+            .query_async(&mut store.conn().await.unwrap())
+            .await
+            .unwrap();
+        assert!(ttl > 0);
+
+        let cid2 = format!("conv-conc-{}", uuid::Uuid::new_v4().simple());
+        let mut handles = Vec::new();
+        for i in 0..20 {
+            let store_c = RedisConversationStore::new(&url, 3600).unwrap();
+            let cid_c = cid2.clone();
+            let meta_c = meta.clone();
+            handles.push(tokio::spawn(async move {
+                let msgs = vec![
+                    json!({"role": "user", "content": format!("turn-{i}-q")}),
+                    json!({"role": "assistant", "content": format!("turn-{i}-a")}),
+                ];
+                store_c.put(&cid_c, "u1", &msgs, &meta_c).await.unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        let rec = store.get(&cid2).await.unwrap().unwrap();
+        assert!(!rec.messages.is_empty());
+        for m in &rec.messages {
+            assert!(
+                m.get("role").is_some() && m.get("content").is_some(),
+                "{m:?}"
+            );
+        }
+        assert_eq!(
+            rec.messages.len() % 2,
+            0,
+            "no half-batch interleaving: {rec:?}"
+        );
+
+        // P1-9 regression on live Lua path: history > 200 messages.
+        let cid_big = format!("conv-big-{}", uuid::Uuid::new_v4().simple());
+        let big_hist: Vec<Value> = (0..250).map(|i| json!({"role": "user", "id": i})).collect();
+        store.put(&cid_big, "u1", &big_hist, &meta).await.unwrap();
+        let mut full_252 = big_hist.clone();
+        full_252.push(json!({"role": "user", "id": 250}));
+        full_252.push(json!({"role": "assistant", "id": 251}));
+        store.put(&cid_big, "u1", &full_252, &meta).await.unwrap();
+        let after_resend = store.get(&cid_big).await.unwrap().unwrap();
+        assert_eq!(
+            after_resend.messages.len(),
+            252,
+            "full resend 252 must not DEL/wipe or duplicate: {}",
+            after_resend.messages.len()
+        );
+        assert_eq!(after_resend.messages[0]["id"], json!(0));
+        assert_eq!(after_resend.messages[251]["id"], json!(251));
+
+        // Stale full-history resend (200 messages) after concurrent writer appended 3 -> must NOT wipe ids 200..202!
+        store.put(&cid_big, "u1", &big_hist, &meta).await.unwrap();
+        let after_stale = store.get(&cid_big).await.unwrap().unwrap();
+        assert!(
+            after_stale.messages.len() >= 252,
+            "stale full resend wiped newer messages: {}",
+            after_stale.messages.len()
+        );
+
+        // Windowed tail: last 100 messages of current 252 + 2 new -> appends only 2.
+        let mut win = after_stale.messages[after_stale.messages.len() - 100..].to_vec();
+        win.push(json!({"role": "user", "id": 252}));
+        win.push(json!({"role": "assistant", "id": 253}));
+        let prev_len = after_stale.messages.len();
+        store.put(&cid_big, "u1", &win, &meta).await.unwrap();
+        let after_win = store.get(&cid_big).await.unwrap().unwrap();
+        assert_eq!(after_win.messages.len(), prev_len + 2);
+    }
+
+    #[test]
+    fn overlap_algorithm_handles_full_resend_and_windowed_tail() {
+        let hist: Vec<Value> = (0..250).map(|i| json!({"id": i})).collect();
+        // Pure 250 full resend -> overlap 250 (append 0).
+        assert_eq!(compute_overlap(&hist, &hist, &hist), 250);
+        // Full 250 + 2 new -> overlap 250 (append 2).
+        let mut full_252 = hist.clone();
+        full_252.push(json!({"id": 250}));
+        full_252.push(json!({"id": 251}));
+        assert_eq!(compute_overlap(&hist, &hist[50..], &full_252), 250);
+        // Stale full 200 vs stored 252 (head 200 matches incoming 200) -> overlap 200 (append 0, NO DEL).
+        assert_eq!(
+            compute_overlap(&hist[..200], &hist[50..], &hist[..200]),
+            200
+        );
+        // Windowed last 100 + 2 new -> overlap 100 via tail-prefix rule.
+        let mut win = hist[150..].to_vec();
+        win.push(json!({"id": 250}));
+        win.push(json!({"id": 251}));
+        assert_eq!(compute_overlap(&hist, &hist[50..], &win), 100);
+        // Unrelated replacement -> overlap 0 (replace).
+        let repl = vec![json!({"id": 900}), json!({"id": 901})];
+        assert_eq!(compute_overlap(&hist[..200], &hist[50..], &repl), 0);
+        // Empty incoming -> overlap 0, never DEL because messages is empty.
+        assert_eq!(compute_overlap(&hist[..200], &hist[50..], &[]), 0);
     }
 }
