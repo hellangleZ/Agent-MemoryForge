@@ -171,10 +171,27 @@ impl DistillSettings {
     }
 
     pub fn redis_url(&self) -> String {
-        format!(
+        let host = self.redis_host.trim();
+        let host_fmt = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        let mut base = format!(
             "redis://{}:{}/{}",
-            self.redis_host, self.redis_port, self.redis_db
-        )
+            host_fmt, self.redis_port, self.redis_db
+        );
+        if let Ok(pw) = std::env::var("REDIS_PASSWORD") {
+            let pw = pw.trim();
+            if !pw.is_empty() {
+                if let Ok(mut u) = url::Url::parse(&base) {
+                    if u.set_password(Some(pw)).is_ok() {
+                        base = u.to_string();
+                    }
+                }
+            }
+        }
+        base
     }
 
     pub fn llm_config(&self) -> DistillLLMConfig {

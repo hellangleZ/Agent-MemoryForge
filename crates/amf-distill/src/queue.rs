@@ -38,6 +38,17 @@ end
 return removed
 "#;
 
+/// Lease contention: return a popped job we could not lease back to the LEFT end of the main
+/// queue (FIFO back from the perspective of right-pop `BRPOPLPUSH` consumers) atomically, without
+/// disturbing enqueue (`RPUSH`) or pop (`BRPOPLPUSH`) semantics shared with Python workers.
+const REQUEUE_UNLEASED_SCRIPT: &str = r#"
+local removed = redis.call('LREM', KEYS[1], 1, ARGV[1])
+if removed > 0 then
+  redis.call('LPUSH', KEYS[2], ARGV[1])
+end
+return removed
+"#;
+
 pub fn processing_key(settings: &DistillSettings) -> String {
     format!("{}:processing", settings.queue_key)
 }
@@ -133,17 +144,17 @@ pub struct RedisDistillQueue {
 
 impl RedisDistillQueue {
     pub fn new(settings: DistillSettings) -> anyhow::Result<Self> {
-        let url = if let Ok(u) =
-            std::env::var("MEMORY_DISTILL_REDIS_URL").or_else(|_| std::env::var("REDIS_URL"))
-        {
-            if u.trim().is_empty() {
-                settings.redis_url()
-            } else {
-                u
-            }
-        } else {
-            settings.redis_url()
-        };
+        let explicit_url = std::env::var("MEMORY_DISTILL_REDIS_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("REDIS_URL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let url = explicit_url.unwrap_or_else(|| settings.redis_url());
         let client = redis::Client::open(url)?;
         Ok(Self {
             settings,
@@ -353,18 +364,17 @@ impl DistillQueue for RedisDistillQueue {
                 }
             };
             if !self.acquire_lease(&job.job_id, &wid).await.unwrap_or(false) {
-                let _: i64 = redis::cmd("LREM")
-                    .arg(&processing)
-                    .arg(1)
+                // Push back to LEFT (away from `BRPOPLPUSH`'s right pop) instead of right end:
+                // pushing to right end made `BRPOPLPUSH` immediately re-pop the same leased job
+                // and starve other queued jobs behind it. Return `Ok(None)` promptly so the
+                // caller's idle poll backoff (~100ms) applies instead of hot-spinning.
+                let _: i64 = redis::Script::new(REQUEUE_UNLEASED_SCRIPT)
+                    .key(&processing)
+                    .key(&self.settings.queue_key)
                     .arg(&raw)
-                    .query_async(&mut conn)
+                    .invoke_async(&mut conn)
                     .await
                     .unwrap_or(0);
-                let _: () = redis::cmd("RPUSH")
-                    .arg(&self.settings.queue_key)
-                    .arg(&raw)
-                    .query_async(&mut conn)
-                    .await?;
                 return Ok(None);
             }
             let _: Result<(), _> = conn

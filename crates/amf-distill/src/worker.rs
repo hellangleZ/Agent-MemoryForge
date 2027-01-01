@@ -76,6 +76,14 @@ pub fn is_non_retryable_error(err: &str) -> bool {
     ]
     .iter()
     .any(|n| lower.contains(n))
+        || has_http_status_token(&lower, 400)
+        || has_http_status_token(&lower, 422)
+        || lower.contains("unprocessable entity")
+}
+
+fn has_http_status_token(lower: &str, code: u16) -> bool {
+    let needle = code.to_string();
+    lower.split(|c: char| !c.is_ascii_digit()).any(|tok| tok == needle)
 }
 
 fn worker_backoff_sleep_s(attempt: i64) -> f64 {
@@ -495,3 +503,33 @@ pub async fn run_worker_from_env() -> anyhow::Result<i32> {
     .await?;
     Ok(0)
 }
+
+#[cfg(test)]
+mod retry_tests {
+    use super::is_non_retryable_error;
+
+    #[test]
+    fn retry_classification_matches_python_auth_and_validation_rules() {
+        for non_retry in [
+            "HTTP 401: Unauthorized",
+            "HTTP 403: memory user scope denied",
+            "HTTP 400: bad request",
+            "HTTP 422: preferences write requires key",
+            "model_not_found: no such model",
+            "deploymentnotfound",
+        ] {
+            assert!(is_non_retryable_error(non_retry), "expected non-retryable: {non_retry}");
+        }
+        for retryable in [
+            "HTTP 500: Internal server error",
+            "HTTP 502: bad gateway",
+            "HTTP 503: memory service unreachable",
+            "HTTP 429: rate limit exceeded",
+            "HTTP 408: request timeout",
+            "timeout connecting to LLM",
+        ] {
+            assert!(!is_non_retryable_error(retryable), "expected retryable: {retryable}");
+        }
+    }
+}
+

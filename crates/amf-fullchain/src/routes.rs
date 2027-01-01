@@ -49,13 +49,17 @@ impl FullChainState {
     }
 
     fn scoped_manager(&self, tenant_id: &str, workspace_id: &str) -> Arc<FullChainManager> {
-        let scope = format!("{}__{}", tenant_id, workspace_id);
+        let scope = crate::manager::scope_slug(tenant_id, workspace_id);
         {
             let g = self.scoped_managers.lock();
             if let Some(m) = g.get(&scope) {
                 return m.clone();
             }
         }
+        // `self.manager.for_scope` matches Python `_full_chain_manager_for_ctx`:
+        // scope `t_{_slug(tenant)}__ws_{_slug(ws)}`,
+        // logs_dir `{repo_root}/logs/full_chain/{scope}`,
+        // pid_dir `{repo_root}/.runtime/full_chain/{scope}`.
         let m = self.manager.for_scope(tenant_id, workspace_id);
         self.scoped_managers.lock().insert(scope, m.clone());
         m
@@ -634,6 +638,19 @@ fn find_sibling_binary(name: &str, override_env: &str) -> String {
 }
 
 fn build_services(req: &FullChainStartRequest, mgr: &FullChainManager) -> Vec<ManagedService> {
+    let key = ["AGENT_MEMORY_SERVICE_API_KEY", "MEMORY_SERVICE_API_KEY"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|s| s.trim().to_string())
+        .find(|s| !s.is_empty());
+    build_services_with_key(req, mgr, key.as_deref())
+}
+
+fn build_services_with_key(
+    req: &FullChainStartRequest,
+    mgr: &FullChainManager,
+    service_key: Option<&str>,
+) -> Vec<ManagedService> {
     let cwd = mgr.repo_root();
     let amf_bin = find_sibling_binary("amf", "AMF_FULL_CHAIN_AMF_BIN");
     let worker_bin = find_sibling_binary("amf-distill-worker", "AMF_FULL_CHAIN_WORKER_BIN");
@@ -646,9 +663,22 @@ fn build_services(req: &FullChainStartRequest, mgr: &FullChainManager) -> Vec<Ma
         Value::String(req.memory_port.to_string()),
     );
     // Clear MEMORY_SERVICE_URL/AMF_GATEWAY_UPSTREAM inherited from a gateway parent so the
-    // spawned memory service never proxies /v1/memory/* to itself (main.rs binds upstream-url to MEMORY_SERVICE_URL).
+    // spawned memory service never proxies /v1/memory/* to itself. `crates/amf-server/src/main.rs`
+    // binds `--upstream-url` only to `AMF_GATEWAY_UPSTREAM` and filters empty strings, so `""`
+    // clears the inherited upstream without creating an `Some("")` upstream.
     memory_env.insert("MEMORY_SERVICE_URL".into(), Value::String(String::new()));
     memory_env.insert("AMF_GATEWAY_UPSTREAM".into(), Value::String(String::new()));
+
+    // Guarantee both spawned services share a non-empty service key and never shadow
+    // `AGENT_MEMORY_SERVICE_API_KEY` with an empty `MEMORY_SERVICE_API_KEY` (audit H10:
+    // `lib.rs` checks `MEMORY_SERVICE_API_KEY` before `AGENT_MEMORY_SERVICE_API_KEY`).
+    if let Some(key) = service_key {
+        memory_env.insert("MEMORY_SERVICE_API_KEY".into(), Value::String(key.to_string()));
+        memory_env.insert("AGENT_MEMORY_SERVICE_API_KEY".into(), Value::String(key.to_string()));
+    } else {
+        // Parent has neither key set: remove any empty shadowing key rather than set `""`.
+        memory_env.insert("MEMORY_SERVICE_API_KEY".into(), Value::Null);
+    }
 
     let mut gateway_env = Map::new();
     gateway_env.insert("AMF_HOST".into(), Value::String("0.0.0.0".into()));
@@ -661,6 +691,12 @@ fn build_services(req: &FullChainStartRequest, mgr: &FullChainManager) -> Vec<Ma
         "AMF_GATEWAY_UPSTREAM".into(),
         Value::String(mem_url.clone()),
     );
+    if let Some(key) = service_key {
+        gateway_env.insert("MEMORY_SERVICE_API_KEY".into(), Value::String(key.to_string()));
+        gateway_env.insert("AGENT_MEMORY_SERVICE_API_KEY".into(), Value::String(key.to_string()));
+    } else {
+        gateway_env.insert("MEMORY_SERVICE_API_KEY".into(), Value::Null);
+    }
 
     let mut list = vec![
         ManagedService {
@@ -722,13 +758,15 @@ async fn parse_start_body(req: axum::extract::Request) -> Result<FullChainStartR
 async fn wait_http_ok(url: &str, timeout_s: f64) -> bool {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(300))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
     let deadline = std::time::Instant::now() + Duration::from_secs_f64(timeout_s.max(0.5));
     while std::time::Instant::now() < deadline {
         if let Ok(resp) = client.get(url).send().await {
-            if (200..500).contains(&resp.status().as_u16()) {
+            let code = resp.status().as_u16();
+            if (200..300).contains(&code) || (400..500).contains(&code) {
                 return true;
             }
         }
@@ -747,6 +785,13 @@ async fn full_chain_start_inner(
     }
     if let Err(e) = validate_port(req_body.gateway_port, "gateway") {
         return error_response(e);
+    }
+    if req_body.require_dependencies_healthy
+        && !crate::manager::is_safe_health_check_url(&req_body.memory_url)
+    {
+        return error_response(FullChainError::InvalidInput(
+            "invalid memory_url: only http/https URLs without userinfo are allowed".into(),
+        ));
     }
     let mgr = state.scoped_manager(&ctx.tenant_id, &ctx.workspace_id);
     let services = build_services(&req_body, &mgr);
@@ -862,5 +907,184 @@ mod tests {
         assert_eq!(split_python_lines("a\nb\nc\n"), vec!["a", "b", "c"]);
         assert_eq!(split_python_lines("a\r\nb\r\nc"), vec!["a", "b", "c"]);
         assert!(split_python_lines("").is_empty());
+    }
+
+    struct TestDir(std::path::PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "amf-fc-unit-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn scoped_manager_matches_python_full_chain_dir_convention() {
+        // Expected strings computed by running Python `portal_helpers._full_chain_manager_for_ctx`
+        // on `/tmp/amf-src-d5519-0` (its `_REPO_ROOT` is the repository root).
+        let tmp = TestDir::new();
+        let root = tmp.0.as_path();
+        let cfg = FullChainConfig::from_env(Some(root.to_path_buf()));
+        assert_eq!(cfg.logs_dir, root.join("logs/full_chain"));
+        assert_eq!(cfg.pid_dir, root.join(".runtime/full_chain"));
+        assert_eq!(cfg.repo_root, root);
+        let state = FullChainState::new(FullChainManager::new(cfg));
+
+        let cases: [(&str, &str, &str); 5] = [
+            ("t_acme", "ws_1", "t_t_acme__ws_ws_1"),
+            ("default", "ws_default", "t_default__ws_ws_default"),
+            ("团队 A/1", "ws-1.2_中文", "t_团队_A_1__ws_ws-1.2_中文"),
+            ("", "", "t_unknown__ws_unknown"),
+            (
+                "a!@#b/c\\d:e?f*g",
+                "ws (test)#1",
+                "t_a___b_c_d_e_f_g__ws_ws__test__1",
+            ),
+        ];
+        for (tenant, ws, expected_scope) in cases {
+            let m = state.scoped_manager(tenant, ws);
+            assert_eq!(m.config.logs_dir, root.join("logs/full_chain").join(expected_scope));
+            assert_eq!(
+                m.config.pid_dir,
+                root.join(".runtime/full_chain").join(expected_scope)
+            );
+            assert_eq!(m.repo_root(), root);
+            assert!(m.config.logs_dir.is_dir());
+            assert!(m.config.pid_dir.is_dir());
+        }
+
+        // Two scopes with distinct raw IDs that differ only after char 128 share the Python slug dir.
+        let long_a = format!("{}a", "x".repeat(140));
+        let long_b = format!("{}b", "x".repeat(140));
+        let expected_scope = format!("t_{}__ws_{}", "x".repeat(128), "w".repeat(128));
+        assert_eq!(
+            crate::manager::scope_slug(&long_a, &"w".repeat(150)),
+            expected_scope
+        );
+        assert_eq!(
+            crate::manager::scope_slug(&long_b, &"w".repeat(150)),
+            expected_scope
+        );
+        let cjk_long = format!("{}尾", "团".repeat(150));
+        assert_eq!(
+            crate::manager::scope_slug(&cjk_long, "ws"),
+            format!("t_{}__ws_ws", "团".repeat(128))
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_manager_sees_python_style_pid_and_log_files() {
+        let tmp = TestDir::new();
+        let root = tmp.0.as_path();
+        let cfg = FullChainConfig::from_env(Some(root.to_path_buf()));
+        let state = FullChainState::new(FullChainManager::new(cfg));
+        let m = state.scoped_manager("团队 A/1", "ws-1.2_中文");
+        let expected = root
+            .join("logs/full_chain")
+            .join("t_团队_A_1__ws_ws-1.2_中文");
+        assert_eq!(m.logs_dir(), expected);
+        std::fs::write(expected.join("gateway.log"), "line1\nline2\n").unwrap();
+        assert_eq!(
+            m.logs_path("gateway"),
+            Some(expected.join("gateway.log").canonicalize().unwrap())
+        );
+        assert!(m.status().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn opt_in_cross_language_visibility_with_python_manager_files() {
+        let Ok(root) = std::env::var("AMF_FULL_CHAIN_CROSS_TEST_ROOT") else {
+            return;
+        };
+        let expected_pid: u32 = std::env::var("AMF_FULL_CHAIN_CROSS_TEST_PID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let root = std::path::PathBuf::from(root);
+        let cfg = FullChainConfig::from_env(Some(root.clone()));
+        let state = FullChainState::new(FullChainManager::new(cfg));
+        let m = state.scoped_manager("团队 A/1", "ws-1.2_中文");
+        let status = m.status().await;
+        assert_eq!(
+            status.get("gateway").map(|p| p.pid),
+            Some(expected_pid),
+            "Rust manager must read Python-written PID file at {:?}: {status:?}",
+            m.config.pid_dir
+        );
+        let lp = m.logs_path("gateway").expect("log path shared with Python");
+        assert_eq!(
+            lp,
+            root.join("logs/full_chain/t_团队_A_1__ws_ws-1.2_中文/gateway.log")
+        );
+    }
+
+    #[test]
+    fn spawned_memory_and_gateway_env_keys_are_coherent() {
+        let tmp = TestDir::new();
+        let mgr = FullChainManager::new(FullChainConfig::from_env(Some(
+            tmp.0.clone(),
+        )));
+        let req = FullChainStartRequest {
+            memory_port: 18081,
+            gateway_port: 18080,
+            ..Default::default()
+        };
+
+        let services = build_services_with_key(&req, &mgr, Some("agent-key-123"));
+        let mem_env = &services[0].env;
+        let gw_env = &services[1].env;
+        assert_eq!(mem_env["MEMORY_SERVICE_URL"], json!(""));
+        assert_eq!(mem_env["AMF_GATEWAY_UPSTREAM"], json!(""));
+        assert_eq!(mem_env["MEMORY_SERVICE_API_KEY"], json!("agent-key-123"));
+        assert_eq!(mem_env["AGENT_MEMORY_SERVICE_API_KEY"], json!("agent-key-123"));
+        assert_eq!(
+            gw_env["AMF_GATEWAY_UPSTREAM"],
+            json!("http://127.0.0.1:18081")
+        );
+        assert_eq!(gw_env["MEMORY_SERVICE_API_KEY"], json!("agent-key-123"));
+        assert_eq!(gw_env["AGENT_MEMORY_SERVICE_API_KEY"], json!("agent-key-123"));
+
+        let services_unset = build_services_with_key(&req, &mgr, None);
+        // Must never set MEMORY_SERVICE_API_KEY: "" which would shadow AGENT_MEMORY_SERVICE_API_KEY.
+        assert_eq!(services_unset[0].env["MEMORY_SERVICE_API_KEY"], Value::Null);
+        assert_eq!(services_unset[1].env["MEMORY_SERVICE_API_KEY"], Value::Null);
+    }
+
+    #[test]
+    fn health_check_url_and_redirect_policy_are_hardened() {
+        assert!(crate::manager::is_safe_health_check_url("http://127.0.0.1:8001"));
+        assert!(crate::manager::is_safe_health_check_url("https://localhost:8001/mem"));
+        assert!(!crate::manager::is_safe_health_check_url("file:///etc/passwd"));
+        assert!(!crate::manager::is_safe_health_check_url("ftp://127.0.0.1/x"));
+        assert!(!crate::manager::is_safe_health_check_url("http://user:pass@127.0.0.1:8001"));
+        assert!(!crate::manager::is_safe_health_check_url("http://user@127.0.0.1:8001"));
+        assert!(!crate::manager::is_safe_health_check_url("not a url"));
+    }
+
+    #[test]
+    fn unknown_service_and_traversal_log_names_are_rejected() {
+        let tmp = TestDir::new();
+        let mut cfg = FullChainConfig::from_env(Some(tmp.0.clone()));
+        cfg.logs_dir = tmp.0.join("logs");
+        cfg.pid_dir = tmp.0.join("pids");
+        let mgr = FullChainManager::new(cfg);
+        std::fs::write(mgr.config.logs_dir.join("gateway.log"), "ok\n").unwrap();
+        std::fs::write(mgr.config.logs_dir.join("evil_service.log"), "other\n").unwrap();
+        assert!(mgr.logs_path("gateway").is_some());
+        assert!(mgr.logs_path("memory_service").is_none());
+        assert!(mgr.logs_path("evil_service").is_none());
+        assert!(mgr.logs_path("nonexistent_service_xyz").is_none());
+        assert!(mgr.logs_path("a..b").is_none());
+        assert!(mgr.logs_path("../gateway").is_none());
+        assert!(mgr.logs_path("..").is_none());
     }
 }
