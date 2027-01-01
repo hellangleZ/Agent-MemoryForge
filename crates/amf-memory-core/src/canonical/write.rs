@@ -262,15 +262,16 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
 
     match tier.as_str() {
         "preferences" => {
-            // Key precedence: data.key -> req.key -> metadata.key -> parse "k:v" from data string or content.
+            // Key precedence: data.key -> metadata.key -> req.key -> parse "k:v" from data string or content.
+            // (`metadata.key` wins over the legacy top-level `key` field; established Python parity.)
             let mut raw_key = data_map
                 .and_then(|m| m.get("key"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .or_else(|| req.key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-                .or_else(|| req.metadata.get("key").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+                .or_else(|| req.metadata.get("key").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .or_else(|| req.key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
             let mut inline_value: Option<Value> = None;
             if raw_key.is_none() {
                 if let Some(src) = data_str_or_text(req.data.as_ref()).or_else(|| {
@@ -306,11 +307,12 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
                 true,
             )?;
             // value native type: preserve exactly what caller passed.
+            // Precedence: data.value -> metadata.value -> legacy top-level `value`.
             let value = if let Some(v) = data_map.and_then(|m| m.get("value")) {
                 v.clone()
-            } else if let Some(v) = &req.value {
-                v.clone()
             } else if let Some(v) = req.metadata.get("value") {
+                v.clone()
+            } else if let Some(v) = &req.value {
                 v.clone()
             } else if let Some(v) = inline_value {
                 v

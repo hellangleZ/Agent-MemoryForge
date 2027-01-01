@@ -1362,10 +1362,13 @@ mod tests {
         }
         for shared in ["semantic"] {
             assert!(tier_visible(shared, &owner_meta, Some(None)));
+            assert!(tier_visible(shared, &missing_meta, Some(None)));
+            assert!(tier_visible(shared, &null_meta, Some(None)));
         }
         for removed in ["wm", "graph", "unknown", ""] {
             assert!(!tier_visible(removed, &owner_meta, Some(None)));
-            assert!(tier_visible(shared, &missing_meta, Some(None)));
+            assert!(!tier_visible(removed, &missing_meta, Some(None)));
+            assert!(!tier_visible(removed, &null_meta, Some(None)));
         }
 
         // Case 2b: empty-string inner owner (`Some(Some(""))`) also hides private.
