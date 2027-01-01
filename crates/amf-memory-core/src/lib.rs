@@ -17,7 +17,7 @@ pub use local::key_mapping;
 pub use local::pgvector;
 pub use local::text_proc;
 pub use local::{
-    build_neo4j_graph_statement, dual_profile_configured, embedding_timeout_ms_from, entry_expired,
+    dual_profile_configured, embedding_timeout_ms_from, entry_expired,
     format_memory_search_event, normalize_pref_key, normalize_vector_query, LocalConfig,
     LocalFileBackend,
 };

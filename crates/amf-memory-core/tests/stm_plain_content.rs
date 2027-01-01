@@ -1,16 +1,17 @@
 //! Regression tests: plain-content STM writes (without `metadata.stm_summary`) must be
-//! readable via `/read` and rendered in context, while legacy `stm_summary` stays intact
-//! and cross-user owner isolation stays strict.
+//! readable via `/read` as canonical 15-key STM items and rendered once in context,
+//! while legacy `stm_summary` stays salvageable and cross-user owner isolation stays strict.
 
 use amf_contract::{ContextRequest, MemoryBackend, ReadRequest, WriteRequest};
+use amf_memory_core::canonical::STM_DATA_KEYS;
 use amf_memory_core::{build_context_for, LocalConfig, LocalFileBackend};
+use serde_json::{json, Value};
+use std::sync::Arc;
 
 fn base_ctx() -> ContextRequest {
     serde_json::from_value(json!({"tenant_id": "t_stm", "workspace_id": "ws_stm", "query": "摘要", "actor_user_id": "alice", "actor_role": "user"}))
         .unwrap()
 }
-use serde_json::{json, Value};
-use std::sync::Arc;
 
 fn backend(root: &std::path::Path) -> Arc<LocalFileBackend> {
     Arc::new(
@@ -31,19 +32,11 @@ fn stm_write(owner: &str, conv: &str, content: &str, metadata: Value) -> WriteRe
         scope: "conversation".into(),
         content: content.into(),
         metadata: metadata.as_object().cloned().unwrap_or_default(),
-        target: None,
         conversation_id: Some(conv.into()),
-        task_id: None,
         user_id: Some(owner.into()),
-        key: None,
-        value: None,
-        subject: None,
-        relation: None,
-        obj: None,
-        state: None,
-        ttl_s: None,
         actor_user_id: Some(owner.into()),
         actor_role: Some("user".into()),
+        ..Default::default()
     }
 }
 
@@ -53,16 +46,21 @@ fn stm_read(owner: &str, conv: &str, limit: Option<i64>) -> ReadRequest {
         workspace_id: "ws_stm".into(),
         tier: "stm".into(),
         conversation_id: Some(conv.into()),
-        task_id: None,
         user_id: Some(owner.into()),
-        key: None,
-        query: None,
         limit,
-        top_k: None,
-        scopes: None,
         actor_user_id: Some(owner.into()),
         actor_role: Some("user".into()),
+        ..Default::default()
     }
+}
+
+fn assert_canonical_stm_item(item: &Value) {
+    let obj = item.as_object().expect("stm item must be an object");
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let mut expected: Vec<&str> = STM_DATA_KEYS.to_vec();
+    expected.sort_unstable();
+    assert_eq!(keys, expected, "stm item must have EXACTLY 15 canonical keys: {item}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -91,13 +89,21 @@ async fn plain_content_stm_reads_back_text_and_renders_in_context() {
     let read_out = b.read(stm_read("alice", "c_plain", None)).await.unwrap();
     let items = read_out.as_array().expect("stm read returns list");
     assert_eq!(items.len(), 2, "{items:?}");
+    for it in items {
+        assert_canonical_stm_item(it);
+        assert_eq!(it["summary"], it["content"], "content always equals summary");
+    }
+    assert_eq!(items[0]["summary"].as_str(), Some("今晚十点冻结变更"));
     assert_eq!(items[0]["content"].as_str(), Some("今晚十点冻结变更"));
+    assert_eq!(items[1]["summary"].as_str(), Some("第二轮融资额度确定为两千万"));
     assert_eq!(
         items[1]["content"].as_str(),
         Some("第二轮融资额度确定为两千万")
     );
+    assert_eq!(items[0]["conversation_id"], json!("c_plain"));
+    assert!(items[0]["entry_id"].is_string(), "{items:?}");
 
-    // build_context renders BOTH strings
+    // build_context renders BOTH strings — each summary exactly ONCE.
     let mut req = base_ctx();
     req.conversation_id = Some("c_plain".into());
     req.stm_last_k = 15;
@@ -110,9 +116,15 @@ async fn plain_content_stm_reads_back_text_and_renders_in_context() {
         "{}",
         ctx.content
     );
-    assert!(ctx.content.contains("今晚十点冻结变更"), "{}", ctx.content);
-    assert!(
-        ctx.content.contains("第二轮融资额度确定为两千万"),
+    assert_eq!(
+        ctx.content.matches("今晚十点冻结变更").count(),
+        1,
+        "{}",
+        ctx.content
+    );
+    assert_eq!(
+        ctx.content.matches("第二轮融资额度确定为两千万").count(),
+        1,
         "{}",
         ctx.content
     );
@@ -120,10 +132,8 @@ async fn plain_content_stm_reads_back_text_and_renders_in_context() {
     // last_k ordering is preserved and non-empty items fill last_k slots
     let last1 = b.read(stm_read("alice", "c_plain", Some(1))).await.unwrap();
     assert_eq!(last1.as_array().unwrap().len(), 1);
-    assert_eq!(
-        last1[0]["content"].as_str(),
-        Some("第二轮融资额度确定为两千万")
-    );
+    assert_eq!(last1[0]["summary"].as_str(), Some("第二轮融资额度确定为两千万"));
+    assert_canonical_stm_item(&last1[0]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -131,7 +141,7 @@ async fn legacy_structured_stm_summary_still_renders_and_mixed_entries_keep_orde
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
 
-    // 1) legacy structured stm_summary
+    // 1) legacy structured stm_summary (final_answer becomes canonical summary)
     b.write(stm_write(
         "alice",
         "c_mix",
@@ -140,7 +150,7 @@ async fn legacy_structured_stm_summary_still_renders_and_mixed_entries_keep_orde
     ))
     .await
     .unwrap();
-    // 2) legacy summary missing final_answer but having other keys -> fallback content added so it renders
+    // 2) legacy summary missing final_answer but having other keys -> content is used as summary
     b.write(stm_write(
         "alice",
         "c_mix",
@@ -160,10 +170,17 @@ async fn legacy_structured_stm_summary_still_renders_and_mixed_entries_keep_orde
     .unwrap();
 
     let items = b.read(stm_read("alice", "c_mix", None)).await.unwrap();
-    assert_eq!(items[0]["final_answer"].as_str(), Some("结构化答案"));
-    assert_eq!(items[1]["round_id"].as_i64(), Some(2));
-    assert_eq!(items[1]["content"].as_str(), Some("仅有轮次字段的正文"));
-    assert_eq!(items[2]["content"].as_str(), Some("纯文本第三条摘要"));
+    let arr = items.as_array().unwrap();
+    assert_eq!(arr.len(), 3, "{items}");
+    for it in arr {
+        assert_canonical_stm_item(it);
+    }
+    assert_eq!(arr[0]["summary"].as_str(), Some("结构化答案"));
+    assert_eq!(arr[0]["content"].as_str(), Some("结构化答案"));
+    assert_eq!(arr[0]["round_id"].as_str(), Some("1"));
+    assert_eq!(arr[1]["summary"].as_str(), Some("仅有轮次字段的正文"));
+    assert_eq!(arr[1]["round_id"].as_str(), Some("2"));
+    assert_eq!(arr[2]["summary"].as_str(), Some("纯文本第三条摘要"));
 
     let mut req = base_ctx();
     req.conversation_id = Some("c_mix".into());
@@ -189,6 +206,10 @@ async fn legacy_structured_stm_summary_still_renders_and_mixed_entries_keep_orde
         "chronological order preserved:\n{}",
         ctx.content
     );
+    // Each summary is rendered ONCE even though summary == content.
+    for s in ["结构化答案", "仅有轮次字段的正文", "纯文本第三条摘要"] {
+        assert_eq!(ctx.content.matches(s).count(), 1, "{s}:\n{}", ctx.content);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
