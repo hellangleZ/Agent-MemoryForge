@@ -134,4 +134,4 @@ pytest -q parity-tests/
 docker compose -f docker-compose.rust.yml config
 ```
 
-Baseline on this scaffold: all 70 pre-existing Rust tests from `1075bf5` pass unchanged.
+Baseline on this scaffold: all 60 pre-existing Rust tests from `1075bf5` pass unchanged (61 total with `scaffold_mounts.rs`).
