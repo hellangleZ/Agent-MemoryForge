@@ -26,7 +26,7 @@ fn write_req(tier: &str, content: &str, metadata: Value, actor: &str, role: &str
         tenant_id: "t".into(),
         workspace_id: "w".into(),
         tier: tier.into(),
-        scope: if matches!(tier, "preferences" | "stm" | "wm") {
+        scope: if matches!(tier, "preferences" | "stm") {
             "user".into()
         } else {
             "project".into()
@@ -61,6 +61,7 @@ fn write_req(tier: &str, content: &str, metadata: Value, actor: &str, role: &str
         ttl_s: obj.get("ttl_s").and_then(Value::as_i64),
         actor_user_id: Some(actor.into()),
         actor_role: Some(role.into()),
+        ..Default::default()
     }
 }
 
@@ -76,6 +77,7 @@ fn search_req(query: &str) -> SearchRequest {
         path_prefixes: None,
         actor_user_id: Some("svc".into()),
         actor_role: Some("service".into()),
+        ..Default::default()
     }
 }
 
@@ -104,6 +106,7 @@ fn ctx_req() -> ContextRequest {
         max_search_queries: 2,
         actor_user_id: Some("alice".into()),
         actor_role: Some("user".into()),
+        ..Default::default()
     }
 }
 
@@ -121,16 +124,7 @@ async fn startup_reconciles_missing_and_stale_index_from_markdown_files() {
         ))
         .await
         .unwrap();
-    first
-        .write(write_req(
-            "graph",
-            "",
-            json!({"subject": "alpha", "relation": "uses", "obj": "rust"}),
-            "svc",
-            "service",
-        ))
-        .await
-        .unwrap();
+
 
     // Simulate restart with a deleted derived index.
     let ws_root = dir.path().join(format!("t_{}__ws_{}", "t", "w"));
@@ -189,10 +183,29 @@ async fn startup_reconciles_missing_and_stale_index_from_markdown_files() {
             .len(),
         1
     );
+
+    // Legacy wm/ and graph/ Markdown files on disk are NEVER surfaced by search or stats.
+    std::fs::create_dir_all(ws_root.join("wm/alice")).unwrap();
+    std::fs::write(
+        ws_root.join("wm/alice/legacy_task.md"),
+        "<!-- am:entry {\"id\":\"legacy_wm_1\",\"tier\":\"wm\",\"user_id\":\"alice\"} -->\nreconcile_wm_secret legacy task state\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(ws_root.join("graph/relations")).unwrap();
+    std::fs::write(
+        ws_root.join("graph/relations/2027-01-01.md"),
+        "<!-- am:entry {\"id\":\"legacy_g_1\",\"tier\":\"graph\",\"subject\":\"alpha\",\"relation\":\"uses\",\"obj\":\"rust\"} -->\nreconcile_graph_secret triple\n",
+    )
+    .unwrap();
+    stale.reconcile_all_workspaces().unwrap();
+    assert!(stale.search(search_req("reconcile_wm_secret")).await.unwrap()["hits"].as_array().unwrap().is_empty(), "legacy wm file must not be searchable");
+    assert!(stale.search(search_req("reconcile_graph_secret")).await.unwrap()["hits"].as_array().unwrap().is_empty(), "legacy graph file must not be searchable");
+    let st = stale.stats("t", "w").await.unwrap();
+    assert!(st.get("wm").is_none() && st.get("knowledge_graph").is_none(), "stats must not expose wm or knowledge_graph: {st}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ttl_expires_only_wm_on_read_and_not_other_tiers() {
+async fn ttl_expires_on_all_three_canonical_tiers() {
     let dir = tempfile::tempdir().unwrap();
     let backend = new_local(dir.path());
     let past = json!(chrono::Utc::now().timestamp() as f64 - 10.0);
@@ -220,19 +233,6 @@ async fn ttl_expires_only_wm_on_read_and_not_other_tiers() {
         .unwrap();
     backend
         .write(write_req(
-            "graph",
-            "",
-            json!({
-                "expires_at_s": past,
-                "subject": "ttl_graph", "relation": "uses", "obj": "rust"
-            }),
-            "svc",
-            "service",
-        ))
-        .await
-        .unwrap();
-    backend
-        .write(write_req(
             "preferences",
             "",
             json!({"key": "expired_theme", "value": "dark", "user_id": "alice", "expires_at_s": past}),
@@ -243,9 +243,29 @@ async fn ttl_expires_only_wm_on_read_and_not_other_tiers() {
         .unwrap();
     backend
         .write(write_req(
+            "preferences",
+            "",
+            json!({"key": "fresh_theme", "value": "light", "user_id": "alice", "expires_at_s": future}),
+            "alice",
+            "user",
+        ))
+        .await
+        .unwrap();
+    backend
+        .write(write_req(
             "stm",
             "ttl_stm_expired",
-            json!({"conversation_id": "c_ttl", "user_id": "alice", "expires_at_s": past}),
+            json!({"conversation_id": "c_ttl_exp", "user_id": "alice", "expires_at_s": past}),
+            "alice",
+            "user",
+        ))
+        .await
+        .unwrap();
+    backend
+        .write(write_req(
+            "stm",
+            "ttl_stm_fresh",
+            json!({"conversation_id": "c_ttl_fresh", "user_id": "alice", "expires_at_s": future}),
             "alice",
             "user",
         ))
@@ -256,147 +276,74 @@ async fn ttl_expires_only_wm_on_read_and_not_other_tiers() {
         .search(search_req("ttl_semantic_fresh"))
         .await
         .unwrap();
-    assert_eq!(
-        sem["hits"].as_array().unwrap().len(),
-        1,
-        "non-WM semantic with past expires_at_s is NOT expired by search (Python parity)"
-    );
-    let hit = &sem["hits"][0];
-    assert_eq!(hit["metadata"]["expires_at_s"], future);
+    assert_eq!(sem["hits"].as_array().unwrap().len(), 1);
     let sem_expired = backend
         .search(search_req("ttl_semantic_expired"))
         .await
         .unwrap();
-    assert_eq!(sem_expired["hits"].as_array().unwrap().len(), 1);
     assert_eq!(
-        backend.search(search_req("ttl_graph")).await.unwrap()["hits"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1,
-        "graph entries never expire via expires_at_s"
+        sem_expired["hits"].as_array().unwrap().len(),
+        0,
+        "TTL-expired semantic must be excluded from search: {sem_expired}"
     );
 
-    let pref = backend
+    let pref_expired = backend
         .read(ReadRequest {
             tenant_id: "t".into(),
             workspace_id: "w".into(),
             tier: "preferences".into(),
-            conversation_id: None,
-            task_id: None,
             user_id: Some("alice".into()),
             key: Some("expired_theme".into()),
-            query: None,
-            limit: None,
-            top_k: None,
-            scopes: None,
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
-    assert_eq!(
-        pref,
-        json!("dark"),
-        "preferences with past expires_at_s must remain readable"
-    );
+    assert_eq!(pref_expired, Value::Null, "expired preference must not be readable");
+    let pref_fresh = backend
+        .read(ReadRequest {
+            tenant_id: "t".into(),
+            workspace_id: "w".into(),
+            tier: "preferences".into(),
+            user_id: Some("alice".into()),
+            key: Some("fresh_theme".into()),
+            actor_user_id: Some("alice".into()),
+            actor_role: Some("user".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(pref_fresh, json!("light"));
 
-    let stm = backend
+    let stm_exp = backend
         .read(ReadRequest {
             tenant_id: "t".into(),
             workspace_id: "w".into(),
             tier: "stm".into(),
-            conversation_id: Some("c_ttl".into()),
-            task_id: None,
+            conversation_id: Some("c_ttl_exp".into()),
             user_id: Some("alice".into()),
-            key: None,
-            query: None,
-            limit: None,
-            top_k: None,
-            scopes: None,
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
-    assert_eq!(stm.as_array().map(Vec::len), Some(1));
-    assert_eq!(
-        stm[0]["content"].as_str().map(str::is_empty),
-        Some(false),
-        "stm with past expires_at_s must remain readable and surface its body text: {stm}"
-    );
-
-    // Non-WM Markdown files must NOT be physically deleted on search/read.
-    let ws_root = std::fs::read_dir(dir.path())
-        .unwrap()
-        .flatten()
-        .find(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .unwrap()
-        .path();
-    let non_wm_md_count = |sub: &str| -> usize {
-        fn walk(d: &std::path::Path) -> usize {
-            std::fs::read_dir(d)
-                .map(|it| {
-                    it.flatten()
-                        .map(|e| {
-                            let p = e.path();
-                            if p.is_dir() {
-                                walk(&p)
-                            } else if p.extension().map(|x| x == "md").unwrap_or(false) {
-                                1
-                            } else {
-                                0
-                            }
-                        })
-                        .sum()
-                })
-                .unwrap_or(0)
-        }
-        walk(&ws_root.join(sub))
-    };
-    assert!(non_wm_md_count("preferences") >= 1);
-    assert!(non_wm_md_count("stm") >= 1);
-    assert!(non_wm_md_count("memory") >= 1);
-
-    // WM TTL: Python only expires WM on `read(tier="wm")` via `expires_at_s`,
-    // then unlinks the Markdown and removes the index row.
-    let mut wm_req = write_req(
-        "wm",
-        "wm_expiring_marker",
-        json!({"task_id": "task_wm_exp", "ttl_s": 1, "user_id": "alice"}),
-        "alice",
-        "user",
-    );
-    wm_req.task_id = Some("task_wm_exp".into());
-    backend.write(wm_req).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1150)).await;
-    let wm_read = backend
+    assert!(stm_exp.as_array().map(Vec::is_empty).unwrap_or(false), "expired stm must be excluded: {stm_exp}");
+    let stm_fresh = backend
         .read(ReadRequest {
             tenant_id: "t".into(),
             workspace_id: "w".into(),
-            tier: "wm".into(),
-            conversation_id: None,
-            task_id: Some("task_wm_exp".into()),
-            user_id: None,
-            key: None,
-            query: None,
-            limit: None,
-            top_k: None,
-            scopes: None,
+            tier: "stm".into(),
+            conversation_id: Some("c_ttl_fresh".into()),
+            user_id: Some("alice".into()),
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
-    assert_eq!(wm_read, Value::Null, "expired WM read must return null");
-    assert!(!ws_root
-        .join("wm")
-        .join("alice--2bd806c97f0e00af1a1fc3328fa763a9")
-        .read_dir()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| e.file_name().to_string_lossy().starts_with("task_wm_exp")));
+    assert_eq!(stm_fresh.as_array().map(Vec::len), Some(1), "{stm_fresh}");
 
     let ctx = build_context_for(&backend, ctx_req()).await.unwrap();
     assert!(ctx.content.contains("## Relevant Semantic Facts"));
@@ -405,19 +352,44 @@ async fn ttl_expires_only_wm_on_read_and_not_other_tiers() {
     ctx_exp.query = "ttl_semantic_expired".into();
     let ctx_exp = build_context_for(&backend, ctx_exp).await.unwrap();
     assert!(
-        ctx_exp
-            .content
-            .contains("ttl_semantic_expired unique_token_s1"),
-        "non-WM semantic past expires_at_s must remain in context: {}",
+        !ctx_exp.content.contains("ttl_semantic_expired unique_token_s1"),
+        "expired semantic must not appear in context: {}",
         ctx_exp.content
     );
+
+    // Write with ttl_s=1 on stm expires via ttl_s -> expires_at_s metadata after 1.1s.
+    backend
+        .write(write_req(
+            "stm",
+            "ttl_short_lived_stm_token",
+            json!({"conversation_id": "c_ttl_short", "user_id": "alice", "ttl_s": 1}),
+            "alice",
+            "user",
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    let stm_after = backend
+        .read(ReadRequest {
+            tenant_id: "t".into(),
+            workspace_id: "w".into(),
+            tier: "stm".into(),
+            conversation_id: Some("c_ttl_short".into()),
+            user_id: Some("alice".into()),
+            actor_user_id: Some("alice".into()),
+            actor_role: Some("user".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(stm_after.as_array().map(Vec::is_empty).unwrap_or(false), "ttl_s=1 stm must expire after 1.15s: {stm_after}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn wm_requires_explicit_task_id_and_appears_in_context() {
+async fn wm_and_graph_rejected_and_legacy_context_flags_ignored() {
     let dir = tempfile::tempdir().unwrap();
     let backend = new_local(dir.path());
-    backend
+    let wm_err = backend
         .write(write_req(
             "wm",
             "",
@@ -426,7 +398,44 @@ async fn wm_requires_explicit_task_id_and_appears_in_context() {
             "user",
         ))
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(wm_err.status, 422);
+    let g_err = backend
+        .write(write_req(
+            "graph",
+            "",
+            json!({"subject": "a", "relation": "uses", "obj": "b", "user_id": "alice"}),
+            "alice",
+            "user",
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(g_err.status, 422);
+    let wm_read_err = backend
+        .read(ReadRequest {
+            tenant_id: "t".into(),
+            workspace_id: "w".into(),
+            tier: "wm".into(),
+            task_id: Some("task_42".into()),
+            user_id: Some("alice".into()),
+            actor_user_id: Some("alice".into()),
+            actor_role: Some("user".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(wm_read_err.status, 422);
+    // target: "wm" / "graph" on write also rejected.
+    for bad_target in ["wm", "graph"] {
+        let mut r = write_req("stm", "hello", json!({"conversation_id": "c_t", "user_id": "alice"}), "alice", "user");
+        r.target = Some(bad_target.into());
+        assert_eq!(backend.write(r).await.unwrap_err().status, 422);
+    }
+    // Explicit tiers: ["wm"] on search rejected with 422.
+    let mut sreq = search_req("hello");
+    sreq.tiers = Some(vec!["wm".into()]);
+    assert_eq!(backend.search(sreq).await.unwrap_err().status, 422);
+
     backend
         .write(write_req(
             "preferences",
@@ -438,76 +447,23 @@ async fn wm_requires_explicit_task_id_and_appears_in_context() {
         .await
         .unwrap();
 
-    let mut without_task = ctx_req();
-    without_task.include_wm = true;
-    let skipped = build_context_for(&backend, without_task).await.unwrap();
-    assert!(!skipped.content.contains("Working Memory"));
-    assert!(!skipped.prefix_stable);
+    // include_wm=true and include_graph=true with task_id are ignored (no wm/graph lane).
+    let mut legacy_flags = ctx_req();
+    legacy_flags.include_wm = true;
+    legacy_flags.include_graph = true;
+    legacy_flags.task_id = Some("task_42".into());
+    let ctx = build_context_for(&backend, legacy_flags.clone()).await.unwrap();
+    assert!(!ctx.content.contains("Working Memory"), "{ctx:?}");
+    assert!(!ctx.content.contains("Knowledge Graph"), "{ctx:?}");
+    assert!(ctx.content.contains("## User Preferences"));
+    assert!(ctx.stable_prefix.contains("## User Preferences"));
 
-    let mut with_task = ctx_req();
-    with_task.include_wm = true;
-    with_task.task_id = Some("task_42".into());
-    let wm_read = backend
-        .read(ReadRequest {
-            tenant_id: "t".into(),
-            workspace_id: "w".into(),
-            tier: "wm".into(),
-            conversation_id: None,
-            task_id: Some("task_42".into()),
-            user_id: Some("alice".into()),
-            key: None,
-            query: None,
-            limit: None,
-            top_k: None,
-            scopes: None,
-            actor_user_id: Some("alice".into()),
-            actor_role: Some("user".into()),
-        })
-        .await
-        .unwrap();
-    assert_eq!(wm_read["progress"], 87);
-
-    let included = build_context_for(&backend, with_task.clone())
-        .await
-        .unwrap();
-    assert_eq!(included.backend_calls, 5);
-    assert!(included.content.contains("## Working Memory"));
-    assert!(included.content.contains("- progress: 87"));
-    assert!(included.content.contains("## User Preferences"));
-
-    // Verify the batch retrieve query carries task_id for WM.
-    let app = Router::new().route(
-        "/v1/memory/retrieve",
-        post(|Json(body): Json<Value>| async move {
-            let wm_query = body["queries"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|q| q["name"] == "wm")
-                .unwrap();
-            assert_eq!(wm_query["task_id"], "task_42");
-            Json(json!({"status": "success", "data": {"results": [
-                {"name": "wm", "ok": true, "data": {"hits": [{"snippet": "Working Memory", "path": "wm/x.md", "line": 1}]}}
-            ]}}))
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let byrag = Arc::new(
-        amf_memory_core::ByragHttpBackend::new(
-            reqwest::Client::new(),
-            format!("http://{addr}"),
-            None,
-            Duration::from_secs(5),
-            0,
-            true,
-            true,
-        )
-        .unwrap(),
-    );
-    let batched = build_context_for(byrag.as_ref(), with_task).await.unwrap();
-    assert!(batched.content.contains("## Working Memory"));
+    // When stm and semantic are disabled, content has only preferences -> prefix_stable = true.
+    let mut stable_only = legacy_flags.clone();
+    stable_only.include_stm = false;
+    stable_only.include_semantic = false;
+    let st_ctx = build_context_for(&backend, stable_only).await.unwrap();
+    assert!(st_ctx.prefix_stable, "preferences-only content must be cache-stable: {st_ctx:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -589,10 +545,9 @@ async fn context_budget_prioritizes_stable_sections_dedups_and_reports_state() {
                 {"name": "preferences", "ok": true, "data": {}},
                 {"name": "stm", "ok": true, "data": []},
                 {"name": "semantic", "ok": true, "data": {"hits": [
-                    {"snippet": "duplicate fact", "path": "memory/a.md", "line": 1, "entry_id": "e1"},
-                    {"snippet": "duplicate fact", "path": "memory/a.md", "line": 1, "entry_id": "e1"}
-                ]}},
-                {"name": "graph", "ok": true, "data": {"hits": []}}
+                    {"tier": "semantic", "snippet": "duplicate fact", "path": "memory/a.md", "line": 1, "entry_id": "e1"},
+                    {"tier": "semantic", "snippet": "duplicate fact", "path": "memory/a.md", "line": 1, "entry_id": "e1"}
+                ]}}
             ]}}))
         }),
     );
@@ -631,8 +586,8 @@ async fn byrag_http_filters_expired_entries_in_search_and_retrieve() {
             "/v1/memory/search",
             post(|| async {
                 Json(json!({"status": "success", "data": {"hits": [
-                    {"snippet": "expired_sem", "metadata": {"tier": "wm", "expires_at_s": 1.0}},
-                    {"snippet": "fresh_sem", "metadata": {"tier": "wm", "expires_at_s": 9999999999.0}}
+                    {"tier": "semantic", "snippet": "expired_sem", "metadata": {"tier": "semantic", "text": "expired_sem", "expires_at_s": 1.0}},
+                    {"tier": "semantic", "snippet": "fresh_sem", "metadata": {"tier": "semantic", "text": "fresh_sem", "expires_at_s": 9999999999.0}}
                 ]}}))
             }),
         )
@@ -640,10 +595,10 @@ async fn byrag_http_filters_expired_entries_in_search_and_retrieve() {
             "/v1/memory/retrieve",
             post(|| async {
                 Json(json!({"status": "success", "data": {"results": [
-                    {"name": "wm", "ok": true, "data": {"expired_key": "v", "metadata": {"tier": "wm", "expires_at_s": 1.0}}},
+                    {"name": "preferences", "ok": true, "data": {"expired_key": "v"}},
                     {"name": "semantic", "ok": true, "data": {"hits": [
-                        {"snippet": "expired_hit", "metadata": {"tier": "wm", "expires_at_s": 1.0}},
-                        {"snippet": "fresh_hit", "metadata": {"tier": "wm", "expires_at_s": 9999999999.0}}
+                        {"tier": "semantic", "snippet": "expired_hit", "metadata": {"tier": "semantic", "text": "expired_hit", "expires_at_s": 1.0}},
+                        {"tier": "semantic", "snippet": "fresh_hit", "metadata": {"tier": "semantic", "text": "fresh_hit", "expires_at_s": 9999999999.0}}
                     ]}}
                 ]}}))
             }),
@@ -666,6 +621,8 @@ async fn byrag_http_filters_expired_entries_in_search_and_retrieve() {
     assert_eq!(hits["hits"].as_array().unwrap().len(), 1);
     assert_eq!(hits["hits"][0]["snippet"], "fresh_sem");
 
+    let mut pref_q = RetrieveQuery::new("preferences", "read");
+    pref_q.tier = Some("preferences".into());
     let retrieve_data = byrag
         .retrieve(amf_contract::RetrieveRequest {
             tenant_id: "t".into(),
@@ -674,7 +631,7 @@ async fn byrag_http_filters_expired_entries_in_search_and_retrieve() {
             actor_role: Some("user".into()),
             timeout_ms: None,
             queries: vec![
-                RetrieveQuery::new("wm", "read"),
+                pref_q,
                 RetrieveQuery::new("semantic", "search"),
             ],
         })
@@ -684,15 +641,6 @@ async fn byrag_http_filters_expired_entries_in_search_and_retrieve() {
         retrieve_data.results.len(),
         2,
         "expired hits must not drop the whole lane"
-    );
-    let pref = retrieve_data
-        .results
-        .iter()
-        .find(|r| r.name == "wm")
-        .unwrap();
-    assert!(
-        pref.ok && (pref.data.is_none() || pref.data.as_ref() == Some(&json!({}))),
-        "expired preference payload must be filtered without failing the lane: {pref:?}"
     );
     let sem = retrieve_data
         .results
@@ -864,11 +812,12 @@ fn read_tier(
         scopes: None,
         actor_user_id: Some(user.to_string()),
         actor_role: Some(role.to_string()),
-    }
+            ..Default::default()}
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn legacy_stm_wm_paths_read_back_with_strict_owner_rbac() {
+async fn legacy_stm_paths_read_back_canonical_and_removed_wm_graph_hidden() {
+    use amf_memory_core::canonical::STM_DATA_KEYS;
     let dir = tempfile::tempdir().unwrap();
     let backend = new_local(dir.path());
     // Seed canonical data first so the workspace directory + SQLite index exist.
@@ -893,9 +842,10 @@ async fn legacy_stm_wm_paths_read_back_with_strict_owner_rbac() {
         .unwrap()
         .path();
 
-    // Legacy unhashed paths (`stm/{conversation_id}.md`, `wm/{task_id}.md`).
+    // Legacy unhashed paths (`stm/{conversation_id}.md`) + removed `wm/`/`graph/` files.
     std::fs::create_dir_all(ws_root.join("stm")).unwrap();
     std::fs::create_dir_all(ws_root.join("wm")).unwrap();
+    std::fs::create_dir_all(ws_root.join("graph/relations")).unwrap();
     std::fs::write(
         ws_root.join("stm/conv_legacy.md"),
         concat!(
@@ -908,22 +858,17 @@ async fn legacy_stm_wm_paths_read_back_with_strict_owner_rbac() {
     .unwrap();
     std::fs::write(
         ws_root.join("wm/task_legacy.md"),
-        concat!(
-            "<!-- am:entry {\"id\":\"w_legacy_a\",\"tier\":\"wm\",\"user_id\":\"alice\",\"state\":{\"step\":7}} -->\n",
-            "```json\n{\"step\":7}\n```\n"
-        ),
+        "<!-- am:entry {\"id\":\"w_legacy_a\",\"tier\":\"wm\",\"user_id\":\"alice\"} -->\nlegacy wm secret step\n",
     )
     .unwrap();
     std::fs::write(
-        ws_root.join("wm/task_mallory.md"),
-        concat!(
-            "<!-- am:entry {\"id\":\"w_legacy_m\",\"tier\":\"wm\",\"user_id\":\"mallory\",\"state\":{\"secret\":true}} -->\n",
-            "```json\n{\"secret\":true}\n```\n"
-        ),
+        ws_root.join("graph/relations/legacy.md"),
+        "<!-- am:entry {\"id\":\"g_legacy_a\",\"tier\":\"graph\"} -->\nlegacy graph secret triple\n",
     )
     .unwrap();
+    backend.rebuild_index("t", "w").await.unwrap();
 
-    // Alice reads her legacy STM and WM state via fallback paths.
+    // Alice reads her legacy STM via fallback path -> canonical 15-key item with summary from final_answer.
     let stm = backend
         .read(read_tier(
             "stm",
@@ -935,38 +880,32 @@ async fn legacy_stm_wm_paths_read_back_with_strict_owner_rbac() {
         ))
         .await
         .unwrap();
-    assert_eq!(
-        stm,
-        json!([{"final_answer": "legacy alice summary"}]),
-        "{stm}"
-    );
+    let items = stm.as_array().unwrap();
+    assert_eq!(items.len(), 1, "mallory private STM must be filtered out: {stm}");
+    assert_eq!(items[0]["summary"], "legacy alice summary", "{items:?}");
+    assert_eq!(items[0]["content"], "legacy alice summary");
+    assert_eq!(items[0].as_object().unwrap().len(), STM_DATA_KEYS.len());
+    assert_eq!(items[0]["entry_id"], "s_legacy_a");
 
-    let wm = backend
-        .read(read_tier(
-            "wm",
-            None,
-            Some("task_legacy"),
-            "alice",
-            "user",
-            "alice",
-        ))
-        .await
-        .unwrap();
-    assert_eq!(wm, json!({"step": 7}), "{wm}");
+    // Removed wm/ and graph/ files are NEVER surfaced via /read, /get or /search.
+    for tier in ["wm", "graph"] {
+        assert_eq!(
+            backend.read(read_tier(tier, None, Some("task_legacy"), "alice", "user", "alice")).await.unwrap_err().status,
+            422
+        );
+    }
+    let get_wm = backend.get(amf_contract::GetRequest {
+        tenant_id: "t".into(),
+        workspace_id: "w".into(),
+        path: "wm/task_legacy.md".into(),
+        start_line: None,
+        max_lines: None,
+        actor_user_id: Some("alice".into()),
+        actor_role: Some("user".into()),
+    }).await;
+    assert!(get_wm.is_err(), "get on legacy wm path must be rejected");
 
-    // Bob (non-privileged) cannot request Alice's legacy WM or STM (403).
-    let err_wm = backend
-        .read(read_tier(
-            "wm",
-            None,
-            Some("task_legacy"),
-            "bob",
-            "user",
-            "alice",
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(err_wm.status, 403);
+    // Bob (non-privileged) cannot request Alice's legacy STM (403).
     let err_stm = backend
         .read(read_tier(
             "stm",
@@ -979,21 +918,6 @@ async fn legacy_stm_wm_paths_read_back_with_strict_owner_rbac() {
         .await
         .unwrap_err();
     assert_eq!(err_stm.status, 403);
-
-    // Even a privileged actor reading as another user cannot read legacy WM owned by mallory
-    // when requesting alice's namespace? Privileged owner resolves to requested `alice`, while
-    // task_mallory.md is owned by mallory -> must return 403, never mallory's state.
-    let cross_owner = backend
-        .read(read_tier(
-            "wm",
-            None,
-            Some("task_mallory"),
-            "service",
-            "service",
-            "alice",
-        ))
-        .await;
-    assert_eq!(cross_owner.unwrap_err().status, 403);
 }
 
 #[tokio::test(flavor = "multi_thread")]
