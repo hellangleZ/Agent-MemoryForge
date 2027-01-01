@@ -416,6 +416,7 @@ async fn service_key_actor_rbac_matrix_matches_python() {
 
 #[tokio::test]
 async fn jwt_anti_spoofing_and_db_role_parity() {
+    let _env_guard = EnvGuard::set(&[]);
     let app = spawn_with(base_config(), |_| {}).await;
     let c = reqwest::Client::new();
     // Create tenant admin in DB with tenant != "admin".

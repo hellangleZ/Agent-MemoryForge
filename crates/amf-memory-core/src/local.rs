@@ -1468,13 +1468,37 @@ impl LocalFileBackend {
                             .get("stm_summary")
                             .cloned()
                             .unwrap_or(Value::Null);
-                        let summary_val = if python_truthy(&raw_summary) {
-                            raw_summary
-                        } else {
-                            json!({})
-                        };
-                        if let Some(summary) = summary_val.as_object() {
-                            items.push(Value::Object(summary.clone()));
+                        if let Some(summary) = raw_summary.as_object() {
+                            if python_truthy(&raw_summary) {
+                                let mut merged = summary.clone();
+                                // Preserve legacy structured summary fields verbatim, but guarantee a
+                                // text field so format_stm_section / SDK _format_stm_context can render
+                                // summaries that only carry e.g. round_id/user_request metadata.
+                                let has_text = [
+                                    "final_answer",
+                                    "summary",
+                                    "conversation_summary",
+                                    "content",
+                                    "snippet",
+                                ]
+                                .iter()
+                                .any(|k| merged.get(*k).is_some_and(python_truthy));
+                                let body = entry.content.trim();
+                                if !has_text && !body.is_empty() {
+                                    merged.insert("content".into(), json!(body));
+                                }
+                                items.push(Value::Object(merged));
+                                continue;
+                            }
+                        }
+                        // Fallback for plain-content STM writes (no `stm_summary` or empty `{}`):
+                        // surface the entry body text instead of an empty `{}` that vanishes from context.
+                        let body = entry.content.trim();
+                        if !body.is_empty() {
+                            items.push(json!({
+                                "content": body,
+                                "conversation_id": entry.metadata.get("conversation_id").cloned().unwrap_or(Value::Null),
+                            }));
                         }
                     }
                     if !items.is_empty() {

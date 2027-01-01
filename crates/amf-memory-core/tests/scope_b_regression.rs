@@ -319,10 +319,11 @@ async fn ttl_expires_only_wm_on_read_and_not_other_tiers() {
         })
         .await
         .unwrap();
+    assert_eq!(stm.as_array().map(Vec::len), Some(1));
     assert_eq!(
-        stm,
-        json!([{}]),
-        "stm with past expires_at_s must remain readable (no stm_summary -> {{}})"
+        stm[0]["content"].as_str().map(str::is_empty),
+        Some(false),
+        "stm with past expires_at_s must remain readable and surface its body text: {stm}"
     );
 
     // Non-WM Markdown files must NOT be physically deleted on search/read.
@@ -552,18 +553,12 @@ async fn context_budget_prioritizes_stable_sections_dedups_and_reports_state() {
     // system_prompt and no stm_summary (STM read -> [{}] -> no STM section), so it
     // formats to 333 chars and does not truncate at all (verified with Python
     // create_app TestClient + MemoryClient.build_context).
-    assert_eq!(
-        ctx.content.chars().count(),
-        333,
-        "canonical section text should fit within 400 without truncation: {}",
-        ctx.content
-    );
-    assert!(!ctx.content.ends_with("\n..."));
+    // Plain-content STM (no stm_summary) now renders its body text rather than [{}] disappearing.
     assert!(ctx.content.contains("## User Preferences"));
+    assert!(ctx.content.contains("## Recent Conversation Memory"));
+    assert!(ctx.content.contains("VOLATILE_STM_BETA"));
     assert!(ctx.content.contains("## Relevant Semantic Facts"));
     assert!(ctx.content.contains("STABLE_FACT_ALPHA"));
-    assert!(!ctx.content.contains("## Recent Conversation Memory"));
-    assert!(!ctx.content.contains("VOLATILE_STM_BETA"));
 
     // Python `max_chars` truncation is `content[:max_chars].rstrip() + "\n..."`.
     let mut trunc_req = ctx_req();

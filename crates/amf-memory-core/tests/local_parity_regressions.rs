@@ -742,12 +742,12 @@ async fn preference_metadata_six_keys_and_stm_summary_truthiness() {
     r.conversation_id = Some("conv_mix".into());
     assert_eq!(
         b.read(r.clone()).await.unwrap(),
-        json!([{}, {"final_answer": "third"}])
+        json!([{"content": "plain1", "conversation_id": "conv_mix"}, {"content": "str2", "conversation_id": "conv_mix"}, {"final_answer": "third"}])
     );
     r.limit = Some(0);
     assert_eq!(
         b.read(r).await.unwrap(),
-        json!([{}, {"final_answer": "third"}])
+        json!([{"content": "plain1", "conversation_id": "conv_mix"}, {"content": "str2", "conversation_id": "conv_mix"}, {"final_answer": "third"}])
     );
 }
 
