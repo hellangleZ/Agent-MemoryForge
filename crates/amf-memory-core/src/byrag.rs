@@ -31,6 +31,7 @@ impl ByragHttpBackend {
                 .pool_max_idle_per_host(64)
                 .timeout(Duration::from_secs(5))
                 .connect_timeout(Duration::from_millis(500))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| e.to_string())?,
             base_url,
