@@ -209,12 +209,23 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
             api_cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
 
+            let explicit_upstream: Option<String> = upstream_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    std::env::var("AMF_GATEWAY_UPSTREAM")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
             let mut state = AppState::new(handle.clone(), api_cfg.clone());
             let planner = std::sync::Arc::new(ContextPlanner::from_env(
                 amf_clients::build_http_client(1, 16),
             ));
             state = state.with_context_planner(planner);
-            if let Some(upstream) = upstream_url.as_ref() {
+            if let Some(upstream) = explicit_upstream.as_ref() {
                 let client = amf_clients::build_http_client(30, 64);
                 let base_url = upstream.trim_end_matches('/').to_string();
                 api_cfg.default_memory_service_url = base_url.clone();
@@ -235,9 +246,31 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             .parse()?;
             let listener = tokio::net::TcpListener::bind(addr).await?;
             let actual_addr = listener.local_addr()?;
+            // Prevent upstream HTTP proxy self-recursion (AMF_GATEWAY_UPSTREAM pointing at self).
+            if let Some(GatewayUpstream::Http { base_url, .. }) = &state.upstream {
+                let trimmed = base_url
+                    .trim()
+                    .trim_start_matches("http://")
+                    .trim_start_matches("https://");
+                let authority = trimmed.split('/').next().unwrap_or("");
+                if !authority.is_empty() {
+                    let (host_part, port_part) = match authority.rsplit_once(':') {
+                        Some((h, p)) => (h.trim_matches(['[', ']']), p.parse::<u16>().ok()),
+                        None => (authority.trim_matches(['[', ']']), None),
+                    };
+                    let default_port = if base_url.trim().starts_with("https://") { 443 } else { 80 };
+                    let self_port = port_part.unwrap_or(default_port) == actual_addr.port();
+                    let self_host = matches!(host_part, "127.0.0.1" | "localhost" | "::1" | "0.0.0.0")
+                        || host_part == actual_addr.ip().to_string();
+                    if self_port && self_host {
+                        tracing::warn!(%base_url, "AMF_GATEWAY_UPSTREAM points to this server itself; disabling upstream proxy");
+                        state.upstream = None;
+                    }
+                }
+            }
             // When neither an explicit upstream nor MEMORY_SERVICE_URL is set, portal memory proxy
             // targets this process's bound listener rather than hardcoded port 8001.
-            if upstream_url.is_none()
+            if explicit_upstream.is_none()
                 && std::env::var("MEMORY_SERVICE_URL")
                     .ok()
                     .map(|v| v.trim().is_empty())
@@ -251,7 +284,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             // `build_router` is sync, so initialize SQLite runtime stores + bootstrap admin before it.
             state.init_runtime_stores().await;
             let app = build_router(state);
-            axum::serve(listener, app)
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
                 .with_graceful_shutdown(shutdown_signal())
                 .await?;
         }

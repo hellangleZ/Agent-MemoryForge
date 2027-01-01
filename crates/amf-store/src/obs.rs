@@ -1,7 +1,10 @@
 use async_trait::async_trait;
+use parking_lot::Mutex as ParkingMutex;
 use redis::AsyncCommands;
+use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -286,30 +289,6 @@ impl RedisObsStore {
     }
 
     pub fn from_env() -> StoreResult<Self> {
-        if let Ok(url) = std::env::var("REDIS_URL") {
-            if !url.trim().is_empty() {
-                let max_events = std::env::var("AGENT_OBSERVABILITY_MAX_EVENTS")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(50_000);
-                let max_metrics = std::env::var("AGENT_OBSERVABILITY_MAX_METRICS")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(50_000);
-                return Self::new(
-                    &url,
-                    std::env::var("AGENT_OBSERVABILITY_AUDIT_KEY")
-                        .unwrap_or_else(|_| "agent_gateway:audit".into()),
-                    std::env::var("AGENT_OBSERVABILITY_METRIC_KEY")
-                        .unwrap_or_else(|_| "agent_gateway:metrics".into()),
-                    max_events,
-                    max_metrics,
-                );
-            }
-        }
-        let host = std::env::var("REDIS_HOST").unwrap_or_else(|_| "localhost".into());
-        let port = std::env::var("REDIS_PORT").unwrap_or_else(|_| "6379".into());
-        let db = std::env::var("REDIS_DB").unwrap_or_else(|_| "0".into());
         let max_events = std::env::var("AGENT_OBSERVABILITY_MAX_EVENTS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -319,7 +298,7 @@ impl RedisObsStore {
             .and_then(|s| s.parse().ok())
             .unwrap_or(50_000);
         Self::new(
-            &format!("redis://{host}:{port}/{db}"),
+            &crate::conv::redis_url_from_env(),
             std::env::var("AGENT_OBSERVABILITY_AUDIT_KEY")
                 .unwrap_or_else(|_| "agent_gateway:audit".into()),
             std::env::var("AGENT_OBSERVABILITY_METRIC_KEY")
@@ -445,29 +424,260 @@ impl ObsStore for RedisObsStore {
 }
 
 pub struct SqliteObsStore {
-    inner: InMemoryObsStore,
+    conn: ParkingMutex<Connection>,
+    max_events: i64,
+    max_metrics: i64,
 }
 
 impl SqliteObsStore {
-    pub fn open(_path: impl AsRef<std::path::Path>) -> StoreResult<Self> {
+    pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
+        if let Some(parent) = path.as_ref().parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| StoreError::Backend(format!("create obs db dir: {e}")))?;
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
+            PRAGMA busy_timeout=30000;
+            CREATE TABLE IF NOT EXISTS obs_audit_events (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              ts_s REAL NOT NULL,
+              tenant_id TEXT NOT NULL,
+              workspace_id TEXT NOT NULL,
+              actor TEXT NOT NULL,
+              action TEXT NOT NULL,
+              resource TEXT NOT NULL,
+              ok INTEGER NOT NULL,
+              detail_json TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_obs_audit_tenant_id ON obs_audit_events(tenant_id, id);
+            CREATE INDEX IF NOT EXISTS idx_obs_audit_scope_id ON obs_audit_events(tenant_id, workspace_id, id);
+            CREATE TABLE IF NOT EXISTS obs_metric_points (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              ts_s REAL NOT NULL,
+              tenant_id TEXT NOT NULL,
+              workspace_id TEXT NOT NULL,
+              name TEXT NOT NULL,
+              value REAL NOT NULL,
+              tags_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_obs_metrics_tenant_id ON obs_metric_points(tenant_id, id);
+            CREATE INDEX IF NOT EXISTS idx_obs_metrics_scope_id ON obs_metric_points(tenant_id, workspace_id, id);
+            "#,
+        )?;
+        let max_events = std::env::var("AGENT_OBSERVABILITY_MAX_EVENTS")
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(50_000)
+            .max(1);
+        let max_metrics = std::env::var("AGENT_OBSERVABILITY_MAX_METRICS")
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(50_000)
+            .max(1);
         Ok(Self {
-            inner: InMemoryObsStore::default(),
+            conn: ParkingMutex::new(conn),
+            max_events,
+            max_metrics,
         })
+    }
+
+    fn push_eq_filter(
+        clauses: &mut Vec<String>,
+        binds: &mut Vec<SqlValue>,
+        column: &str,
+        value: Option<&str>,
+    ) {
+        if let Some(v) = value.map(str::trim).filter(|s| !s.is_empty()) {
+            binds.push(SqlValue::Text(v.to_string()));
+            clauses.push(format!("{column}=?{}", binds.len()));
+        }
+    }
+
+    fn query_audit_inner(
+        &self,
+        query: &AuditQuery,
+        unlimited: bool,
+    ) -> StoreResult<Vec<AuditEvent>> {
+        let mut clauses = Vec::new();
+        let mut binds: Vec<SqlValue> = Vec::new();
+        if !query.tenant_id.trim().is_empty() {
+            Self::push_eq_filter(
+                &mut clauses,
+                &mut binds,
+                "tenant_id",
+                Some(&query.tenant_id),
+            );
+        }
+        Self::push_eq_filter(
+            &mut clauses,
+            &mut binds,
+            "workspace_id",
+            query.workspace_id.as_deref(),
+        );
+        Self::push_eq_filter(&mut clauses, &mut binds, "action", query.action.as_deref());
+        Self::push_eq_filter(&mut clauses, &mut binds, "actor", query.actor.as_deref());
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let limit = if unlimited {
+            self.max_events
+        } else {
+            (query.limit.max(1) as i64).min(self.max_events)
+        };
+        binds.push(SqlValue::Integer(limit));
+        let sql = format!(
+            "SELECT ts_s, tenant_id, workspace_id, actor, action, resource, ok, detail_json FROM obs_audit_events {where_sql} ORDER BY id DESC LIMIT ?{}",
+            binds.len()
+        );
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(binds), |row| {
+            let detail_json: Option<String> = row.get(7)?;
+            Ok(AuditEvent {
+                ts_s: row.get(0)?,
+                tenant_id: row.get(1)?,
+                workspace_id: row.get(2)?,
+                actor: row.get(3)?,
+                action: row.get(4)?,
+                resource: row.get(5)?,
+                ok: row.get::<_, i64>(6)? != 0,
+                detail: detail_json
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.as_object().cloned()),
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    fn query_metrics_inner(
+        &self,
+        query: &MetricQuery,
+        unlimited: bool,
+    ) -> StoreResult<Vec<MetricPoint>> {
+        let mut clauses = Vec::new();
+        let mut binds: Vec<SqlValue> = Vec::new();
+        if !query.tenant_id.trim().is_empty() {
+            Self::push_eq_filter(
+                &mut clauses,
+                &mut binds,
+                "tenant_id",
+                Some(&query.tenant_id),
+            );
+        }
+        Self::push_eq_filter(
+            &mut clauses,
+            &mut binds,
+            "workspace_id",
+            query.workspace_id.as_deref(),
+        );
+        Self::push_eq_filter(&mut clauses, &mut binds, "name", query.name.as_deref());
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let limit = if unlimited {
+            self.max_metrics
+        } else {
+            (query.limit.max(1) as i64).min(self.max_metrics)
+        };
+        binds.push(SqlValue::Integer(limit));
+        let sql = format!(
+            "SELECT ts_s, tenant_id, workspace_id, name, value, tags_json FROM obs_metric_points {where_sql} ORDER BY id DESC LIMIT ?{}",
+            binds.len()
+        );
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(binds), |row| {
+            let tags_json: String = row.get(5)?;
+            Ok(MetricPoint {
+                ts_s: row.get(0)?,
+                tenant_id: row.get(1)?,
+                workspace_id: row.get(2)?,
+                name: row.get(3)?,
+                value: row.get(4)?,
+                tags: serde_json::from_str::<Value>(&tags_json)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 }
 
 #[async_trait]
 impl ObsStore for SqliteObsStore {
     async fn record_audit(&self, event: AuditEvent) -> StoreResult<()> {
-        self.inner.record_audit(event).await
+        let detail_json = event
+            .detail
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO obs_audit_events(ts_s, tenant_id, workspace_id, actor, action, resource, ok, detail_json) VALUES (?,?,?,?,?,?,?,?)",
+            rusqlite::params![
+                event.ts_s,
+                event.tenant_id,
+                event.workspace_id,
+                event.actor,
+                event.action,
+                event.resource,
+                if event.ok { 1 } else { 0 },
+                detail_json,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM obs_audit_events WHERE id NOT IN (SELECT id FROM obs_audit_events ORDER BY id DESC LIMIT ?1)",
+            rusqlite::params![self.max_events],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
+
     async fn record_metric(&self, point: MetricPoint) -> StoreResult<()> {
-        self.inner.record_metric(point).await
+        let tags_json = serde_json::to_string(&point.tags)?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO obs_metric_points(ts_s, tenant_id, workspace_id, name, value, tags_json) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![
+                point.ts_s,
+                point.tenant_id,
+                point.workspace_id,
+                point.name,
+                point.value,
+                tags_json,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM obs_metric_points WHERE id NOT IN (SELECT id FROM obs_metric_points ORDER BY id DESC LIMIT ?1)",
+            rusqlite::params![self.max_metrics],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
+
     async fn query_audit(&self, query: &AuditQuery) -> StoreResult<Vec<AuditEvent>> {
-        self.inner.query_audit(query).await
+        self.query_audit_inner(query, false)
     }
+
+    async fn query_audit_all(&self, query: &AuditQuery) -> StoreResult<Vec<AuditEvent>> {
+        self.query_audit_inner(query, true)
+    }
+
     async fn query_metrics(&self, query: &MetricQuery) -> StoreResult<Vec<MetricPoint>> {
-        self.inner.query_metrics(query).await
+        self.query_metrics_inner(query, false)
+    }
+
+    async fn query_metrics_all(&self, query: &MetricQuery) -> StoreResult<Vec<MetricPoint>> {
+        self.query_metrics_inner(query, true)
     }
 }

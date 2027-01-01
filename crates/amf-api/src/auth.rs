@@ -64,25 +64,14 @@ pub fn authenticate_jwt(config: &ApiConfig, token: &str) -> Result<AuthPrincipal
     let alg = algorithm_from_str(&config.jwt.algorithm);
     let key = DecodingKey::from_secret(config.jwt.secret.as_bytes());
     let mut validation = Validation::new(alg);
-    validation.validate_aud = false;
+    validation.set_audience(&[config.jwt.audience.as_str()]);
+    validation.validate_aud = true;
+    validation.validate_nbf = true;
     validation.leeway = 0;
     validation.required_spec_claims.insert("exp".to_string());
+    validation.required_spec_claims.insert("aud".to_string());
     let data = decode::<Claims>(token, &key, &validation)
         .map_err(|e| format!("Invalid access token: {e}"))?;
-    if let Some(aud) = &data.claims.aud {
-        let ok = match aud {
-            Value::String(s) => s == &config.jwt.audience,
-            Value::Array(arr) => arr
-                .iter()
-                .any(|v| v.as_str() == Some(config.jwt.audience.as_str())),
-            _ => false,
-        };
-        if !ok {
-            return Err("Invalid access token audience".into());
-        }
-    } else if config.jwt.audience != "portal" {
-        return Err("Invalid access token audience".into());
-    }
     if data.claims.sub.trim().is_empty() || data.claims.tenant_id.trim().is_empty() {
         return Err("Invalid access token: missing sub or tenant_id".into());
     }
@@ -95,10 +84,11 @@ pub fn authenticate_jwt(config: &ApiConfig, token: &str) -> Result<AuthPrincipal
     })
 }
 
-pub fn authenticate_principal_with_headers(
+pub async fn authenticate_principal_with_headers(
     config: &ApiConfig,
     token: &str,
     headers: &HeaderMap,
+    auth_store: &dyn amf_store::AuthStore,
 ) -> Result<AuthPrincipal, String> {
     let mut p = authenticate_jwt(config, token)?;
     let hdr_ws = headers
@@ -114,21 +104,28 @@ pub fn authenticate_principal_with_headers(
         }
     }
     p.workspace_id = hdr_ws.or(claim_ws);
-    if let Some(ws) = &p.workspace_id {
-        p.role = Some(resolve_actor_role(
-            config,
-            &p.tenant_id,
-            ws,
-            &p.sub,
-            p.role.as_deref(),
-        ));
-    } else {
-        p.role = Some(resolve_global_role(
-            config,
-            &p.tenant_id,
-            p.claims.role.as_deref(),
-        ));
-    }
+    // Match Python `_role_for_me`: DB user role is authoritative when user exists;
+    // client JWT `role` claim is never trusted to elevate privileges. Unknown subs
+    // only get admin on exact "admin" tenant if not found in DB (legacy compat),
+    // never on arbitrary `admin_*` prefixes.
+    let db_role = auth_store
+        .get_user(&p.sub)
+        .await
+        .ok()
+        .flatten()
+        .map(|u| {
+            let r = u.role.trim().to_ascii_lowercase();
+            if r == "admin" { "admin".to_string() } else { "user".to_string() }
+        });
+    let resolved = db_role.unwrap_or_else(|| {
+        if p.tenant_id == "admin" {
+            "admin".to_string()
+        } else {
+            "user".to_string()
+        }
+    });
+    p.claims.role = Some(resolved.clone());
+    p.role = Some(resolved);
     Ok(p)
 }
 
@@ -163,11 +160,7 @@ pub fn member_role_in_config(cfg: &Value, tenant_id: &str, ws: &str, sub: &str) 
         .get(tenant_id)
         .unwrap_or(&empty);
     let list: Option<&Vec<Value>> = if let Some(arr) = ws_members.as_array() {
-        if ws == "default" || ws == "ws_default" {
-            Some(arr)
-        } else {
-            None
-        }
+        Some(arr)
     } else if let Some(m) = ws_members.as_object() {
         m.get(ws).and_then(|v| v.as_array())
     } else {
@@ -233,15 +226,18 @@ pub fn assert_workspace_access(
             .map(|_| "owner".to_string())
     });
 
-    let is_default = ws == "ws_default" || ws == "default";
+    let is_default = ws == "ws_default";
     if is_default && !is_write {
         return Ok(member_role.unwrap_or_else(|| "owner".into()));
     }
     if is_default && is_write && member_role.is_none() {
-        return Err("workspace access denied".into());
+        return Err("workspace owner required".into());
     }
     if member_role.is_none() {
         return Err("workspace access denied".into());
+    }
+    if is_write && !matches!(member_role.as_deref(), Some("owner" | "admin")) {
+        return Err("workspace owner required".into());
     }
     Ok(member_role.unwrap_or_else(|| "member".into()))
 }

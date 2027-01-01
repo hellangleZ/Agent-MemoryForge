@@ -50,11 +50,11 @@ async fn merged_scaffold_routes_do_not_conflict_and_preserve_pr2_auth() {
     let (base, _dir) = spawn_full_app().await;
     let c = reqwest::Client::new();
 
-    // /metrics remains public (PR #2); /health still requires service key/JWT.
+    // /metrics and /health remain public (matching Python Gateway/Memory Service).
     let m = c.get(format!("{base}/metrics")).send().await.unwrap();
     assert_eq!(m.status(), 200);
     let h = c.get(format!("{base}/health")).send().await.unwrap();
-    assert_eq!(h.status(), 401);
+    assert_eq!(h.status(), 200);
     let hz = c.get(format!("{base}/healthz")).send().await.unwrap();
     assert_eq!(hz.status(), 200);
     assert_eq!(

@@ -98,8 +98,6 @@ services:
       AMF_AUTH_MODE: ${MEMORY_AUTH_MODE:-service}
       AGENT_OBSERVABILITY_REDIS_ENABLED: ${AGENT_OBSERVABILITY_REDIS_ENABLED:-0}
       AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV: "0"
-      MEMORY_SERVICE_URL: ""
-      AMF_GATEWAY_UPSTREAM: ""
     volumes:
       - memory_data:/data/workspaces
       - memory_runtime:/app/.runtime

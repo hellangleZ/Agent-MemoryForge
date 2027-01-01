@@ -28,6 +28,100 @@ pub fn conversation_meta_key(conversation_id: &str) -> String {
     format!("conv:{conversation_id}:meta")
 }
 
+pub(crate) fn redis_url_from_env() -> String {
+    build_redis_url(
+        std::env::var("REDIS_URL").ok().as_deref(),
+        std::env::var("REDIS_PASSWORD").ok().as_deref(),
+        &std::env::var("REDIS_HOST").unwrap_or_else(|_| "localhost".into()),
+        &std::env::var("REDIS_PORT").unwrap_or_else(|_| "6379".into()),
+        &std::env::var("REDIS_DB").unwrap_or_else(|_| "0".into()),
+    )
+}
+
+fn build_redis_url(
+    redis_url: Option<&str>,
+    redis_password: Option<&str>,
+    redis_host: &str,
+    redis_port: &str,
+    redis_db: &str,
+) -> String {
+    let password = redis_password.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = redis_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(pw) = password {
+            if let Ok(mut u) = url::Url::parse(raw) {
+                if u.password().map(str::is_empty).unwrap_or(true) {
+                    if u.username().is_empty() {
+                        let _ = u.set_username("");
+                    }
+                    let _ = u.set_password(Some(pw));
+                    return u.to_string();
+                }
+            }
+        }
+        return raw.to_string();
+    }
+    let host = redis_host.trim();
+    let bracketed_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let mut base = format!(
+        "redis://{}:{}/{}",
+        bracketed_host,
+        redis_port.trim(),
+        redis_db.trim()
+    );
+    if let Some(pw) = password {
+        if let Ok(mut u) = url::Url::parse(&base) {
+            let _ = u.set_password(Some(pw));
+            return u.to_string();
+        }
+        base = format!(
+            "redis://:{pw}@{bracketed_host}:{port}/{db}",
+            port = redis_port.trim(),
+            db = redis_db.trim()
+        );
+    }
+    base
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redis_url_env_prefers_url_and_applies_password_and_ipv6() {
+        let u = build_redis_url(
+            Some("redis://cache.internal:6380/2"),
+            None,
+            "ignored",
+            "1",
+            "0",
+        );
+        assert_eq!(u, "redis://cache.internal:6380/2");
+
+        let u = build_redis_url(
+            Some("redis://cache.internal:6380/2"),
+            Some("s3cret"),
+            "ignored",
+            "1",
+            "0",
+        );
+        assert!(u.contains("@cache.internal:6380/2"), "{u}");
+        assert!(u.contains("s3cret"), "{u}");
+        assert!(redis::Client::open(u).is_ok());
+
+        let u = build_redis_url(Some(""), Some("pw"), "::1", "6379", "0");
+        assert_eq!(u, "redis://:pw@[::1]:6379/0");
+        assert!(redis::Client::open(u).is_ok());
+
+        let u = build_redis_url(None, None, "::1", "6379", "1");
+        assert_eq!(u, "redis://[::1]:6379/1");
+        assert!(redis::Client::open(u).is_ok());
+    }
+}
+
 #[async_trait]
 pub trait ConversationStore: Send + Sync {
     async fn get(&self, conversation_id: &str) -> StoreResult<Option<StoredConversation>>;
@@ -94,14 +188,11 @@ impl RedisConversationStore {
     }
 
     pub fn from_env() -> StoreResult<Self> {
-        let host = std::env::var("REDIS_HOST").unwrap_or_else(|_| "localhost".into());
-        let port = std::env::var("REDIS_PORT").unwrap_or_else(|_| "6379".into());
-        let db = std::env::var("REDIS_DB").unwrap_or_else(|_| "0".into());
         let ttl = std::env::var("AGENT_CONVERSATION_TTL_SECONDS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(86_400);
-        Self::new(&format!("redis://{host}:{port}/{db}"), ttl)
+        Self::new(&redis_url_from_env(), ttl)
     }
 
     async fn conn(&self) -> StoreResult<redis::aio::ConnectionManager> {

@@ -395,17 +395,36 @@ impl LocalFileBackend {
     fn normalize_ttl_metadata(
         &self,
         metadata: &mut Map<String, Value>,
+        strict_wm: bool,
     ) -> Result<(), BackendError> {
         if let Some(ttl) = metadata.get("ttl_s") {
             let ttl_s = ttl
                 .as_i64()
-                .or_else(|| ttl.as_str().and_then(|s| s.trim().parse().ok()));
+                .or_else(|| {
+                    if strict_wm {
+                        ttl.as_bool().map(|b| if b { 1 } else { 0 })
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if strict_wm {
+                        ttl.as_str().and_then(|s| s.trim().parse().ok())
+                    } else {
+                        None
+                    }
+                });
             let n = match ttl_s {
                 Some(n) if n > 0 => n,
                 _ => {
-                    return Err(BackendError::unprocessable(
-                        "ttl_s must be a positive integer",
-                    ))
+                    metadata.remove("ttl_s");
+                    return if strict_wm {
+                        Err(BackendError::unprocessable(
+                            "ttl_s must be a positive integer",
+                        ))
+                    } else {
+                        Ok(())
+                    };
                 }
             };
             metadata.insert("ttl_s".into(), Value::Number(n.into()));
@@ -482,11 +501,20 @@ impl LocalFileBackend {
             return Ok((1, abs));
         }
         use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
+        let mut opts = std::fs::OpenOptions::new();
+        opts
             .create(true)
             .read(true)
-            .append(true)
-            .open(&abs)
+            .append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_os = "macos")]
+            opts.custom_flags(0x100);
+            #[cfg(target_os = "linux")]
+            opts.custom_flags(0o200000);
+        }
+        let mut file = opts.open(&abs)
             .map_err(|e| BackendError::internal(format!("open append: {e}")))?;
         let len = file
             .metadata()
@@ -679,7 +707,7 @@ impl LocalFileBackend {
                 .entry("task_id".to_string())
                 .or_insert(Value::String(t.clone()));
         }
-        self.normalize_ttl_metadata(&mut metadata)?;
+        self.normalize_ttl_metadata(&mut metadata, tier == "wm")?;
 
         let mut content = req.content.trim().to_string();
         let ws_root = self.ws_root(&req.tenant_id, &req.workspace_id)?;
@@ -772,12 +800,6 @@ impl LocalFileBackend {
                 if content.is_empty() {
                     return Err(BackendError::unprocessable("stm write requires content"));
                 }
-                if !metadata.contains_key("stm_summary") {
-                    metadata.insert(
-                        "stm_summary".into(),
-                        json!({"final_answer": content, "summary": content}),
-                    );
-                }
                 metadata.insert("conversation_id".into(), Value::String(conv_id.clone()));
                 let rel_path = format!(
                     "stm/{}/{}.md",
@@ -794,6 +816,7 @@ impl LocalFileBackend {
                     &req.workspace_id,
                     false,
                 )?;
+                input.doc_key = format!("{}::{}", input.doc_key, Uuid::new_v4().simple());
                 if self.vector_enabled() {
                     let emb = &self.embedder;
                     if let Ok(Ok(vec)) =
@@ -870,6 +893,9 @@ impl LocalFileBackend {
                     &req.workspace_id,
                     false,
                 )?;
+                // Append-only tiers must never overwrite another entry's SQLite row
+                // just because callers supplied a colliding metadata.id.
+                input.doc_key = format!("{}::{}", input.doc_key, Uuid::new_v4().simple());
                 if self.vector_enabled() {
                     let emb = &self.embedder;
                     if let Ok(Ok(vec)) =
@@ -925,6 +951,7 @@ impl LocalFileBackend {
                     &req.workspace_id,
                     false,
                 )?;
+                input.doc_key = format!("{}::{}", input.doc_key, Uuid::new_v4().simple());
                 if self.vector_enabled() {
                     let emb = &self.embedder;
                     if let Ok(Ok(vec)) =
@@ -945,7 +972,10 @@ impl LocalFileBackend {
 
     async fn search_inner(&self, req: SearchRequest) -> Result<Value, BackendError> {
         require_scope(&req.tenant_id, &req.workspace_id)?;
-        let top_k = req.top_k.clamp(1, 500) as usize;
+        if !(1..=100).contains(&req.top_k) {
+            return Err(BackendError::unprocessable("top_k must be between 1 and 100"));
+        }
+        let top_k = req.top_k as usize;
         if req.query.trim().is_empty() {
             return Ok(json!({"hits": []}));
         }
@@ -1116,6 +1146,9 @@ impl LocalFileBackend {
                             .and_then(|v| v.as_object())
                         {
                             items.push(Value::Object(summary.clone()));
+                        } else {
+                            // Python `summary = meta.get("stm_summary") or {}` -> {} when missing.
+                            items.push(json!({}));
                         }
                     }
                     if !items.is_empty() {
@@ -1183,9 +1216,9 @@ impl LocalFileBackend {
                 {
                     return Err(BackendError::forbidden("memory user scope denied"));
                 }
-                if let Some(state) = latest.metadata.get("state").and_then(|v| v.as_object()) {
-                    if !state.is_empty() {
-                        return Ok(Value::Object(state.clone()));
+                if let Some(state) = latest.metadata.get("state") {
+                    if state.is_object() {
+                        return Ok(state.clone());
                     }
                 }
             }
@@ -1268,7 +1301,8 @@ impl LocalFileBackend {
                 .join(safe_path_part(&user_id, "_global", 32));
             let mut files = list_md_files(&pref_dir);
             files.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-            let mut latest: Map<String, Value> = Map::new();
+            let mut sorted_prefs: std::collections::BTreeMap<String, Value> =
+                std::collections::BTreeMap::new();
             for p in files {
                 if let Ok(text) = std::fs::read_to_string(&p) {
                     for entry in iter_entries(&text) {
@@ -1290,7 +1324,7 @@ impl LocalFileBackend {
                             continue;
                         }
                         if let Some(k) = meta.get("key").and_then(|v| v.as_str()) {
-                            latest.insert(
+                            sorted_prefs.insert(
                                 k.to_string(),
                                 meta.get("value").cloned().unwrap_or(Value::Null),
                             );
@@ -1298,15 +1332,11 @@ impl LocalFileBackend {
                     }
                 }
             }
-            while latest.len() > cap {
-                let first_key = latest.keys().next().cloned();
-                if let Some(k) = first_key {
-                    latest.remove(&k);
-                } else {
-                    break;
-                }
+            let mut out = Map::new();
+            for (k, v) in sorted_prefs.into_iter().take(cap) {
+                out.insert(k, v);
             }
-            return Ok(Value::Object(latest));
+            return Ok(Value::Object(out));
         }
 
         if tier == "graph" {
@@ -1340,8 +1370,7 @@ impl LocalFileBackend {
         self.purge_expired_files(&ws, &req.tenant_id, &req.workspace_id);
         let rel = req.path.trim().trim_start_matches('/').replace('\\', "/");
         let abs = safe_workspace_path(&ws, &rel)?;
-        let text =
-            std::fs::read_to_string(&abs).map_err(|_| BackendError::not_found("Not found"))?;
+        let text = read_regular_no_symlink(&abs)?;
         let tier = rel.split('/').next().unwrap_or("").to_lowercase();
         if iter_entries(&text)
             .iter()
@@ -1349,19 +1378,9 @@ impl LocalFileBackend {
         {
             return Err(BackendError::not_found("Not found"));
         }
-        if PRIVATE_TIERS.contains(&tier.as_str())
-            && !is_privileged(&req.actor_user_id, req.actor_role.as_deref())
-        {
-            let actor = req.actor_user_id.as_deref().unwrap_or("");
-            let entries = iter_entries(&text);
-            if actor.is_empty()
-                || entries.is_empty()
-                || entries
-                    .iter()
-                    .any(|e| e.metadata.get("user_id").and_then(|v| v.as_str()) != Some(actor))
-            {
-                return Err(BackendError::forbidden("memory user scope denied"));
-            }
+        let entries = iter_entries(&text);
+        if !entries_visible_to_actor(&entries, &tier, &req.actor_user_id, req.actor_role.as_deref()) {
+            return Err(BackendError::forbidden("memory user scope denied"));
         }
         let out_text = if req.start_line.is_some() || req.max_lines.is_some() {
             let s = req.start_line.unwrap_or(1);
@@ -1370,8 +1389,8 @@ impl LocalFileBackend {
                 return Err(BackendError::unprocessable("Invalid start_line/max_lines"));
             }
             let lines: Vec<&str> = text.lines().collect();
-            let start = (s - 1) as usize;
-            let end = ((s - 1) + m) as usize;
+            let start = (s - 1).max(0) as usize;
+            let end = start.saturating_add(m as usize);
             if start >= lines.len() {
                 String::new()
             } else {
@@ -1461,21 +1480,13 @@ impl MemoryBackend for LocalFileBackend {
         if !abs.exists() {
             return Err(BackendError::not_found("Not found"));
         }
-        let text =
-            std::fs::read_to_string(&abs).map_err(|e| BackendError::internal(e.to_string()))?;
+        let text = read_regular_no_symlink(&abs)?;
         let entries = iter_entries(&text);
         let privileged = is_privileged(&req.actor_user_id, req.actor_role.as_deref());
         let actor = req.actor_user_id.as_deref().unwrap_or("");
-        if !privileged {
-            let tier = rel.split('/').next().unwrap_or("").to_lowercase();
-            if PRIVATE_TIERS.contains(&tier.as_str())
-                && (actor.is_empty()
-                    || entries
-                        .iter()
-                        .any(|e| e.metadata.get("user_id").and_then(|v| v.as_str()) != Some(actor)))
-            {
-                return Err(BackendError::forbidden("memory user scope denied"));
-            }
+        let tier = rel.split('/').next().unwrap_or("").to_lowercase();
+        if !privileged && !entries_visible_to_actor(&entries, &tier, &req.actor_user_id, req.actor_role.as_deref()) {
+            return Err(BackendError::forbidden("memory user scope denied"));
         }
         if req.key.is_none() && req.entry_id.is_none() {
             std::fs::remove_file(&abs).map_err(|e| BackendError::internal(e.to_string()))?;
@@ -1484,25 +1495,34 @@ impl MemoryBackend for LocalFileBackend {
                 .map_err(BackendError::internal)?;
         } else {
             let mut keep = Vec::new();
+            let mut removed_any = false;
             for e in &entries {
-                let key_match = req
-                    .key
-                    .as_deref()
-                    .map(|k| e.metadata.get("key").and_then(|v| v.as_str()) == Some(k))
-                    .unwrap_or(false);
-                let id_match = req
-                    .entry_id
-                    .as_deref()
-                    .map(|id| e.metadata.get("id").and_then(|v| v.as_str()) == Some(id))
-                    .unwrap_or(false);
-                if key_match || id_match {
+                let key_match = match req.key.as_deref() {
+                    Some(k) => e.metadata.get("key").and_then(|v| v.as_str()) == Some(k),
+                    None => false,
+                };
+                let id_match = match req.entry_id.as_deref() {
+                    Some(id) => e.metadata.get("id").and_then(|v| v.as_str()) == Some(id),
+                    None => false,
+                };
+                let should_remove = match (req.key.is_some(), req.entry_id.is_some()) {
+                    (true, true) => key_match && id_match,
+                    (true, false) => key_match,
+                    (false, true) => id_match,
+                    (false, false) => true,
+                };
+                if should_remove {
                     let _ = self.index_for(&ws)?.delete_doc_key(
                         e.metadata.get("id").and_then(|v| v.as_str()).unwrap_or(""),
                     );
+                    removed_any = true;
                     continue;
                 }
                 let meta_s = serde_json::to_string(&e.metadata).unwrap_or_default();
                 keep.push(format!("<!-- am:entry {meta_s} -->\n{}\n", e.content));
+            }
+            if !removed_any {
+                return Err(BackendError::not_found("Not found"));
             }
             if keep.is_empty() {
                 let _ = std::fs::remove_file(&abs);
@@ -1510,53 +1530,52 @@ impl MemoryBackend for LocalFileBackend {
                     .remove_by_path(&rel)
                     .map_err(BackendError::internal)?;
             } else {
-                std::fs::write(&abs, keep.join("\n"))
+                let joined = keep.join("\n");
+                std::fs::write(&abs, joined.as_bytes())
                     .map_err(|e| BackendError::internal(e.to_string()))?;
                 self.line_counts.remove(&abs.to_string_lossy().to_string());
                 let index = self.index_for(&ws)?;
                 index.remove_by_path(&rel).map_err(BackendError::internal)?;
                 let mut docs = Vec::new();
-                for chunk in keep.join("\n").lines().collect::<Vec<_>>().chunks(2) {
-                    if chunk.len() == 2 {
-                        let entry_text = format!("{}\n{}\n", chunk[0], chunk[1]);
-                        for entry in iter_entries(&entry_text) {
-                            let id = entry
-                                .metadata
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            docs.push(DocInput {
-                                doc_key: id.clone(),
-                                path: rel.clone(),
-                                line: 1,
-                                entry_id: Some(id),
-                                tier: entry
-                                    .metadata
-                                    .get("tier")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string),
-                                scope: entry
-                                    .metadata
-                                    .get("scope")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string),
-                                memory_kind: entry
-                                    .metadata
-                                    .get("memory_kind")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string),
-                                created_at: entry
-                                    .metadata
-                                    .get("created_at")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string),
-                                content: entry.content,
-                                metadata: entry.metadata,
-                                vector: None,
-                            });
-                        }
+                for entry in iter_entries(&joined) {
+                    let id = entry
+                        .metadata
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if id.is_empty() {
+                        continue;
                     }
+                    docs.push(DocInput {
+                        doc_key: id.clone(),
+                        path: rel.clone(),
+                        line: entry.start_line,
+                        entry_id: Some(id),
+                        tier: entry
+                            .metadata
+                            .get("tier")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        scope: entry
+                            .metadata
+                            .get("scope")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        memory_kind: entry
+                            .metadata
+                            .get("memory_kind")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        created_at: entry
+                            .metadata
+                            .get("created_at")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        content: entry.content,
+                        metadata: entry.metadata,
+                        vector: None,
+                    });
                 }
                 index.upsert_docs(&docs).map_err(BackendError::internal)?;
             }
@@ -1854,26 +1873,114 @@ fn safe_workspace_path(root: &Path, rel_path: &str) -> Result<PathBuf, BackendEr
         || rel.starts_with("../")
         || rel.ends_with("/..")
         || rel.contains("/../")
+        || rel.contains('\0')
     {
         return Err(BackendError::unprocessable("Invalid path"));
     }
     if !rel.to_lowercase().ends_with(".md") {
         return Err(BackendError::unprocessable("Only .md files are allowed"));
     }
-    let candidate = root.join(&rel);
-    // Canonicalize parent where possible to reject symlink escapes
     let canonical_root = root
         .canonicalize()
         .map_err(|e| BackendError::internal(e.to_string()))?;
-    let parent_canon = candidate.parent().and_then(|p| p.canonicalize().ok());
-    if let Some(pc) = parent_canon {
-        if !pc.starts_with(&canonical_root) {
+    let mut cur = root.to_path_buf();
+    let segments: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    for (idx, seg) in segments.iter().enumerate() {
+        let lowered = seg.to_ascii_lowercase();
+        if *seg == ".."
+            || *seg == "."
+            || lowered.contains("%2e")
+            || lowered.contains("%2f")
+            || lowered.contains("%5c")
+        {
+            return Err(BackendError::unprocessable("Invalid path"));
+        }
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(BackendError::forbidden("Symlink paths are not allowed"));
+                }
+                if idx + 1 < segments.len() && !meta.is_dir() {
+                    return Err(BackendError::unprocessable("Invalid path"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Ancestor directory does not exist yet: continue joining remaining
+                // string segments (they cannot contain symlinks until created).
+                continue;
+            }
+            Err(e) => return Err(BackendError::internal(e.to_string())),
+        }
+    }
+    let mut existing = cur.clone();
+    while !existing.exists() {
+        if !existing.pop() {
+            break;
+        }
+    }
+    if let Ok(canon) = existing.canonicalize() {
+        if !canon.starts_with(&canonical_root) {
             return Err(BackendError::unprocessable("Path escapes workspace root"));
         }
-    } else if rel.split('/').any(|seg| seg == "..") {
+    } else if cur == *root {
         return Err(BackendError::unprocessable("Path escapes workspace root"));
     }
-    Ok(candidate)
+    let _ = rel;
+    Ok(cur)
+}
+
+fn read_regular_no_symlink(abs: &Path) -> Result<String, BackendError> {
+    let meta = std::fs::symlink_metadata(abs).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            BackendError::not_found("Not found")
+        } else {
+            BackendError::internal(e.to_string())
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(BackendError::forbidden("Symlink paths are not allowed"));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x100);
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(0o200000);
+    }
+    let mut file = opts
+        .open(abs)
+        .map_err(|e| BackendError::internal(e.to_string()))?;
+    let mut buf = String::new();
+    std::io::Read::read_to_string(&mut file, &mut buf)
+        .map_err(|e| BackendError::internal(e.to_string()))?;
+    Ok(buf)
+}
+
+fn entries_visible_to_actor(entries: &[amf_index::ParsedEntry], path_tier: &str, actor_user_id: &Option<String>, actor_role: Option<&str>) -> bool {
+    if is_privileged(actor_user_id, actor_role) {
+        return true;
+    }
+    let actor = actor_user_id.as_deref().unwrap_or("");
+    for e in entries {
+        let entry_tier = e
+            .metadata
+            .get("tier")
+            .and_then(|v| v.as_str())
+            .unwrap_or(path_tier)
+            .to_lowercase();
+        if PRIVATE_TIERS.contains(&entry_tier.as_str()) {
+            if actor.is_empty()
+                || e.metadata.get("user_id").and_then(|v| v.as_str()) != Some(actor)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub fn normalize_pref_key(key: &str) -> String {

@@ -43,15 +43,7 @@ impl RedisAuthStore {
     }
 
     pub fn from_env() -> StoreResult<Self> {
-        if let Ok(url) = std::env::var("REDIS_URL") {
-            if !url.trim().is_empty() {
-                return Self::new(&url);
-            }
-        }
-        let host = std::env::var("REDIS_HOST").unwrap_or_else(|_| "localhost".into());
-        let port = std::env::var("REDIS_PORT").unwrap_or_else(|_| "6379".into());
-        let db = std::env::var("REDIS_DB").unwrap_or_else(|_| "0".into());
-        Self::new(&format!("redis://{host}:{port}/{db}"))
+        Self::new(&crate::conv::redis_url_from_env())
     }
 
     async fn conn(&self) -> StoreResult<redis::aio::ConnectionManager> {
@@ -64,16 +56,6 @@ impl RedisAuthStore {
             .map_err(StoreError::from)
     }
 
-    pub(crate) async fn is_available(&self) -> bool {
-        match tokio::time::timeout(std::time::Duration::from_millis(600), self.conn()).await {
-            Ok(Ok(mut c)) => {
-                let pong: Result<String, _> = redis::cmd("PING").query_async(&mut c).await;
-                pong.is_ok()
-            }
-            _ => false,
-        }
-    }
-
     pub(crate) async fn store_user_record(&self, rec: &UserRecord) -> StoreResult<()> {
         let mut conn = self.conn().await?;
         let key = self.user_key(&rec.username);
@@ -81,21 +63,6 @@ impl RedisAuthStore {
         let _: () = redis::pipe()
             .hset(&key, "record", &body)
             .sadd(self.users_set_key(), &rec.username)
-            .query_async(&mut conn)
-            .await?;
-        Ok(())
-    }
-
-    pub(crate) async fn store_refresh_record(&self, rec: &RefreshRecord) -> StoreResult<()> {
-        let mut conn = self.conn().await?;
-        let _: () = redis::pipe()
-            .set_ex(
-                self.token_key(&rec.token_hash),
-                serde_json::to_string(rec)?,
-                (self.refresh_ttl_s * 2).max(60) as u64,
-            )
-            .sadd(self.user_families_key(&rec.username), &rec.family_id)
-            .sadd(self.family_tokens_key(&rec.family_id), &rec.token_hash)
             .query_async(&mut conn)
             .await?;
         Ok(())

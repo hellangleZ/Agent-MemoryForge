@@ -258,7 +258,7 @@ def test_service_key_private_owner_and_privileged_scope(server_factory) -> None:
         )
     )
     # Direct get by service caller (privileged role) succeeds
-    g = _data(sc.post("/v1/memory/get", json_body={"tenant_id": "t1", "workspace_id": "ws1", "path": w["path"]}))
+    g = _data(sc.post("/v1/memory/get", json_body={"tenant_id": "t1", "workspace_id": "ws1", "path": w["path"], "actor_user_id": "alice", "actor_role": "user"}))
     assert "Asia/Shanghai" in g["content"]
 
     # Bob JWT in same tenant cannot get Alice's private preference file -> 403
@@ -358,7 +358,7 @@ def test_wm_write_read_ttl_and_cross_user_isolation(server) -> None:
     assert _data(alice.post("/v1/memory/read", json_body={"tier": "wm", "task_id": "task_ttl"})) is None
 
     # Invalid ttl_s (<=0 or non-int) rejected
-    for bad_ttl in (0, -5, True):
+    for bad_ttl in (0, -5, "abc"):
         assert_detail_error(
             alice.post(
                 "/v1/memory/write",

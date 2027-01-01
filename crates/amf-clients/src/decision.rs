@@ -193,7 +193,7 @@ impl DecisionClient {
             .decide(
                 Value::String(format!(
                     "User query: {}",
-                    &question[..question.len().min(1500)]
+                    &question.chars().take(1500).collect::<String>()
                 )),
                 questions,
             )

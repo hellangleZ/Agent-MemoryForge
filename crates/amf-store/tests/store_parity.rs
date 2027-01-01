@@ -324,3 +324,137 @@ fn password_hash_custom_iterations_roundtrip() {
     assert!(verify_password("hello-world", &h));
     let _ = amf_store::tool_policy_in_config(&json!(null), "", "");
 }
+
+#[tokio::test]
+async fn sqlite_auth_ignores_redis_mirror_and_blocks_account_takeover() {
+    use amf_store::{AuthStore, StoreError};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("auth.db");
+    // If a mirror is configured, it must be ignored for reads and writes.
+    let s1 = SqliteAuthStore::open_with_redis(&db, Some("redis://127.0.0.1:1/0")).unwrap();
+    s1.create_user("victim", "original-pass-123", "tenant_a", Some("user"))
+        .await
+        .unwrap();
+
+    // Simulate an attacker trying to re-register the same username with a fresh password.
+    let err = s1
+        .create_user("victim", "attacker-pass-999", "tenant_evil", Some("admin"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Conflict(_)), "{err:?}");
+    assert_eq!(err.to_string(), "user already exists");
+
+    // A second store opened on the same SQLite DB (and without env override) sees the original user.
+    let s2 = SqliteAuthStore::open(&db).unwrap();
+    let victim = s2.get_user("victim").await.unwrap().unwrap();
+    assert_eq!(victim.tenant_id, "tenant_a");
+    assert_eq!(victim.role, "user");
+    assert!(s2
+        .authenticate("victim", "original-pass-123")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(s2
+        .authenticate("victim", "attacker-pass-999")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(s2.list_users().await.unwrap().len(), 1);
+
+    // H4: refresh token issued by one instance can be rotated exactly once on another instance,
+    // and reuse revokes the family across instances.
+    let rt1 = s1
+        .issue_refresh("victim", "tenant_a", "fam-h4")
+        .await
+        .unwrap();
+    let rec = s2.validate_and_rotate_refresh(&rt1).await.unwrap();
+    assert_eq!(rec.family_id, "fam-h4");
+    assert!(rec.revoked);
+    assert!(s1.validate_and_rotate_refresh(&rt1).await.is_err());
+
+    let rt2 = s1
+        .issue_refresh("victim", "tenant_a", "fam-h4")
+        .await
+        .unwrap();
+    let err = s2.validate_and_rotate_refresh(&rt2).await.unwrap_err();
+    assert!(err.to_string().contains("family revoked"), "{err}");
+}
+
+#[tokio::test]
+async fn sqlite_obs_store_persists_and_filters_across_reopens() {
+    use amf_store::{AuditEvent, AuditQuery, MetricPoint, MetricQuery, ObsStore, SqliteObsStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("obs.db");
+    {
+        let store = SqliteObsStore::open(&db).unwrap();
+        store
+            .record_audit(AuditEvent {
+                ts_s: 10.0,
+                tenant_id: "t1".into(),
+                workspace_id: "w1".into(),
+                actor: "alice".into(),
+                action: "login".into(),
+                resource: "portal".into(),
+                ok: true,
+                detail: None,
+            })
+            .await
+            .unwrap();
+        store
+            .record_audit(AuditEvent {
+                ts_s: 11.0,
+                tenant_id: "t2".into(),
+                workspace_id: "w1".to_string(),
+                actor: "bob".into(),
+                action: "login".into(),
+                resource: "portal".into(),
+                ok: false,
+                detail: None,
+            })
+            .await
+            .unwrap();
+        store
+            .record_metric(MetricPoint {
+                ts_s: 10.0,
+                tenant_id: "t1".into(),
+                workspace_id: "w1".into(),
+                name: "latency".into(),
+                value: 1.5,
+                tags: serde_json::Map::new(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let reopened = SqliteObsStore::open(&db).unwrap();
+    let rows = reopened
+        .query_audit(&AuditQuery {
+            tenant_id: "t1".into(),
+            workspace_id: Some("w1".into()),
+            limit: 10,
+            action: Some("login".into()),
+            actor: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].actor, "alice");
+    assert!(rows[0].ok);
+    let all = reopened
+        .query_audit_all(&AuditQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].tenant_id, "t2");
+    let metrics = reopened
+        .query_metrics(&MetricQuery {
+            tenant_id: "t1".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(metrics.len(), 1);
+    assert_eq!(metrics[0].value, 1.5);
+}

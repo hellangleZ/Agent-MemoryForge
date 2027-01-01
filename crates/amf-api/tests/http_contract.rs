@@ -259,9 +259,9 @@ async fn gateway_jwt_and_workspace_header_enforced() {
     let c = reqwest::Client::new();
     let token = make_token("alice", "tenantA", 3600);
 
-    // Health requires the same authentication as every other route.
+    // Python core_routes.py `/health` is public (needed by MemoryClient.health_check).
     let h = c.get(format!("{url}/health")).send().await.unwrap();
-    assert_eq!(h.status(), 401);
+    assert_eq!(h.status(), 200);
     let h = c
         .get(format!("{url}/health"))
         .header("x-agent-memory-service-key", SERVICE_KEY)
@@ -511,9 +511,9 @@ async fn service_key_path_and_envelopes_and_status_and_rebuild() {
     .await;
     assert_eq!(s, 422);
 
-    // Valid service key write: actor identity is server-derived, tenant/workspace come from body.
+    // Valid service key write: Memory Service FileFirstWriteRequest requires scope.
     let (s, res) = post(&c, &format!("{url}/v1/memory/write"), None, Some(SERVICE_KEY), None, &json!({
-        "tenant_id": "t", "workspace_id": "w", "tier": "stm", "scope": "user", "content": "checkpoint",
+        "tenant_id": "t", "workspace_id": "w", "tier": "stm", "scope": "user", "content": "checkpoint", "user_id": "alice",
         "conversation_id": "conv-http", "metadata": {"stm_summary": {"final_answer": "checkpoint"}}
     })).await;
     assert_eq!(s, 200);
@@ -528,7 +528,7 @@ async fn service_key_path_and_envelopes_and_status_and_rebuild() {
         Some(SERVICE_KEY),
         None,
         &json!({
-            "tenant_id": "t", "workspace_id": "w", "tier": "stm", "conversation_id": "conv-http"
+            "tenant_id": "t", "workspace_id": "w", "tier": "stm", "conversation_id": "conv-http", "user_id": "alice", "actor_user_id": "alice", "actor_role": "user"
         }),
     )
     .await;
@@ -994,7 +994,7 @@ async fn p0_all_routes_require_auth_and_propagate_401_403() {
     let (url, _dir) = spawn_server(base_config()).await;
     let c = reqwest::Client::new();
 
-    let get_paths = ["/health", "/v1/memory/status"];
+    let get_paths = ["/v1/memory/status"];
     for path in get_paths {
         let (s, body) = get(&c, &format!("{url}{path}"), None, None, None).await;
         assert_eq!(s, 401, "{path} must require auth: {body}");

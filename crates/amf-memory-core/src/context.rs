@@ -359,11 +359,18 @@ fn preference_lines(data: Option<&Value>) -> Vec<String> {
     if entry_expired_value(&pref_data) {
         return out;
     }
-    for line in format_preferences_context(Some(&pref_data)).lines().skip(1) {
-        if seen.insert(line.to_string()) {
-            out.push(line.to_string());
-        }
-    }
+    let mut pref_out: Vec<String> = format_preferences_context(Some(&pref_data))
+        .lines()
+        .skip(1)
+        .filter(|line| seen.insert(line.to_string()))
+        .map(str::to_string)
+        .collect();
+    pref_out.sort_by(|a, b| {
+        let ka = a.trim_start_matches("- ").split(':').next().unwrap_or("");
+        let kb = b.trim_start_matches("- ").split(':').next().unwrap_or("");
+        ka.cmp(kb)
+    });
+    out.extend(pref_out);
     out
 }
 

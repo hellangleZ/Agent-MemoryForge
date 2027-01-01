@@ -29,6 +29,7 @@ pub fn build_http_client(timeout_s: u64, max_idle_per_host: usize) -> Client {
         .pool_idle_timeout(Duration::from_secs(90))
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(timeout_s))
+        .redirect(reqwest::redirect::Policy::none())
         .tcp_keepalive(Duration::from_secs(30))
         .tcp_nodelay(true)
         .build()

@@ -88,8 +88,6 @@ services:
       AUTH_REFRESH_TOKEN_HASH_SECRET: ${AUTH_REFRESH_TOKEN_HASH_SECRET:?set AUTH_REFRESH_TOKEN_HASH_SECRET in .env}
       PORTAL_SECRETS_KEY: ${PORTAL_SECRETS_KEY:?set PORTAL_SECRETS_KEY in .env}
       # `memory` runs its own local memory backend; never proxy upstream from this container.
-      MEMORY_SERVICE_URL: ""
-      AMF_GATEWAY_UPSTREAM: ""
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
       EMBEDDING_SERVICE_URL: ${EMBEDDING_SERVICE_URL:-http://127.0.0.1:7999/v1/embeddings}
       AZURE_EMBEDDING_BASE_URL: ${AZURE_EMBEDDING_BASE_URL:-}
