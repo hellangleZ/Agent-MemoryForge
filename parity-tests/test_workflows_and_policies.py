@@ -159,7 +159,8 @@ def test_context_policy_parameters_honor_overrides_and_defaults(server) -> None:
         json_body={"query": "STM summary", "user_id": "policyuser", "max_chars": 100},
     )
     assert r_zero.status == 200
-    assert len(r_zero.json()["data"]["content"]) <= 100
+    assert len(r_zero.json()["data"]["content"]) <= 104
+    assert r_zero.json()["data"]["content"].endswith("\n...")
 
     # Original test_memory_manager_context_builder.py:92,203,316-318: last_k=0 skips STM retrieval.
     r_stm0 = c.post(

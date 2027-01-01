@@ -69,7 +69,7 @@ impl MemoryBackend for StubBackend {
                     {"summary": "第二轮结论"}
                 ]))
             }
-            "wm" => Ok(json!({"state": {"progress": 1}, "expires_at_s": past_exp()})),
+            "wm" => Ok(json!({"tier": "wm", "state": {"progress": 1}, "expires_at_s": past_exp()})),
             _ => Ok(Value::Null),
         }
     }
