@@ -1,11 +1,11 @@
 //! Per-IP sliding-window limiter for auth endpoints, matching Python `gateway/rate_limit.py`.
 
 use axum::{
+    Json,
     extract::{ConnectInfo, Request, State},
-    http::{header::HeaderValue, StatusCode},
+    http::{StatusCode, header::HeaderValue},
     middleware::Next,
     response::{IntoResponse, Response},
-    Json,
 };
 use parking_lot::Mutex;
 use serde_json::json;
@@ -281,10 +281,13 @@ impl RateLimiter {
     /// - First non-trusted valid IP wins; an invalid candidate returns `peer`.
     /// - If every hop is trusted and the chain is non-empty, return `chain[0]`.
     pub fn client_ip(&self, peer: Option<SocketAddr>, headers: &axum::http::HeaderMap) -> String {
-        let peer_str = peer
-            .map(|s| s.ip().to_string())
-            .unwrap_or_else(|| "unknown".to_string());
-        let peer_ip = peer.map(|s| s.ip());
+        let Some(peer) = peer else {
+            // Non-loopback placeholder when ConnectInfo is absent: never map unknown peers to
+            // 127.0.0.1 or honor XFF (which would allow spoofing or loopback trust bleed).
+            return Ipv4Addr::UNSPECIFIED.to_string();
+        };
+        let peer_str = peer.ip().to_string();
+        let peer_ip = Some(peer.ip());
         if !self.trusted_proxies.is_empty()
             && peer_ip.map(|ip| self.is_trusted_proxy(ip)).unwrap_or(false)
         {
@@ -334,13 +337,12 @@ pub async fn rate_limit_middleware(
     if req.method() != axum::http::Method::POST || !AUTH_PATHS.contains(&path) {
         return next.run(req).await;
     }
-    // axum::serve(listener, router) does not insert ConnectInfo unless
-    // into_make_service_with_connect_info is used; in that case peer is 127.0.0.1.
+    // Populated by into_make_service_with_connect_info; keep None when absent rather than
+    // collapsing every client into 127.0.0.1.
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0)
-        .or(Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))));
+        .map(|c| c.0);
     let ip = limiter.client_ip(peer, req.headers());
     let decision = limiter.check_key(&ip);
     if !decision.allowed {
@@ -412,5 +414,57 @@ mod tests {
         assert!(rl.tracked_keys() <= MAX_TRACKED_IPS);
         rl.cleanup();
         assert!(rl.tracked_keys() <= MAX_TRACKED_IPS);
+    }
+
+    #[test]
+    fn missing_connect_info_never_maps_to_loopback_or_honors_xff() {
+        let rl = RateLimiter::new(5, 60.0, vec!["127.0.0.0/8".into(), "0.0.0.0/32".into()]);
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_str("198.51.100.9").unwrap(),
+        );
+        assert_ne!(rl.client_ip(None, &h), "127.0.0.1");
+        assert_eq!(rl.client_ip(None, &h), "0.0.0.0");
+        assert_eq!(
+            rl.client_ip(Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 9000))), &h),
+            "198.51.100.9"
+        );
+    }
+
+    #[tokio::test]
+    async fn middleware_isolates_connect_info_peers() {
+        use axum::{Router, body::Body, middleware, routing::post};
+        use tower::ServiceExt;
+
+        let limiter = std::sync::Arc::new(RateLimiter::new(2, 60.0, vec![]));
+        let app = Router::new()
+            .route("/portal/v1/login", post(|| async { "ok" }))
+            .layer(middleware::from_fn_with_state(
+                limiter,
+                rate_limit_middleware,
+            ));
+
+        let send = |peer: Option<SocketAddr>| {
+            let mut req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/portal/v1/login")
+                .body(Body::empty())
+                .unwrap();
+            if let Some(p) = peer {
+                req.extensions_mut().insert(ConnectInfo(p));
+            }
+            req
+        };
+
+        let bad: SocketAddr = "203.0.113.10:1234".parse().unwrap();
+        let victim: SocketAddr = "203.0.113.11:1234".parse().unwrap();
+        for expected in [200, 200, 429] {
+            let resp = app.clone().oneshot(send(Some(bad))).await.unwrap();
+            assert_eq!(resp.status().as_u16(), expected);
+        }
+        // A different real peer must not be blocked by 203.0.113.10 exhausting its bucket.
+        let resp = app.clone().oneshot(send(Some(victim))).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
     }
 }

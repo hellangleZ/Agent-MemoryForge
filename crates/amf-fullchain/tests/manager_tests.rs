@@ -148,3 +148,58 @@ async fn status_reports_running_and_cleans_stale_pid_files() {
     assert!(!st2.contains_key("memory_service"));
     assert!(!tmp.path().join("pids/memory_service.pid").exists());
 }
+
+#[tokio::test]
+async fn stop_rejects_and_removes_dangerous_pid_files_without_signaling() {
+    let tmp = TempDir::new();
+    let mut cfg = FullChainConfig::from_env(Some(tmp.path().clone()));
+    cfg.logs_dir = tmp.path().join("logs");
+    cfg.pid_dir = tmp.path().join("pids");
+    let mgr = FullChainManager::new(cfg);
+    std::fs::create_dir_all(&mgr.config.pid_dir).unwrap();
+
+    let bad_pids = [
+        "0".to_string(),
+        "1".to_string(),
+        "4294967295".to_string(),
+        "2147483648".to_string(),
+        std::process::id().to_string(),
+    ];
+    for raw in bad_pids {
+        let pid_path = mgr.config.pid_dir.join("gateway.pid");
+        std::fs::write(&pid_path, format!("{raw}\n")).unwrap();
+        assert!(
+            !mgr.stop("gateway", 0.1).await,
+            "stop must refuse pid file containing {raw}"
+        );
+        assert!(!pid_path.exists(), "pid file for {raw} must be cleaned up");
+    }
+
+    // status() must also clean unsafe pid files instead of reporting them.
+    let pid_path = mgr.config.pid_dir.join("gateway.pid");
+    std::fs::write(&pid_path, "1\n").unwrap();
+    assert!(!mgr.status().await.contains_key("gateway"));
+    assert!(!pid_path.exists());
+
+    // Current process is still alive and untouched.
+    assert!(pid_alive(std::process::id()));
+}
+
+#[tokio::test]
+async fn start_and_stop_own_process_group_still_works() {
+    let tmp = TempDir::new();
+    let cfg = FullChainConfig::from_env(Some(tmp.path().clone()));
+    let mgr = FullChainManager::new(cfg);
+    let info = mgr
+        .start(
+            svc("distill_worker", &["sleep", "60"], tmp.path().clone()),
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(info.pid > 1);
+    assert!(pid_alive(info.pid));
+    assert!(mgr.stop("distill_worker", 2.0).await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!pid_alive(info.pid));
+}

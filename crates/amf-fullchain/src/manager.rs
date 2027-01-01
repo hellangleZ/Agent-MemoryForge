@@ -240,10 +240,18 @@ impl FullChainManager {
     }
 
     fn read_pid_file(&self, service_name: &str) -> Option<u32> {
-        std::fs::read_to_string(self.pid_file(service_name))
+        let pid = std::fs::read_to_string(self.pid_file(service_name))
             .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .filter(|p| *p > 0)
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        match pid {
+            Some(p) if is_safe_target_pid(p) => Some(p),
+            Some(_) => {
+                // Reject and clean up dangerous or stale pid files (1, > i32::MAX, self, 0).
+                self.unlink_pid_file(service_name);
+                None
+            }
+            None => None,
+        }
     }
 
     fn write_pid_file(&self, service_name: &str, pid: u32) {
@@ -519,18 +527,24 @@ impl FullChainManager {
         let mut g = self.inner.lock().await;
         let timeout = Duration::from_secs_f64(timeout_s.max(0.05));
         if let Some(mut entry) = g.remove(service_name) {
+            let pid = entry.info.pid;
+            if !is_safe_target_pid(pid) {
+                let _ = entry.child.start_kill();
+                self.unlink_pid_file(service_name);
+                return false;
+            }
             if !is_running(&mut entry) {
                 let _ = entry.child.start_kill();
                 self.unlink_pid_file(service_name);
                 return false;
             }
-            let pid = entry.info.pid;
-            signal_group_or_pid(pid, false);
+            // Spawned with process_group(0): this pid is its own process group leader.
+            signal_group_or_pid_inner(pid, false, true);
             let deadline = tokio::time::Instant::now() + timeout;
             while tokio::time::Instant::now() < deadline {
                 let exited = entry.child.try_wait().ok().flatten().is_some();
                 if exited {
-                    signal_group_force_kill(pid);
+                    signal_group_force_kill_inner(pid, true);
                     self.unlink_pid_file(service_name);
                     return true;
                 }
@@ -538,7 +552,7 @@ impl FullChainManager {
             }
             let _ = entry.child.start_kill();
             signal_pid_raw(pid as i32, SIGKILL);
-            signal_group_force_kill(pid);
+            signal_group_force_kill_inner(pid, true);
             let _ = tokio::time::timeout(Duration::from_secs(1), entry.child.wait()).await;
             self.unlink_pid_file(service_name);
             return true;
@@ -557,6 +571,7 @@ impl FullChainManager {
         let deadline = tokio::time::Instant::now() + timeout;
         while tokio::time::Instant::now() < deadline {
             if !pid_exists(pid) {
+                signal_group_force_kill(pid);
                 self.unlink_pid_file(service_name);
                 return true;
             }
@@ -639,7 +654,7 @@ async fn wait_http_ok(client: &reqwest::Client, url: &str, timeout_s: f64) -> bo
 }
 
 fn pid_exists(pid: u32) -> bool {
-    if pid == 0 {
+    if !is_safe_target_pid(pid) {
         return false;
     }
     #[cfg(unix)]
@@ -659,6 +674,17 @@ fn pid_exists(pid: u32) -> bool {
 
 #[cfg(unix)]
 fn signal_pid_raw(pid: i32, sig: i32) {
+    // Defense in depth: never emit kill(0), kill(-1), kill(1), or signals to our own pid/pgid.
+    let self_pid = std::process::id() as i32;
+    if pid == 0
+        || pid == -1
+        || pid == 1
+        || pid == self_pid
+        || pid == -self_pid
+        || pid == -own_pgid()
+    {
+        return;
+    }
     unsafe {
         c_kill(pid, sig);
     }
@@ -668,10 +694,55 @@ fn signal_pid_raw(pid: i32, sig: i32) {
 fn signal_pid_raw(_pid: i32, _sig: i32) {}
 
 #[cfg(unix)]
+fn is_safe_target_pid(pid: u32) -> bool {
+    pid > 1 && pid <= i32::MAX as u32 && pid != std::process::id()
+}
+
+#[cfg(unix)]
+fn own_pgid() -> i32 {
+    unsafe { c_getpgrp() }
+}
+
+#[cfg(not(unix))]
+fn own_pgid() -> i32 {
+    -1
+}
+
+#[cfg(unix)]
+fn process_group_of(pid: u32) -> Option<i32> {
+    if !is_safe_target_pid(pid) {
+        return None;
+    }
+    let pgid = unsafe { c_getpgid(pid as i32) };
+    if pgid > 1 {
+        Some(pgid)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn process_group_of(_pid: u32) -> Option<i32> {
+    None
+}
+
 fn signal_group_or_pid(pid: u32, force: bool) {
+    signal_group_or_pid_inner(pid, force, false);
+}
+
+fn signal_group_or_pid_inner(pid: u32, force: bool, known_group: bool) {
     let sig = if force { SIGKILL } else { SIGTERM };
-    // Child spawned with process_group(0) has pgid == pid.
-    signal_pid_raw(-(pid as i32), sig);
+    if !is_safe_target_pid(pid) {
+        return;
+    }
+    let pgid = process_group_of(pid);
+    let is_leader = pgid == Some(pid as i32) && (pid as i32) != own_pgid();
+    if is_leader || (known_group && (pid as i32) != own_pgid()) {
+        // Negative target is -(pid as i32) with pid in 2..=i32::MAX, so it is in -2..=-i32::MAX
+        // and never -1. Only signal groups matching this pid, never another group.
+        signal_pid_raw(-(pid as i32), sig);
+    }
+    // Positive pid signal covers non-leader targets and mismatched pgids safely.
     signal_pid_raw(pid as i32, sig);
 }
 
@@ -680,8 +751,19 @@ fn signal_group_or_pid(_pid: u32, _force: bool) {}
 
 #[cfg(unix)]
 fn signal_group_force_kill(pid: u32) {
+    signal_group_force_kill_inner(pid, false);
+}
+
+#[cfg(unix)]
+fn signal_group_force_kill_inner(pid: u32, known_group: bool) {
+    if !is_safe_target_pid(pid) || (pid as i32) == own_pgid() {
+        return;
+    }
     // Reap any lingering grandchildren in the same process group.
-    signal_pid_raw(-(pid as i32), SIGKILL);
+    // Only when pgid == pid is verified on a live leader, or for our own spawned group.
+    if process_group_of(pid) == Some(pid as i32) || known_group {
+        signal_pid_raw(-(pid as i32), SIGKILL);
+    }
 }
 
 #[cfg(unix)]
@@ -695,6 +777,10 @@ const EPERM: i32 = 1;
 unsafe extern "C" {
     #[link_name = "kill"]
     fn c_kill(pid: i32, sig: i32) -> i32;
+    #[link_name = "getpgid"]
+    fn c_getpgid(pid: i32) -> i32;
+    #[link_name = "getpgrp"]
+    fn c_getpgrp() -> i32;
 }
 
 #[cfg(not(unix))]
