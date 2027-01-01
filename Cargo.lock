@@ -322,7 +322,10 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
+ "tower",
  "tower-http",
  "tracing",
  "uuid",
@@ -383,6 +386,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "url",
  "uuid",
 ]
 

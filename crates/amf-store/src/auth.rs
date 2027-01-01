@@ -11,7 +11,11 @@ use sha2::Sha256;
 use std::{collections::HashMap, path::Path, sync::Arc};
 use subtle::ConstantTimeEq;
 
-use crate::error::{StoreError, StoreResult};
+use crate::{
+    error::{StoreError, StoreResult},
+    is_admin_tenant_id,
+};
+use crate::auth_redis::RedisAuthStore;
 
 const DEFAULT_PBKDF2_ITERATIONS: u32 = 150_000;
 const DEFAULT_REFRESH_TTL_S: i64 = 2_592_000;
@@ -43,8 +47,7 @@ pub fn normalize_user_role(role: Option<&str>, tenant_id: &str) -> String {
         "admin" | "administrator" | "owner" => "admin".into(),
         "user" | "member" | "employee" | "staff" => "user".into(),
         _ => {
-            let t = tenant_id.trim();
-            if t == "admin" || t.starts_with("admin_") || t.starts_with("admin:") {
+            if is_admin_tenant_id(tenant_id) {
                 "admin".into()
             } else {
                 "user".into()
@@ -70,20 +73,28 @@ pub fn hash_password_with_iterations(password: &str, iterations: u32) -> String 
 }
 
 pub fn verify_password(password: &str, password_hash: &str) -> bool {
-    let parts: Vec<&str> = password_hash.split('$').collect();
+    // Python: scheme, iterations_s, salt_b64, digest_b64 = password_hash.split("$", 3)
+    let parts: Vec<&str> = password_hash.splitn(4, '$').collect();
     if parts.len() != 4 || parts[0] != "pbkdf2_sha256" {
         return false;
     }
-    let Ok(iterations) = parts[1].parse::<u32>() else {
+    let Ok(iterations) = parts[1].trim().parse::<u32>() else {
         return false;
     };
     if iterations == 0 {
         return false;
     }
-    let Ok(salt) = URL_SAFE_NO_PAD.decode(parts[2]) else {
+    // Python uses `base64.urlsafe_b64decode(s + "==")` (binascii) which is indifferent to
+    // trailing '=' padding. Use the indifferent decoder so padded and unpadded inputs both work.
+    let b64_indiff = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::URL_SAFE,
+        base64::engine::GeneralPurposeConfig::new()
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+    );
+    let Ok(salt) = b64_indiff.decode(parts[2]) else {
         return false;
     };
-    let Ok(expected) = URL_SAFE_NO_PAD.decode(parts[3]) else {
+    let Ok(expected) = b64_indiff.decode(parts[3]) else {
         return false;
     };
     let mut got = vec![0u8; expected.len()];
@@ -435,23 +446,34 @@ pub struct SqliteAuthStore {
     conn: Mutex<Connection>,
     token_secret: String,
     refresh_ttl_s: i64,
+    redis_mirror: Option<Arc<RedisAuthStore>>,
 }
 
 impl SqliteAuthStore {
     pub fn open(db_path: impl AsRef<Path>) -> StoreResult<Self> {
+        Self::open_with_redis(db_path, None)
+    }
+
+    pub fn open_with_redis(
+        db_path: impl AsRef<Path>,
+        redis_url_override: Option<&str>,
+    ) -> StoreResult<Self> {
         let path = db_path.as_ref();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| StoreError::Backend(format!("create auth db dir: {e}")))?;
         }
         let conn = Connection::open(path)?;
+        let redis_mirror = resolve_auth_redis_mirror(redis_url_override);
         let store = Self {
             conn: Mutex::new(conn),
             token_secret: std::env::var("AUTH_REFRESH_TOKEN_HASH_SECRET")
                 .unwrap_or_else(|_| "dev-secret".into()),
             refresh_ttl_s: refresh_ttl_from_env(),
+            redis_mirror,
         };
         store.init_schema()?;
+        store.seed_redis_mirror();
         Ok(store)
     }
 
@@ -459,8 +481,10 @@ impl SqliteAuthStore {
         let conn = Connection::open_in_memory()?;
         let store = Self {
             conn: Mutex::new(conn),
-            token_secret: "test-refresh-secret".into(),
-            refresh_ttl_s: DEFAULT_REFRESH_TTL_S,
+            token_secret: std::env::var("AUTH_REFRESH_TOKEN_HASH_SECRET")
+                .unwrap_or_else(|_| "test-refresh-secret".into()),
+            refresh_ttl_s: refresh_ttl_from_env(),
+            redis_mirror: None,
         };
         store.init_schema()?;
         Ok(store)
@@ -515,17 +539,50 @@ impl SqliteAuthStore {
             "UPDATE portal_users SET role='admin' WHERE (tenant_id='admin' OR tenant_id LIKE 'admin_%' OR tenant_id LIKE 'admin:%') AND (role IS NULL OR role='' OR role='user')",
             [],
         )?;
+        // Legacy auth.db without expires_at column (Python SQLiteAuthStore migration).
+        let has_expires_at: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(portal_refresh_tokens)")?;
+            let names: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            names.iter().any(|n| n == "expires_at")
+        };
+        if has_expires_at {
+            conn.execute(
+                "UPDATE portal_refresh_tokens SET expires_at=issued_at+?1 WHERE expires_at=0 AND issued_at>0",
+                params![self.refresh_ttl_s],
+            )?;
+        } else {
+            conn.execute(
+                "ALTER TABLE portal_refresh_tokens ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE portal_refresh_tokens SET expires_at=issued_at+?1 WHERE expires_at=0",
+                params![self.refresh_ttl_s],
+            )?;
+        }
         Ok(())
     }
 
     fn row_to_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserRecord> {
+        let username: String = row.get(0)?;
+        let password_hash: String = row.get(1)?;
+        let tenant_id: String = row.get(2)?;
+        let raw_role: Option<String> = row.get(3)?;
+        let role = normalize_user_role(raw_role.as_deref(), &tenant_id);
         Ok(UserRecord {
-            username: row.get(0)?,
-            password_hash: row.get(1)?,
-            tenant_id: row.get(2)?,
-            role: row.get(3)?,
+            username,
+            password_hash,
+            tenant_id,
+            role,
             created_at: row.get(4)?,
         })
+    }
+
+    fn seed_redis_mirror(&self) {
+        let _ = &self.redis_mirror;
     }
 }
 
@@ -546,6 +603,17 @@ impl AuthStore for SqliteAuthStore {
         tenant_id: &str,
         role: Option<&str>,
     ) -> StoreResult<UserRecord> {
+        if let Some(r) = &self.redis_mirror {
+            if r.is_available().await {
+                let user = r.create_user(username, password, tenant_id, role).await?;
+                let conn = self.conn.lock();
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO portal_users(username, password_hash, tenant_id, role, created_at) VALUES (?,?,?,?,?)",
+                    params![user.username, user.password_hash, user.tenant_id, user.role, user.created_at],
+                );
+                return Ok(user);
+            }
+        }
         let record = UserRecord {
             username: username.to_string(),
             password_hash: hash_password(password),
@@ -576,23 +644,49 @@ impl AuthStore for SqliteAuthStore {
     }
 
     async fn get_user(&self, username: &str) -> StoreResult<Option<UserRecord>> {
-        let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT username, password_hash, tenant_id, role, created_at FROM portal_users WHERE username=?",
-            params![username],
-            Self::row_to_user,
-        )
-        .optional()
-        .map_err(StoreError::from)
+        if let Some(r) = &self.redis_mirror {
+            if r.is_available().await {
+                if let Some(u) = r.get_user(username).await? {
+                    return Ok(Some(u));
+                }
+            }
+        }
+        let user = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT username, password_hash, tenant_id, role, created_at FROM portal_users WHERE username=?",
+                params![username],
+                Self::row_to_user,
+            )
+            .optional()?
+        };
+        if let Some(ref u) = user {
+            self.mirror_user_upsert(u).await;
+        }
+        Ok(user)
     }
 
     async fn list_users(&self) -> StoreResult<Vec<UserRecord>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT username, password_hash, tenant_id, role, created_at FROM portal_users ORDER BY username",
-        )?;
-        let rows = stmt.query_map([], Self::row_to_user)?;
-        Ok(rows.filter_map(Result::ok).collect())
+        let mut by_name: std::collections::BTreeMap<String, UserRecord> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare(
+                "SELECT username, password_hash, tenant_id, role, created_at FROM portal_users ORDER BY username",
+            )?;
+            let rows = stmt.query_map([], Self::row_to_user)?;
+            rows.filter_map(Result::ok)
+                .map(|u| (u.username.clone(), u))
+                .collect()
+        };
+        if let Some(r) = &self.redis_mirror {
+            if r.is_available().await {
+                if let Ok(rusers) = r.list_users().await {
+                    for u in rusers {
+                        by_name.insert(u.username.clone(), u);
+                    }
+                }
+            }
+        }
+        Ok(by_name.into_values().collect())
     }
 
     async fn authenticate(
@@ -605,13 +699,22 @@ impl AuthStore for SqliteAuthStore {
     }
 
     async fn update_password(&self, username: &str, new_password: &str) -> StoreResult<()> {
-        let conn = self.conn.lock();
-        let n = conn.execute(
-            "UPDATE portal_users SET password_hash=? WHERE username=?",
-            params![hash_password(new_password), username],
-        )?;
-        if n == 0 {
-            return Err(StoreError::NotFound("user not found".into()));
+        let new_hash = hash_password(new_password);
+        if let Some(r) = &self.redis_mirror {
+            if r.is_available().await {
+                r.update_password(username, new_password).await?;
+                // Mirror password hash only into SQLite; caller decides when to revoke refresh tokens.
+            }
+        }
+        {
+            let conn = self.conn.lock();
+            let n = conn.execute(
+                "UPDATE portal_users SET password_hash=? WHERE username=?",
+                params![new_hash, username],
+            )?;
+            if n == 0 {
+                return Err(StoreError::NotFound("user not found".into()));
+            }
         }
         Ok(())
     }
@@ -622,67 +725,107 @@ impl AuthStore for SqliteAuthStore {
         tenant_id: Option<&str>,
         role: Option<&str>,
     ) -> StoreResult<UserRecord> {
-        let current = self
-            .get_user(username)
-            .await?
-            .ok_or_else(|| StoreError::NotFound("user not found".into()))?;
-        let next_tenant = tenant_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&current.tenant_id)
-            .to_string();
+        if let Some(r) = &self.redis_mirror {
+            if r.is_available().await {
+                if let Some(user) = r.get_user(username).await? {
+                    let next_tenant = tenant_id
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&user.tenant_id)
+                        .to_string();
+                    if next_tenant.is_empty() {
+                        return Err(StoreError::InvalidInput("tenant_id required".into()));
+                    }
+                    let next_role = if role.is_some() {
+                        normalize_user_role(role, &next_tenant)
+                    } else {
+                        user.role.clone()
+                    };
+                    r.update_user(username, Some(&next_tenant), Some(&next_role))
+                        .await?;
+                    {
+                        let conn = self.conn.lock();
+                        conn.execute(
+                            "UPDATE portal_users SET tenant_id=?, role=? WHERE username=?",
+                            params![next_tenant, next_role, username],
+                        )?;
+                    }
+                    return r
+                        .get_user(username)
+                        .await?
+                        .ok_or_else(|| StoreError::NotFound("user not found".into()));
+                }
+            }
+        }
+        let current = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT username, password_hash, tenant_id, role, created_at FROM portal_users WHERE username=?",
+                params![username],
+                Self::row_to_user,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound("user not found".into()))?
+        };
+        let next_tenant = match tenant_id {
+            Some(t) => t.trim().to_string(),
+            None => current.tenant_id.clone(),
+        };
+        if next_tenant.is_empty() {
+            return Err(StoreError::InvalidInput("tenant_id required".into()));
+        }
         let next_role = if role.is_some() {
             normalize_user_role(role, &next_tenant)
         } else {
             current.role.clone()
         };
-        {
-            let conn = self.conn.lock();
-            conn.execute(
-                "UPDATE portal_users SET tenant_id=?, role=? WHERE username=?",
-                params![next_tenant, next_role, username],
-            )?;
-        }
-        self.get_user(username)
-            .await?
-            .ok_or_else(|| StoreError::NotFound("user not found".into()))
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE portal_users SET tenant_id=?, role=? WHERE username=?",
+            params![next_tenant, next_role, username],
+        )?;
+        Ok(UserRecord {
+            tenant_id: next_tenant,
+            role: next_role,
+            ..current
+        })
     }
 
     async fn delete_user(&self, username: &str) -> StoreResult<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "DELETE FROM portal_refresh_tokens WHERE username=?",
-            params![username],
-        )?;
-        let n = conn.execute(
-            "DELETE FROM portal_users WHERE username=?",
-            params![username],
-        )?;
-        if n == 0 {
-            return Err(StoreError::NotFound("user not found".into()));
+        {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM portal_refresh_tokens WHERE username=?",
+                params![username],
+            )?;
+            let n = tx.execute(
+                "DELETE FROM portal_users WHERE username=?",
+                params![username],
+            )?;
+            if n == 0 {
+                return Err(StoreError::NotFound("user not found".into()));
+            }
+            tx.commit()?;
+        }
+        if let Some(r) = &self.redis_mirror {
+            if r.is_available().await {
+                let _ = r.delete_user(username).await;
+            }
         }
         Ok(())
     }
 
     async fn revoke_refresh_tokens_for_user(&self, username: &str) -> StoreResult<u64> {
-        let conn = self.conn.lock();
-        let mut stmt =
-            conn.prepare("SELECT DISTINCT family_id FROM portal_refresh_tokens WHERE username=?")?;
-        let families: Vec<String> = stmt
-            .query_map(params![username], |row| row.get::<_, String>(0))?
-            .filter_map(Result::ok)
-            .collect();
-        for family_id in families {
-            conn.execute(
-                "INSERT OR REPLACE INTO portal_refresh_families(family_id, revoked) VALUES (?,1)",
-                params![family_id],
-            )?;
+        let mut count = 0u64;
+        if let Some(r) = &self.redis_mirror {
+            if r.is_available().await {
+                count = count.max(r.revoke_refresh_tokens_for_user(username).await?);
+            }
         }
-        let n = conn.execute(
-            "UPDATE portal_refresh_tokens SET revoked=1 WHERE username=? AND revoked=0",
-            params![username],
-        )?;
-        Ok(n as u64)
+        let conn = self.conn.lock();
+        let local_n = self.revoke_user_refresh_sqlite(&conn, username)?;
+        Ok(if count > 0 { count } else { local_n })
     }
 
     async fn issue_refresh(
@@ -694,15 +837,36 @@ impl AuthStore for SqliteAuthStore {
         let token = generate_refresh_token();
         let token_hash = hash_refresh_token(&token, &self.token_secret);
         let now = chrono::Utc::now().timestamp();
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT OR REPLACE INTO portal_refresh_tokens(token_hash, family_id, username, tenant_id, revoked, issued_at, expires_at) VALUES (?,?,?,?,0,?,?)",
-            params![token_hash, family_id, username, tenant_id, now, now + self.refresh_ttl_s],
-        )?;
+        {
+            let conn = self.conn.lock();
+            conn.execute(
+                "INSERT OR REPLACE INTO portal_refresh_tokens(token_hash, family_id, username, tenant_id, revoked, issued_at, expires_at) VALUES (?,?,?,?,0,?,?)",
+                params![token_hash, family_id, username, tenant_id, now, now + self.refresh_ttl_s],
+            )?;
+        }
+        if let Some(r) = &self.redis_mirror {
+            if r.is_available().await {
+                let rec = RefreshRecord {
+                    family_id: family_id.to_string(),
+                    token_hash,
+                    username: username.to_string(),
+                    tenant_id: tenant_id.to_string(),
+                    revoked: false,
+                    issued_at: now,
+                    expires_at: now + self.refresh_ttl_s,
+                };
+                let _ = r.store_refresh_record(&rec).await;
+            }
+        }
         Ok(token)
     }
 
     async fn revoke_refresh_family(&self, family_id: &str) -> StoreResult<()> {
+        if let Some(r) = &self.redis_mirror {
+            if r.is_available().await {
+                let _ = r.revoke_refresh_family(family_id).await;
+            }
+        }
         let conn = self.conn.lock();
         conn.execute(
             "INSERT OR REPLACE INTO portal_refresh_families(family_id, revoked) VALUES (?,1)",
@@ -796,4 +960,48 @@ impl AuthStore for SqliteAuthStore {
             expires_at,
         })
     }
+}
+
+impl SqliteAuthStore {
+    async fn mirror_user_upsert(&self, user: &UserRecord) {
+        if let Some(r) = &self.redis_mirror {
+            if r.is_available().await {
+                let _ = r.store_user_record(user).await;
+            }
+        }
+    }
+
+    fn revoke_user_refresh_sqlite(
+        &self,
+        conn: &Connection,
+        username: &str,
+    ) -> StoreResult<u64> {
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT family_id FROM portal_refresh_tokens WHERE username=?")?;
+        let families: Vec<String> = stmt
+            .query_map(params![username], |row| row.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        let n = conn.execute(
+            "UPDATE portal_refresh_tokens SET revoked=1 WHERE username=? AND revoked=0",
+            params![username],
+        )?;
+        for family_id in families {
+            conn.execute(
+                "INSERT OR REPLACE INTO portal_refresh_families(family_id, revoked) VALUES (?,1)",
+                params![family_id],
+            )?;
+        }
+        Ok(n as u64)
+    }
+}
+
+fn resolve_auth_redis_mirror(override_url: Option<&str>) -> Option<Arc<RedisAuthStore>> {
+    let url = override_url
+        .map(str::to_string)
+        .or_else(|| std::env::var("REDIS_URL").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    RedisAuthStore::new(&url).ok().map(Arc::new)
 }

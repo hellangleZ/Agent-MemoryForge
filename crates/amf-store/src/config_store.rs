@@ -16,8 +16,12 @@ pub struct ToolPolicy {
     pub allowlist: Vec<String>,
     #[serde(default)]
     pub denylist: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_overrides_object")]
     pub overrides: Map<String, Value>,
+}
+
+fn default_overrides_object() -> Map<String, Value> {
+    Map::new()
 }
 
 impl Default for ToolPolicy {
@@ -68,6 +72,7 @@ pub trait ConfigStore: Send + Sync {
         let policy_val = serde_json::to_value(policy)?;
         self.update(Box::new(move |cfg| {
             ensure_object_path(cfg, &["workspace_tool_policies", &t, &w]);
+            ensure_workspace_record_value(cfg, &t, &w);
             if let Some(slot) = cfg
                 .get_mut("workspace_tool_policies")
                 .and_then(|v| v.get_mut(&t))
@@ -86,13 +91,113 @@ fn ensure_object_path(root: &mut Value, path: &[&str]) {
         *root = json!({});
     }
     let mut cur = root;
-    for key in path {
+    for key in &path[..path.len().saturating_sub(1)] {
         let obj = cur.as_object_mut().expect("object ensured");
         cur = obj.entry((*key).to_string()).or_insert_with(|| json!({}));
         if !cur.is_object() {
             *cur = json!({});
         }
     }
+    if let Some(last) = path.last() {
+        let obj = cur.as_object_mut().expect("object ensured");
+        let entry = obj.entry((*last).to_string()).or_insert_with(|| json!({}));
+        if !entry.is_object() {
+            *entry = json!({});
+        }
+    }
+}
+
+/// Python `_ensure_workspace_record` on raw JSON config.
+pub fn ensure_workspace_record_value(
+    cfg: &mut Value,
+    tenant_id: &str,
+    workspace_id: &str,
+) -> Map<String, Value> {
+    if !cfg.is_object() {
+        *cfg = json!({});
+    }
+    let now = crate::iso_from_ts(crate::now_ts_s());
+    let default_name = if workspace_id == "ws_default" {
+        "Default Workspace".to_string()
+    } else {
+        format!("Workspace {workspace_id}")
+    };
+    let root = cfg.as_object_mut().expect("object");
+    let workspaces = root
+        .entry("workspaces".to_string())
+        .or_insert_with(|| json!({}));
+    if !workspaces.is_object() {
+        *workspaces = json!({});
+    }
+    let tmap = workspaces
+        .as_object_mut()
+        .expect("object")
+        .entry(tenant_id.to_string())
+        .or_insert_with(|| json!({}));
+    if !tmap.is_object() {
+        *tmap = json!({});
+    }
+    let existing = tmap
+        .get(workspace_id)
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let name = existing
+        .get("name")
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        .cloned()
+        .unwrap_or_else(|| json!(default_name));
+    let owner = existing
+        .get("owner")
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        .cloned()
+        .unwrap_or_else(|| json!(tenant_id));
+    let created_at = existing
+        .get("created_at")
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        .cloned()
+        .unwrap_or_else(|| json!(now));
+    let mut rec = Map::new();
+    rec.insert("id".into(), json!(workspace_id));
+    rec.insert("name".into(), name);
+    rec.insert("owner".into(), owner);
+    rec.insert("created_at".into(), created_at);
+    rec.insert("status".into(), json!("active"));
+    tmap.as_object_mut()
+        .expect("tmap object")
+        .insert(workspace_id.to_string(), Value::Object(rec.clone()));
+    rec
+}
+
+pub fn save_workspace_members_value(
+    cfg: &mut Value,
+    tenant_id: &str,
+    workspace_id: &str,
+    members: Vec<Value>,
+) {
+    ensure_workspace_record_value(cfg, tenant_id, workspace_id);
+    ensure_object_path(cfg, &["workspace_members", tenant_id, workspace_id]);
+    let wm = cfg
+        .get_mut("workspace_members")
+        .and_then(|v| v.as_object_mut())
+        .expect("workspace_members");
+    if wm.get(tenant_id).map(|v| v.is_array()).unwrap_or(false) {
+        let existing = wm.get(tenant_id).cloned().unwrap_or_else(|| json!([]));
+        wm.insert(tenant_id.to_string(), json!({"default": existing}));
+    }
+    let tmap = wm
+        .get_mut(tenant_id)
+        .and_then(|v| v.as_object_mut())
+        .expect("tenant members object");
+    tmap.insert(workspace_id.to_string(), Value::Array(members));
+}
+
+pub fn workspace_members_value(
+    cfg: &Value,
+    tenant_id: &str,
+    workspace_id: Option<&str>,
+) -> Vec<Value> {
+    crate::workspace_members_for_tenant(cfg, tenant_id, workspace_id)
 }
 
 pub fn tool_policy_in_config(cfg: &Value, tenant_id: &str, workspace_id: &str) -> ToolPolicy {
@@ -196,6 +301,7 @@ impl FileConfigStore {
         }
         self.update(Box::new(move |cfg| {
             ensure_object_path(cfg, &["tenant_workspace_mcp_secrets", &t, &w]);
+            ensure_workspace_record_value(cfg, &t, &w);
             let slot = cfg["tenant_workspace_mcp_secrets"][&t][&w]
                 .as_object_mut()
                 .expect("secret map");
@@ -204,6 +310,15 @@ impl FileConfigStore {
             }
             for (k, v) in encrypted {
                 slot.insert(k, v);
+            }
+            if slot.is_empty() {
+                if let Some(tmap) = cfg
+                    .get_mut("tenant_workspace_mcp_secrets")
+                    .and_then(|v| v.get_mut(&t))
+                    .and_then(|v| v.as_object_mut())
+                {
+                    tmap.remove(&w);
+                }
             }
         }))
         .await?;
@@ -240,20 +355,23 @@ impl FileConfigStore {
 impl ConfigStore for FileConfigStore {
     async fn load(&self) -> StoreResult<Value> {
         let _guard = self.lock.lock();
-        match std::fs::read_to_string(self.path.as_ref()) {
+        let text = match std::fs::read_to_string(self.path.as_ref()) {
             Ok(text) => Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({}))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
             Err(e) => Err(StoreError::Backend(format!("read portal config: {e}"))),
-        }
+        };
+        text
     }
 
     async fn save(&self, cfg: Value) -> StoreResult<()> {
         let _guard = self.lock.lock();
+        let _flock = FlockGuard::acquire(&self.path, true)?;
         write_atomic(&self.path, &cfg)
     }
 
     async fn update(&self, updater: Box<dyn FnOnce(&mut Value) + Send>) -> StoreResult<Value> {
         let _guard = self.lock.lock();
+        let _flock = FlockGuard::acquire(&self.path, true)?;
         let mut cfg = match std::fs::read_to_string(self.path.as_ref()) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| json!({})),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
@@ -265,6 +383,61 @@ impl ConfigStore for FileConfigStore {
     }
 }
 
+struct FlockGuard {
+    file: Option<std::fs::File>,
+}
+
+#[cfg(unix)]
+impl FlockGuard {
+    fn acquire(path: &std::path::Path, exclusive: bool) -> StoreResult<Self> {
+        use std::os::unix::io::AsRawFd;
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent)
+            .map_err(|e| StoreError::Backend(format!("create config dir: {e}")))?;
+        let mut name = path
+            .file_name()
+            .map(|s| s.to_os_string())
+            .unwrap_or_else(|| "portal_config.json".into());
+        name.push(".lock");
+        let lock_path = parent.join(name);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| StoreError::Backend(format!("open config lock: {e}")))?;
+        let op: i32 = if exclusive { 2 } else { 1 };
+        let rc = unsafe { flock(file.as_raw_fd(), op) };
+        if rc != 0 {
+            return Err(StoreError::Backend("flock failed".into()));
+        }
+        Ok(Self { file: Some(file) })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        if let Some(ref f) = self.file {
+            unsafe { flock(f.as_raw_fd(), 8) };
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl FlockGuard {
+    fn acquire(_path: &std::path::Path, _exclusive: bool) -> StoreResult<Self> {
+        Ok(Self { file: None })
+    }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn flock(fd: std::os::unix::io::RawFd, operation: i32) -> i32;
+}
+
 fn write_atomic(path: &std::path::Path, cfg: &Value) -> StoreResult<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -273,8 +446,14 @@ fn write_atomic(path: &std::path::Path, cfg: &Value) -> StoreResult<()> {
     let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
     let body = serde_json::to_string_pretty(cfg)
         .map_err(|e| StoreError::Backend(format!("serialize portal config: {e}")))?;
-    std::fs::write(&tmp, format!("{body}\n"))
-        .map_err(|e| StoreError::Backend(format!("write portal config tmp: {e}")))?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| StoreError::Backend(format!("create portal config tmp: {e}")))?;
+        f.write_all(format!("{body}\n").as_bytes())
+            .map_err(|e| StoreError::Backend(format!("write portal config tmp: {e}")))?;
+        let _ = f.sync_all();
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         StoreError::Backend(format!("rename portal config: {e}"))

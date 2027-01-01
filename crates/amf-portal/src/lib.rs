@@ -9,6 +9,8 @@
 //!   never colliding with `/api`, `/v1/*` or Next.js `portal-ui`).
 
 mod handlers;
+mod mcp;
+mod monitoring;
 
 pub use handlers::PortalMeResponse;
 
@@ -189,24 +191,24 @@ pub fn portal_router() -> Router<Arc<PortalState>> {
         )
         .route(
             "/portal/v1/monitoring/metrics",
-            get(handlers::monitoring_metrics),
+            get(handlers::monitoring_metrics_req),
         )
         .route(
             "/portal/v1/monitoring/audit",
-            get(handlers::monitoring_audit),
+            get(handlers::monitoring_audit_req),
         )
         .route(
             "/portal/v1/monitoring/metrics/export",
-            get(handlers::monitoring_metrics_export),
+            get(handlers::monitoring_metrics_export_req),
         )
         .route(
             "/portal/v1/monitoring/audit/export",
-            get(handlers::monitoring_audit_export),
+            get(handlers::monitoring_audit_export_req),
         )
-        .route("/portal/v1/admin/usage", get(handlers::admin_usage))
+        .route("/portal/v1/admin/usage", get(handlers::admin_usage_req))
         .route(
             "/portal/v1/admin/quotas",
-            get(handlers::list_admin_quotas).post(handlers::set_admin_quota),
+            get(handlers::list_admin_quotas_req).post(handlers::set_admin_quota_req),
         )
         .route("/portal/v1/workspaces", get(handlers::list_workspaces))
         .route(

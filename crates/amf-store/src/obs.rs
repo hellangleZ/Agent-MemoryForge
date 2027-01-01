@@ -60,6 +60,13 @@ pub trait ObsStore: Send + Sync {
         self.query_audit(&q).await
     }
     async fn query_metrics(&self, query: &MetricQuery) -> StoreResult<Vec<MetricPoint>>;
+
+    /// Like `query_metrics` but scans the full retained metric buffer (for exports).
+    async fn query_metrics_all(&self, query: &MetricQuery) -> StoreResult<Vec<MetricPoint>> {
+        let mut q = query.clone();
+        q.limit = 1_000_000;
+        self.query_metrics(&q).await
+    }
 }
 
 pub fn redact_value(value: &Value, max_len: usize) -> Value {
@@ -85,11 +92,13 @@ pub fn redact_value(value: &Value, max_len: usize) -> Value {
 
 fn is_secret_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    [
-        "api_key", "apikey", "api-key", "token", "secret", "password",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    // Python `_SECRET_KEY_RE = re.compile(r"(?i)(api[_-]?key|token|secret|password)")`.
+    lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
 }
 
 fn redact_string(input: &str, max_len: usize) -> String {
@@ -154,15 +163,28 @@ impl InMemoryObsStore {
 
 fn filter_audit(events: impl Iterator<Item = AuditEvent>, q: &AuditQuery) -> Vec<AuditEvent> {
     let mut items: Vec<AuditEvent> = events
-        .filter(|e| e.tenant_id == q.tenant_id)
+        .filter(|e| q.tenant_id.is_empty() || e.tenant_id == q.tenant_id)
         .filter(|e| {
             q.workspace_id
                 .as_deref()
+                .filter(|ws| !ws.is_empty())
                 .map(|ws| e.workspace_id == ws)
                 .unwrap_or(true)
         })
-        .filter(|e| q.action.as_deref().map(|a| e.action == a).unwrap_or(true))
-        .filter(|e| q.actor.as_deref().map(|a| e.actor == a).unwrap_or(true))
+        .filter(|e| {
+            q.action
+                .as_deref()
+                .filter(|a| !a.is_empty())
+                .map(|a| e.action == a)
+                .unwrap_or(true)
+        })
+        .filter(|e| {
+            q.actor
+                .as_deref()
+                .filter(|a| !a.is_empty())
+                .map(|a| e.actor == a)
+                .unwrap_or(true)
+        })
         .collect();
     let limit = q.limit.max(1);
     if items.len() > limit {
@@ -174,14 +196,21 @@ fn filter_audit(events: impl Iterator<Item = AuditEvent>, q: &AuditQuery) -> Vec
 
 fn filter_metrics(points: impl Iterator<Item = MetricPoint>, q: &MetricQuery) -> Vec<MetricPoint> {
     let mut items: Vec<MetricPoint> = points
-        .filter(|m| m.tenant_id == q.tenant_id)
+        .filter(|m| q.tenant_id.is_empty() || m.tenant_id == q.tenant_id)
         .filter(|m| {
             q.workspace_id
                 .as_deref()
+                .filter(|ws| !ws.is_empty())
                 .map(|ws| m.workspace_id == ws)
                 .unwrap_or(true)
         })
-        .filter(|m| q.name.as_deref().map(|n| m.name == n).unwrap_or(true))
+        .filter(|m| {
+            q.name
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .map(|n| m.name == n)
+                .unwrap_or(true)
+        })
         .collect();
     let limit = q.limit.max(1);
     if items.len() > limit {
@@ -230,6 +259,7 @@ pub struct RedisObsStore {
     metric_key: String,
     max_events: i64,
     max_metrics: i64,
+    fallback: InMemoryObsStore,
 }
 
 impl RedisObsStore {
@@ -248,10 +278,32 @@ impl RedisObsStore {
             metric_key: metric_key.into(),
             max_events: max_events.max(1),
             max_metrics: max_metrics.max(1),
+            fallback: InMemoryObsStore::new(max_events.max(1) as usize, max_metrics.max(1) as usize),
         })
     }
 
     pub fn from_env() -> StoreResult<Self> {
+        if let Ok(url) = std::env::var("REDIS_URL") {
+            if !url.trim().is_empty() {
+                let max_events = std::env::var("AGENT_OBSERVABILITY_MAX_EVENTS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(50_000);
+                let max_metrics = std::env::var("AGENT_OBSERVABILITY_MAX_METRICS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(50_000);
+                return Self::new(
+                    &url,
+                    std::env::var("AGENT_OBSERVABILITY_AUDIT_KEY")
+                        .unwrap_or_else(|_| "agent_gateway:audit".into()),
+                    std::env::var("AGENT_OBSERVABILITY_METRIC_KEY")
+                        .unwrap_or_else(|_| "agent_gateway:metrics".into()),
+                    max_events,
+                    max_metrics,
+                );
+            }
+        }
         let host = std::env::var("REDIS_HOST").unwrap_or_else(|_| "localhost".into());
         let port = std::env::var("REDIS_PORT").unwrap_or_else(|_| "6379".into());
         let db = std::env::var("REDIS_DB").unwrap_or_else(|_| "0".into());
@@ -299,6 +351,7 @@ impl RedisObsStore {
 #[async_trait]
 impl ObsStore for RedisObsStore {
     async fn record_audit(&self, event: AuditEvent) -> StoreResult<()> {
+        self.fallback.record_audit(event.clone()).await?;
         self.push(
             &self.audit_key,
             serde_json::to_value(event)?,
@@ -308,6 +361,7 @@ impl ObsStore for RedisObsStore {
     }
 
     async fn record_metric(&self, point: MetricPoint) -> StoreResult<()> {
+        self.fallback.record_metric(point.clone()).await?;
         self.push(
             &self.metric_key,
             serde_json::to_value(point)?,
@@ -317,23 +371,67 @@ impl ObsStore for RedisObsStore {
     }
 
     async fn query_audit(&self, query: &AuditQuery) -> StoreResult<Vec<AuditEvent>> {
+        let n = ((query.limit.max(1) as i64) * 5).min(self.max_events);
         let mut conn = self.conn().await?;
-        let n = (query.limit.max(1) as isize) * 5;
-        let rows: Vec<String> = conn.lrange(&self.audit_key, -n, -1).await?;
-        let items = rows
-            .into_iter()
-            .filter_map(|s| serde_json::from_str::<AuditEvent>(&s).ok());
-        Ok(filter_audit(items, query))
+        match conn.lrange::<_, Vec<String>>(&self.audit_key, -(n as isize), -1).await {
+            Ok(rows) => {
+                let items = rows
+                    .into_iter()
+                    .filter_map(|s| serde_json::from_str::<AuditEvent>(&s).ok());
+                Ok(filter_audit(items, query))
+            }
+            Err(_) => self.fallback.query_audit(query).await,
+        }
+    }
+
+    async fn query_audit_all(&self, query: &AuditQuery) -> StoreResult<Vec<AuditEvent>> {
+        let mut conn = self.conn().await?;
+        match conn
+            .lrange::<_, Vec<String>>(&self.audit_key, -(self.max_events as isize), -1)
+            .await
+        {
+            Ok(rows) => {
+                let items = rows
+                    .into_iter()
+                    .filter_map(|s| serde_json::from_str::<AuditEvent>(&s).ok());
+                let mut q = query.clone();
+                q.limit = self.max_events.max(1) as usize;
+                Ok(filter_audit(items, &q))
+            }
+            Err(_) => self.fallback.query_audit_all(query).await,
+        }
     }
 
     async fn query_metrics(&self, query: &MetricQuery) -> StoreResult<Vec<MetricPoint>> {
+        let n = ((query.limit.max(1) as i64) * 5).min(self.max_metrics);
         let mut conn = self.conn().await?;
-        let n = (query.limit.max(1) as isize) * 5;
-        let rows: Vec<String> = conn.lrange(&self.metric_key, -n, -1).await?;
-        let items = rows
-            .into_iter()
-            .filter_map(|s| serde_json::from_str::<MetricPoint>(&s).ok());
-        Ok(filter_metrics(items, query))
+        match conn.lrange::<_, Vec<String>>(&self.metric_key, -(n as isize), -1).await {
+            Ok(rows) => {
+                let items = rows
+                    .into_iter()
+                    .filter_map(|s| serde_json::from_str::<MetricPoint>(&s).ok());
+                Ok(filter_metrics(items, query))
+            }
+            Err(_) => self.fallback.query_metrics(query).await,
+        }
+    }
+
+    async fn query_metrics_all(&self, query: &MetricQuery) -> StoreResult<Vec<MetricPoint>> {
+        let mut conn = self.conn().await?;
+        match conn
+            .lrange::<_, Vec<String>>(&self.metric_key, -(self.max_metrics as isize), -1)
+            .await
+        {
+            Ok(rows) => {
+                let items = rows
+                    .into_iter()
+                    .filter_map(|s| serde_json::from_str::<MetricPoint>(&s).ok());
+                let mut q = query.clone();
+                q.limit = self.max_metrics.max(1) as usize;
+                Ok(filter_metrics(items, &q))
+            }
+            Err(_) => self.fallback.query_metrics_all(query).await,
+        }
     }
 }
 

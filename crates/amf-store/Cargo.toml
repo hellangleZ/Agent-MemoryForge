@@ -29,7 +29,11 @@ sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+hex.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true

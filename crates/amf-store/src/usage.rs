@@ -135,21 +135,24 @@ fn normalize_month(month: Option<&str>) -> StoreResult<String> {
     if raw.is_empty() {
         return Ok(current_usage_month());
     }
-    let parts: Vec<&str> = raw.split('-').collect();
-    if parts.len() == 2
-        && parts[0].len() == 4
-        && parts[1].len() == 2
-        && parts[0].chars().all(|c| c.is_ascii_digit())
-        && parts[1]
-            .parse::<u32>()
-            .ok()
-            .map(|m| (1..=12).contains(&m))
-            .unwrap_or(false)
-    {
-        Ok(raw.to_string())
-    } else {
-        Err(StoreError::InvalidInput("month must use YYYY-MM".into()))
+    // Python datetime.strptime(raw, "%Y-%m") accepts 1- or 2-digit months 1..=12.
+    if let Some((y, m)) = raw.split_once('-') {
+        if y.len() == 4
+            && y.chars().all(|c| c.is_ascii_digit())
+            && (1..=2).contains(&m.len())
+            && m.chars().all(|c| c.is_ascii_digit())
+        {
+            if let Ok(mv) = m.parse::<u32>() {
+                if (1..=12).contains(&mv) {
+                    let yv = y.parse::<i32>().unwrap_or(0);
+                    if yv >= 1 {
+                        return Ok(format!("{:04}-{:02}", yv, mv));
+                    }
+                }
+            }
+        }
     }
+    Err(StoreError::InvalidInput("month must use YYYY-MM".into()))
 }
 
 pub fn estimate_tokens(text: &str) -> i64 {
@@ -160,16 +163,25 @@ pub fn estimate_tokens(text: &str) -> i64 {
         .chars()
         .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
         .count() as i64;
+    // Python re.findall(r"\b[a-zA-Z]+\b", text): runs of ASCII letters not adjacent to [A-Za-z0-9_].
     let mut english_words = 0i64;
-    let mut in_word = false;
-    for ch in text.chars() {
-        if ch.is_ascii_alphabetic() {
-            if !in_word {
-                english_words += 1;
-                in_word = true;
+    let chars: Vec<char> = text.chars().collect();
+    let is_word_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i].is_ascii_alphabetic()
+            && (i == 0 || !is_word_char(chars[i - 1]))
+        {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_ascii_alphabetic() {
+                j += 1;
             }
+            if j == chars.len() || !is_word_char(chars[j]) {
+                english_words += 1;
+            }
+            i = j;
         } else {
-            in_word = false;
+            i += 1;
         }
     }
     chinese_chars + (english_words as f64 * 1.3) as i64
@@ -180,10 +192,12 @@ pub fn estimate_tokens_value(messages: &[serde_json::Value]) -> i64 {
     for raw in messages {
         if let Some(obj) = raw.as_object() {
             let role = obj.get("role").and_then(|v| v.as_str()).unwrap_or("");
-            let content = match obj.get("content") {
+            let content_val = obj.get("content");
+            let content = match content_val {
+                None | Some(serde_json::Value::Null) => String::new(),
                 Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Bool(b)) => b.to_string().to_uppercase(),
                 Some(other) => serde_json::to_string(other).unwrap_or_default(),
-                None => String::new(),
             };
             total += estimate_tokens(role) + estimate_tokens(&content) + 1;
         } else {
@@ -226,6 +240,8 @@ impl SqliteUsageStore {
             );
             CREATE INDEX IF NOT EXISTS idx_usage_events_scope_month
               ON usage_events(tenant_id, workspace_id, user_id, month);
+            CREATE INDEX IF NOT EXISTS idx_usage_events_tenant_month_scope
+              ON usage_events(tenant_id, month, workspace_id, user_id);
             CREATE TABLE IF NOT EXISTS usage_quotas (
               tenant_id TEXT NOT NULL,
               workspace_id TEXT NOT NULL,
@@ -465,9 +481,11 @@ impl UsageStore for SqliteUsageStore {
 
     async fn list_usage_summary(&self, query: &UsageQuery) -> StoreResult<Vec<UsageSummary>> {
         let m = normalize_month(query.month.as_deref())?;
-        let rows: Vec<(String, String, String, String, i64, i64, i64, i64)> = {
+        let mut by_key: std::collections::BTreeMap<(String, String), (i64, i64, i64, i64)> =
+            std::collections::BTreeMap::new();
+        {
             let mut sql = String::from(
-                "SELECT tenant_id, workspace_id, user_id, month, COUNT(*) AS request_count, COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(total_tokens), 0) FROM usage_events WHERE tenant_id=? AND month=?",
+                "SELECT workspace_id, user_id, COUNT(*) AS request_count, COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(total_tokens), 0) FROM usage_events WHERE tenant_id=? AND month=?",
             );
             let mut args: Vec<Box<dyn rusqlite::types::ToSql + Send>> =
                 vec![Box::new(query.tenant_id.clone()), Box::new(m.clone())];
@@ -479,7 +497,7 @@ impl UsageStore for SqliteUsageStore {
                 sql.push_str(" AND user_id=?");
                 args.push(Box::new(u.to_string()));
             }
-            sql.push_str(" GROUP BY tenant_id, workspace_id, user_id, month ORDER BY user_id");
+            sql.push_str(" GROUP BY tenant_id, workspace_id, user_id, month");
             let conn = self.conn.lock();
             let mut stmt = conn.prepare(&sql)?;
             let refs: Vec<&dyn rusqlite::types::ToSql> = args
@@ -488,34 +506,44 @@ impl UsageStore for SqliteUsageStore {
                 .collect();
             let mapped = stmt.query_map(refs.as_slice(), |r| {
                 Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
                 ))
             })?;
-            mapped.filter_map(Result::ok).collect()
-        };
-        let mut out = Vec::with_capacity(rows.len());
-        for (
-            tenant_id,
-            workspace_id,
-            user_id,
-            month,
-            request_count,
-            input_tokens,
-            output_tokens,
-            total_tokens,
-        ) in rows
+            for row in mapped.flatten() {
+                by_key.insert(
+                    (row.0.clone(), row.1.clone()),
+                    (row.2, row.3, row.4, row.5),
+                );
+            }
+        }
+        // Python includes configured quotas even when no usage was recorded in the month.
+        let quotas = self
+            .list_quotas(
+                &query.tenant_id,
+                query.workspace_id.as_deref(),
+                query.user_id.as_deref(),
+            )
+            .await
+            .unwrap_or_default();
+        let mut quota_map = std::collections::HashMap::new();
+        for q in quotas {
+            by_key
+                .entry((q.workspace_id.clone(), q.user_id.clone()))
+                .or_insert((0, 0, 0, 0));
+            quota_map.insert((q.workspace_id.clone(), q.user_id.clone()), q);
+        }
+        let mut out = Vec::with_capacity(by_key.len());
+        for ((workspace_id, user_id), (request_count, input_tokens, output_tokens, total_tokens)) in by_key
         {
-            let quota = self.get_quota(&tenant_id, &workspace_id, &user_id).await?;
+            let quota = quota_map.get(&(workspace_id.clone(), user_id.clone())).cloned();
             let (quota_enabled, monthly_token_quota, remaining_tokens, blocked, updated_at) =
                 match quota {
-                    Some(q) if q.enabled => {
+                    Some(ref q) if q.enabled => {
                         let rem = (q.monthly_token_quota - total_tokens).max(0);
                         let b = total_tokens >= q.monthly_token_quota;
                         (
@@ -535,10 +563,10 @@ impl UsageStore for SqliteUsageStore {
                     ),
                 };
             out.push(UsageSummary {
-                tenant_id,
+                tenant_id: query.tenant_id.clone(),
                 workspace_id,
                 user_id,
-                month,
+                month: m.clone(),
                 request_count,
                 input_tokens,
                 output_tokens,
