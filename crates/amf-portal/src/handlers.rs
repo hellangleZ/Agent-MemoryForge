@@ -2271,7 +2271,7 @@ async fn proxy_memory(
             .filter(|v| v.is_string())
             .cloned()
             .unwrap_or(Value::Null);
-        if matches!(tier_lc.as_str(), "preferences" | "stm" | "wm") {
+        if matches!(tier_lc.as_str(), "preferences" | "stm") {
             let requested_user = user_id_val.as_str().unwrap_or("").trim().to_string();
             if !requested_user.is_empty() && requested_user != id.sub && id.role != "admin" {
                 return forbidden("preference user scope denied");
@@ -2310,6 +2310,29 @@ async fn proxy_memory(
                 id.role.as_str()
             }),
         );
+        // 3-tier canonical read fields forwarded verbatim when supplied.
+        if let Some(v) = body_obj
+            .get("exclude_recent_turns")
+            .filter(|v| !v.is_null())
+        {
+            if let Some(n) =
+                coerce_optional_int_field(&body_obj, "exclude_recent_turns", &mut Vec::new())
+            {
+                payload.insert("exclude_recent_turns".into(), json!(n));
+            }
+        }
+        for f in ["as_of", "valid_at"] {
+            if let Some(v) = body_obj.get(f).filter(|v| !v.is_null()).cloned() {
+                payload.insert(f.into(), v);
+            }
+        }
+        if body_obj
+            .get("include_superseded")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            payload.insert("include_superseded".into(), json!(true));
+        }
     } else {
         payload.insert("tenant_id".into(), json!(id.tenant_id));
         payload.insert("workspace_id".into(), json!(ws));
