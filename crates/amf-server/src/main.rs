@@ -234,6 +234,17 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             .parse()?;
             let listener = tokio::net::TcpListener::bind(addr).await?;
             let actual_addr = listener.local_addr()?;
+            // In single-binary mode (no explicit MEMORY_SERVICE_URL override), portal memory proxy
+            // calls target this very process's bound listener rather than hardcoded port 8001.
+            if std::env::var("MEMORY_SERVICE_URL")
+                .ok()
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+            {
+                let self_base = format!("http://{}", actual_addr);
+                api_cfg.default_memory_service_url = self_base.clone();
+                state.config.default_memory_service_url = self_base;
+            }
             tracing::info!(%actual_addr, backend = handle.as_backend().name(), auth_mode = ?api_cfg.auth_mode, "Agent-MemoryForge Rust server listening");
             // `build_router` is sync, so initialize SQLite runtime stores + bootstrap admin before it.
             state.init_runtime_stores().await;

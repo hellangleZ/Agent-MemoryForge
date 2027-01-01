@@ -423,23 +423,6 @@ impl AgentRuntime {
         let Some(answer) = answer_text else {
             return ChatExecution::ok(ChatResponse::error(&conv_id, Some(trace_id), "chat failed"));
         };
-        if let Some(ref tx) = events_tx {
-            let chars: Vec<char> = answer.chars().collect();
-            let mut i = 0;
-            while i < chars.len() {
-                let end = (i + 24).min(chars.len());
-                let chunk: String = chars[i..end].iter().collect();
-                if tx
-                    .send(ChatStreamEvent::Token { text: chunk })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                i = end;
-            }
-            let _ = tx.send(ChatStreamEvent::Done).await;
-        }
         let mut final_messages: Vec<ChatMessage> = merged_messages
             .iter()
             .filter_map(|v| serde_json::from_value::<ChatMessage>(v.clone()).ok())
@@ -482,6 +465,26 @@ impl AgentRuntime {
                 })
                 .await;
         }
+
+        // Emit tokens and Done AFTER conversation persistence + usage write, matching Python's
+        // `chat_stream` which emits `done` only after `chat()` (and `store.put`) returns.
+        if let Some(ref tx) = events_tx {
+            let chars: Vec<char> = answer.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                let end = (i + 24).min(chars.len());
+                let chunk: String = chars[i..end].iter().collect();
+                if tx
+                    .send(ChatStreamEvent::Token { text: chunk })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                i = end;
+            }
+            let _ = tx.send(ChatStreamEvent::Done).await;
+        }
         let _ = self
             .deps
             .obs_store
@@ -510,7 +513,7 @@ impl AgentRuntime {
             let answer_c = answer.clone();
             let trace_c = trace_id.clone();
             let all_for_chunk = stored_messages.clone();
-            tokio::spawn(async move {
+            let enqueue_fut = async move {
                 let every_n: i64 = std::env::var("MEMORY_DISTILL_EVERY_N_ROUNDS")
                     .ok()
                     .and_then(|v| v.parse().ok())
@@ -545,7 +548,10 @@ impl AgentRuntime {
                 if let Err(e) = amf_distill::enqueue_distill_job(&distill_settings, &job).await {
                     tracing::warn!(error = %e, "distill enqueue failed");
                 }
-            });
+            };
+            // Python enqueues inline inside a try/except fail-open block; bound the Redis
+            // roundtrip so an unreachable Redis never blocks the chat response.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), enqueue_fut).await;
         }
         ChatExecution::ok(ChatResponse {
             status: "success".into(),

@@ -134,7 +134,11 @@ impl RedisDistillQueue {
     }
 
     async fn conn(&self) -> anyhow::Result<redis::aio::ConnectionManager> {
-        Ok(redis::aio::ConnectionManager::new(self.client.clone()).await?)
+        let cfg = redis::aio::ConnectionManagerConfig::new()
+            .set_connection_timeout(Duration::from_millis(800))
+            .set_response_timeout(Duration::from_millis(3000))
+            .set_number_of_retries(1);
+        Ok(redis::aio::ConnectionManager::new_with_config(self.client.clone(), cfg).await?)
     }
 
     async fn acquire_lease(&self, job_id: &str, worker_id: &str) -> anyhow::Result<bool> {

@@ -17,7 +17,7 @@ members = [
     "crates/amf-ops",
     "crates/amf-fullchain",
 ]
-default-members = ["crates/amf-server"]
+default-members = ["crates/amf-server", "bins/amf-distill-worker"]
 
 [workspace.package]
 version = "0.1.0"

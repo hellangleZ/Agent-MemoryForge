@@ -275,7 +275,11 @@ impl RedisObsStore {
     }
 
     async fn conn(&self) -> StoreResult<redis::aio::ConnectionManager> {
-        redis::aio::ConnectionManager::new(self.client.clone())
+        let cfg = redis::aio::ConnectionManagerConfig::new()
+            .set_connection_timeout(std::time::Duration::from_millis(500))
+            .set_response_timeout(std::time::Duration::from_millis(1500))
+            .set_number_of_retries(1);
+        redis::aio::ConnectionManager::new_with_config(self.client.clone(), cfg)
             .await
             .map_err(StoreError::from)
     }

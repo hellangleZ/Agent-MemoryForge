@@ -6,7 +6,8 @@ COPY crates ./crates
 COPY bins ./bins
 # Multi-binary preparation: builds the unified memory+gateway server and the standalone distill worker.
 # `portal-ui` is built separately from its own Docker build context (see docker-compose.rust.yml).
-RUN cargo build --release --bin amf --bin amf-distill-worker
+RUN cargo build --release -p amf-server --bin amf && \
+    cargo build --release -p amf-distill-worker --bin amf-distill-worker
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*

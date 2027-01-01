@@ -12,6 +12,7 @@ base64.workspace = true
 chrono.workspace = true
 hex.workspace = true
 http.workspace = true
+parking_lot.workspace = true
 rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true

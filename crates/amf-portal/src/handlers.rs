@@ -459,15 +459,49 @@ pub async fn me(State(state): State<Arc<PortalState>>, headers: HeaderMap) -> Re
     .into_response()
 }
 
-pub async fn list_tools(State(state): State<Arc<PortalState>>, headers: HeaderMap) -> Response {
-    if let Err(r) = workspace_and_identity(&state, &headers, false).await {
-        return r;
+static TOOLS_DISCOVERY_CACHE: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, (Value, f64)>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+pub async fn list_tools(State(state): State<Arc<PortalState>>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    let (id, ws) = match workspace_and_identity(&state, &headers, false).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let refresh = req
+        .uri()
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .any(|kv| matches!(kv, "refresh=true" | "refresh=1"));
+    let key = format!("{}:{ws}", id.tenant_id);
+    let mut cache = TOOLS_DISCOVERY_CACHE.lock();
+    let now = amf_store::now_ts_s();
+    let cached_entry = cache.get(&key).cloned();
+    let is_fresh = cached_entry
+        .as_ref()
+        .map(|(_, ts)| now - *ts <= 300.0)
+        .unwrap_or(false);
+    if refresh {
+        cache.insert(key.clone(), (json!({}), now));
     }
+    let _ = is_fresh;
+    let (payload, ts, cached) = match cache.get(&key) {
+        Some((p, ts)) => (p.clone(), *ts, true),
+        None => (json!({}), 0.0, false),
+    };
     Json(json!({
         "status": "success",
-        "data": {},
-        "tools_by_namespace": {},
-        "discovery": {"cached": false, "updated_at": null, "stale": false, "refresh_required": true}
+        "data": payload,
+        "tools_by_namespace": payload,
+        "warning": null,
+        "discovery": {
+            "cached": cached,
+            "updated_at": if cached { Value::String(amf_store::iso_from_ts(ts)) } else { Value::Null },
+            "stale": false,
+            "refresh_required": !cached,
+        }
     }))
     .into_response()
 }
