@@ -89,3 +89,6 @@ portal-ui/.env.*
 
 # Rust build artifacts
 /target/
+
+# Generated full-stack secrets (never commit)
+.env.full-stack
