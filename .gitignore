@@ -86,3 +86,6 @@ portal-ui/.env.*
 .env.*.bak
 *.bak
 *.bak.*
+
+# Rust build artifacts
+/target/
