@@ -85,8 +85,15 @@ impl RuntimeStores {
         } else {
             Arc::new(InMemoryObsStore::default())
         };
-        let secrets_key = amf_store::secrets_key_from_env_pub(config.is_production)
-            .unwrap_or_else(|_| amf_store::derive_secrets_key("dev-secret"));
+        let secrets_key =
+            amf_store::secrets_key_from_env_pub(config.is_production).unwrap_or_else(|_| {
+                let material = if config.is_production {
+                    config.jwt.secret.as_str()
+                } else {
+                    "dev-secret"
+                };
+                amf_store::derive_secrets_key(material)
+            });
         let config_store = Arc::new(
             FileConfigStore::new(config_path.clone(), secrets_key)
                 .expect("file config store creation"),

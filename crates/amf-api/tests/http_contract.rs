@@ -171,7 +171,7 @@ async fn gateway_cjk_pref_top_level_fallback_and_entry_id_only_delete() {
     assert_eq!(s, 200, "{body}");
     assert_eq!(body["data"], json!("中文"));
 
-    // metadata.key / metadata.value take precedence over top-level fields.
+    // Top-level non-null fields override metadata keys (Python core_routes.py::_write_metadata_for_gateway).
     let (s, body) = post(
         &c,
         &post_url,
@@ -180,8 +180,34 @@ async fn gateway_cjk_pref_top_level_fallback_and_entry_id_only_delete() {
         Some("w1"),
         &json!({
             "tier": "preferences",
-            "key": "top_lang",
             "value": "wrong",
+            "metadata": {"key": "语言", "value": "繁體中文"}
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{body}");
+    let (s, body) = post(
+        &c,
+        &read_url,
+        Some(&token),
+        None,
+        Some("w1"),
+        &json!({"tier": "preferences", "key": "语言"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(body["data"], json!("wrong"));
+
+    // When top-level key/value are omitted/null, metadata keys are used.
+    let (s, body) = post(
+        &c,
+        &post_url,
+        Some(&token),
+        None,
+        Some("w1"),
+        &json!({
+            "tier": "preferences",
+            "value": null,
             "metadata": {"key": "语言", "value": "繁體中文"}
         }),
     )
@@ -511,10 +537,20 @@ async fn service_key_path_and_envelopes_and_status_and_rebuild() {
     .await;
     assert_eq!(s, 422);
 
-    // Valid service key write: Memory Service FileFirstWriteRequest requires scope.
+    // Bare service key (actor_role defaults to "user", no actor_user_id) cannot write
+    // private STM for user_id="alice" -> Python 403 memory user scope denied.
     let (s, res) = post(&c, &format!("{url}/v1/memory/write"), None, Some(SERVICE_KEY), None, &json!({
         "tenant_id": "t", "workspace_id": "w", "tier": "stm", "scope": "user", "content": "checkpoint", "user_id": "alice",
         "conversation_id": "conv-http", "metadata": {"stm_summary": {"final_answer": "checkpoint"}}
+    })).await;
+    assert_eq!(s, 403, "{res}");
+    assert_eq!(res["detail"], json!("memory user scope denied"));
+
+    // Explicit internal actor fields (or actor_role="admin") are honored on service-key auth.
+    let (s, res) = post(&c, &format!("{url}/v1/memory/write"), None, Some(SERVICE_KEY), None, &json!({
+        "tenant_id": "t", "workspace_id": "w", "tier": "stm", "scope": "user", "content": "checkpoint",
+        "conversation_id": "conv-http", "actor_user_id": "alice",
+        "metadata": {"user_id": "alice", "stm_summary": {"final_answer": "checkpoint"}}
     })).await;
     assert_eq!(s, 200);
     assert_eq!(res["status"], "success");
@@ -590,7 +626,7 @@ async fn service_key_path_and_envelopes_and_status_and_rebuild() {
             Some(SERVICE_KEY),
             None,
             &json!({
-                "tenant_id": tenant, "workspace_id": "w", "tier": "semantic",
+                "tenant_id": tenant, "workspace_id": "w", "tier": "semantic", "scope": "project",
                 "content": content
             }),
         )
@@ -820,15 +856,15 @@ async fn p0_client_actor_elevation_is_rejected_and_gateway_scope_overrides_deriv
         Some(SERVICE_KEY),
         None,
         &json!({
-            "tenant_id": "t", "workspace_id": "w", "tier": "semantic", "content": "x",
+            "tenant_id": "t", "workspace_id": "w", "tier": "semantic", "scope": "project", "content": "x",
             "actor_role": "service", "actor_user_id": "admin",
             "tenant_id": "spoofed"
         }),
     )
     .await;
     assert_eq!(
-        s, 403,
-        "service-key path must reject client actor_role: {body}"
+        s, 200,
+        "trusted service-key path must accept explicit internal actor_role=service: {body}"
     );
 
     let (s, body) = post(
@@ -838,7 +874,7 @@ async fn p0_client_actor_elevation_is_rejected_and_gateway_scope_overrides_deriv
         Some(SERVICE_KEY),
         None,
         &json!({
-            "tenant_id": "t", "workspace_id": "w", "tier": "semantic", "content": "x",
+            "tenant_id": "t", "workspace_id": "w", "tier": "semantic", "scope": "project", "content": "x",
             "actor_user_id": "alice", "actor_role": "user"
         }),
     )
@@ -1156,5 +1192,12 @@ async fn p0_upstream_401_403_and_health_readyz_degraded_semantics_propagate() {
     assert_eq!(body["degraded"], true);
     let (s, body) = get(&c, &format!("{url}/readyz"), None, Some(SERVICE_KEY), None).await;
     assert_eq!(s, 503, "not-ready must return 503: {body}");
-    assert_eq!(body["status"], "not_ready");
+    assert_eq!(body["detail"]["ok"], json!(false));
+    for dep in ["redis", "neo4j", "embedding", "memory"] {
+        assert_eq!(
+            body["detail"]["dependencies"][dep]["ok"],
+            json!(false),
+            "{body}"
+        );
+    }
 }

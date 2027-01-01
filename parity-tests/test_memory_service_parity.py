@@ -7,12 +7,15 @@ Translated from (at 9496a68):
   tests/unit/test_file_first_memory.py
   tests/unit/test_file_first_regressions.py
 
-Canonical Rust HTTP boundary (crates/amf-api): actor_user_id and actor_role are
-server-derived from JWT `sub`/`role` (or `service` for x-agent-memory-service-key).
-Client-supplied actor_user_id or privileged actor_role in request bodies are
-rejected with 403; private-tier owner selection for JWT users is enforced from
-the authenticated identity. Tests below exercise both the service-key transport
-and real JWT end-user identities over HTTP.
+Authenticated JWT callers on `/v1/memory/*` follow Python Gateway
+(`core_routes.py`) semantics: `actor_user_id`/`actor_role` are server-derived from
+JWT `sub` and DB role, and client-supplied privileged `actor_role` or foreign
+`actor_user_id` is rejected with 403. Callers authenticated with the internal
+service key (`x-agent-memory-service-key`) follow Python Memory Service
+(`agent_memory_service/app.py` + `file_first.py`) semantics: explicit
+`actor_user_id`/`actor_role` are trusted internal assertions; omitted `actor_role`
+defaults to least-privilege `"user"` and omitted `actor_user_id` is left empty
+(no private-tier access). Tests below exercise both paths over HTTP.
 """
 
 from __future__ import annotations
@@ -170,9 +173,42 @@ def test_internal_api_key_enforcement_and_prod_default(server_factory) -> None:
         srv_nokey_prod.close()
 
     # Without credentials configured in non-production, server must not silently serve unauthenticated
-    # callers unless AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV is explicitly honored. If it
-    # boots, unauthenticated requests must receive 401 or an explicit configured service-key path only.
-    # (Canonical Rust amf-api requires a service key or JWT on all /v1/memory/* requests.)
+    # callers unless AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV is explicitly honored.
+    # Original app.py:95-110 `_require_internal_api_key` returns 500 when no service key is configured.
+    for auth_mode in ("service",):
+        srv_nokey_dev = AmfServer(
+            service_key=None,
+            auth_mode=auth_mode,
+            bootstrap_admin=False,
+            production=False,
+            env={"AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV": None},
+        )
+        try:
+            r_nokey = srv_nokey_dev.client().post(
+                "/v1/memory/stats", json_body={"tenant_id": "t", "workspace_id": "w"}
+            )
+            detail = assert_detail_error(r_nokey, 500)
+            assert "AGENT_MEMORY_SERVICE_API_KEY" in detail
+        finally:
+            srv_nokey_dev.close()
+
+    # With explicit AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV=1 in non-production
+    # and no service key configured, anonymous local access is allowed (original app.py:97-111).
+    srv_local_dev = AmfServer(
+        service_key=None,
+        auth_mode="service",
+        bootstrap_admin=False,
+        production=False,
+        env={"AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV": "1"},
+    )
+    try:
+        r_allowed = srv_local_dev.client().post(
+            "/v1/memory/stats", json_body={"tenant_id": "t", "workspace_id": "w"}
+        )
+        assert r_allowed.status == 200, r_allowed.text
+    finally:
+        srv_local_dev.close()
+
     srv_dev = AmfServer(
         service_key="configured-key",
         auth_mode="service",
@@ -239,9 +275,9 @@ def test_preferences_overwrite_no_stale_hits_and_read_shapes(server) -> None:
 
 
 def test_service_key_private_owner_and_privileged_scope(server_factory) -> None:
-    srv = server_factory(env={"AGENT_MEMORY_SERVICE_ALLOW_PRIVILEGED_SERVICE_ACTOR": "1"})
+    srv = server_factory()
     sc = _svc_c(srv)
-    # Service caller (actor_user_id="service", actor_role="service"/"admin") can select private owner via user_id.
+    # Explicit privileged actor_role="admin" on trusted service-key channel selects private owner.
     w = _data(
         sc.post(
             "/v1/memory/write",
@@ -250,16 +286,35 @@ def test_service_key_private_owner_and_privileged_scope(server_factory) -> None:
                 "workspace_id": "ws1",
                 "tier": "preferences",
                 "scope": "user",
-                "user_id": "alice",
-                "key": "timezone",
-                "value": "Asia/Shanghai",
                 "content": "Asia/Shanghai",
+                "metadata": {"user_id": "alice", "key": "timezone", "value": "Asia/Shanghai"},
+                "actor_role": "admin",
             },
         )
     )
-    # Direct get by service caller (privileged role) succeeds
+    # Bare service key defaults to least-privilege role="user" with no actor_user_id -> 403 on private.
+    assert_detail_error(
+        sc.post(
+            "/v1/memory/read",
+            json_body={"tenant_id": "t1", "workspace_id": "ws1", "tier": "preferences", "user_id": "alice"},
+        ),
+        403,
+    )
+    assert_detail_error(
+        sc.post("/v1/memory/get", json_body={"tenant_id": "t1", "workspace_id": "ws1", "path": w["path"]}),
+        403,
+    )
+    # Direct get by service caller with explicit actor_user_id="alice", actor_role="user" succeeds.
     g = _data(sc.post("/v1/memory/get", json_body={"tenant_id": "t1", "workspace_id": "ws1", "path": w["path"], "actor_user_id": "alice", "actor_role": "user"}))
     assert "Asia/Shanghai" in g["content"]
+    # Admin role on service key can read private path without actor_user_id.
+    g_admin = _data(
+        sc.post(
+            "/v1/memory/get",
+            json_body={"tenant_id": "t1", "workspace_id": "ws1", "path": w["path"], "actor_role": "admin"},
+        )
+    )
+    assert "Asia/Shanghai" in g_admin["content"]
 
     # Bob JWT in same tenant cannot get Alice's private preference file -> 403
     bob_c = _jwt_c(srv, "bob", "t1", "ws1")
@@ -467,12 +522,65 @@ def test_actor_role_escalation_forbidden_and_least_privilege_fallback(server, se
     assert_detail_error(adm_c.post("/v1/memory/write", json_body={"tier": "semantic", "content": "x", "actor_role": "service"}), 403)
 
     sc = _svc_c(server)
+    # JWT callers may never claim privileged actor_role.
     for body in (
-        {"tenant_id": "t", "workspace_id": "w", "tier": "wm", "scope": "user", "task_id": "t1", "content": "x", "state": {"x": 1}, "actor_role": "admin"},
-        {"tenant_id": "t", "workspace_id": "w", "tier": "wm", "scope": "user", "task_id": "t1", "content": "x", "state": {"x": 1}, "actor_role": "service"},
-        {"tenant_id": "t", "workspace_id": "w", "tier": "semantic", "content": "x", "actor_user_id": "alice"},
+        {"tier": "semantic", "content": "x", "actor_role": "admin"},
+        {"tier": "semantic", "content": "x", "actor_role": "service"},
+        {"tier": "wm", "scope": "user", "task_id": "t_esc_jwt", "content": "x", "state": {"x": 1}, "actor_user_id": "alice"},
     ):
-        assert_detail_error(sc.post("/v1/memory/write", json_body=body), 403)
+        assert_detail_error(bob_c.post("/v1/memory/write", json_body=body), 403)
+
+    # Service-key callers follow Python app.py + file_first.py actor rules (no env flag needed):
+    # explicit privileged actor_role is trusted; omitted actor_role defaults to "user".
+    for role in ("admin", "service"):
+        w_svc = sc.post(
+            "/v1/memory/write",
+            json_body={
+                "tenant_id": "t",
+                "workspace_id": "w",
+                "tier": "wm",
+                "scope": "user",
+                "task_id": f"t_svc_{role}",
+                "content": "x",
+                "metadata": {"user_id": "alice", "state": {"x": 1}},
+                "actor_role": role,
+            },
+        )
+        assert w_svc.status == 200, w_svc.text
+
+    # Omitted actor_role defaults to "user": actor_user_id="alice" can write/read own private data
+    # (metadata.user_id matches actor), but anonymous request without actor_user_id is denied.
+    assert (
+        sc.post(
+            "/v1/memory/write",
+            json_body={
+                "tenant_id": "t",
+                "workspace_id": "w",
+                "tier": "wm",
+                "scope": "user",
+                "task_id": "t_default_user",
+                "content": "x",
+                "metadata": {"user_id": "alice", "state": {"x": 1}},
+                "actor_user_id": "alice",
+            },
+        ).status
+        == 200
+    )
+    assert_detail_error(
+        sc.post(
+            "/v1/memory/write",
+            json_body={
+                "tenant_id": "t",
+                "workspace_id": "w",
+                "tier": "wm",
+                "scope": "user",
+                "task_id": "t_no_actor",
+                "content": "x",
+                "metadata": {"user_id": "alice", "state": {"x": 1}},
+            },
+        ),
+        403,
+    )
 
     ret_esc = bob_c.post(
         "/v1/memory/retrieve",
@@ -559,7 +667,10 @@ def test_tenant_workspace_isolation_and_graph_relation_triples(server) -> None:
     )
     assert other["hits"] == [], f"cross-tenant leak: {other}"
 
-    gw_data = _data(
+    # Direct Memory Service `FileFirstWriteRequest` ignores extra top-level `subject`/`relation`/`obj`
+    # (Pydantic extra="ignore"; app.py only forwards `metadata`). Supply them inside `metadata`
+    # so this holds identically on original Python memory service and Rust.
+    assert_detail_error(
         sc.post(
             "/v1/memory/write",
             json_body={
@@ -570,6 +681,24 @@ def test_tenant_workspace_isolation_and_graph_relation_triples(server) -> None:
                 "subject": "service_alpha",
                 "relation": "depends_on",
                 "obj": "postgres_primary",
+                "content": "service_alpha -[depends_on]-> postgres_primary",
+            },
+        ),
+        422,
+    )
+    gw_data = _data(
+        sc.post(
+            "/v1/memory/write",
+            json_body={
+                "tenant_id": "t1",
+                "workspace_id": "ws1",
+                "tier": "graph",
+                "scope": "project",
+                "metadata": {
+                    "subject": "service_alpha",
+                    "relation": "depends_on",
+                    "obj": "postgres_primary",
+                },
                 "content": "service_alpha -[depends_on]-> postgres_primary",
             },
         )
@@ -614,9 +743,10 @@ def test_stats_structure_and_index_not_stale_after_write(server) -> None:
                 "tier": "stm",
                 "scope": "user",
                 "conversation_id": "c_stats",
-                "user_id": "u1",
                 "content": "stats summary",
                 "metadata": {"user_id": "u1", "conversation_id": "c_stats"},
+                "actor_user_id": "u1",
+                "actor_role": "user",
             },
         )
     )
@@ -661,3 +791,106 @@ def test_rebuild_and_consistency_across_restart(server_factory) -> None:
     assert rb2.status == 200, rb2.text
     g = _data(sc2.post("/v1/memory/get", json_body={"tenant_id": "t_persist", "workspace_id": "ws_persist", "path": w["path"]}))
     assert marker in g["content"]
+
+
+def test_p2_9_omitted_actor_role_is_least_privilege(server_factory) -> None:
+    """HTTP translation of original tests/unit/test_audit_remediation_regressions.py::test_p2_9."""
+    srv = server_factory()  # No AGENT_MEMORY_SERVICE_ALLOW_PRIVILEGED_SERVICE_ACTOR flag.
+    sc = _svc_c(srv)
+    w = _data(
+        sc.post(
+            "/v1/memory/write",
+            json_body={
+                "tenant_id": "t",
+                "workspace_id": "w",
+                "tier": "stm",
+                "scope": "user",
+                "conversation_id": "alice-c",
+                "content": "alice private secret",
+                "metadata": {
+                    "user_id": "alice",
+                    "stm_summary": {"final_answer": "alice private secret"},
+                },
+                "actor_user_id": "alice",
+                "actor_role": "user",
+            },
+        )
+    )
+    assert w["path"].startswith("stm/")
+
+    # Bob supplies actor_user_id but omits actor_role -> treated as plain user "bob".
+    hits_bob = _data(
+        sc.post(
+            "/v1/memory/search",
+            json_body={
+                "tenant_id": "t",
+                "workspace_id": "w",
+                "query": "alice private secret",
+                "top_k": 5,
+                "tiers": ["stm"],
+                "actor_user_id": "bob",
+            },
+        )
+    )["hits"]
+    assert hits_bob == []
+    assert (
+        _data(
+            sc.post(
+                "/v1/memory/read",
+                json_body={
+                    "tenant_id": "t",
+                    "workspace_id": "w",
+                    "tier": "stm",
+                    "conversation_id": "alice-c",
+                    "actor_user_id": "bob",
+                },
+            )
+        )
+        == []
+    )
+
+    # Omitting actor_role AND actor_user_id sees no private entries and cannot write private wm.
+    hits_anon = _data(
+        sc.post(
+            "/v1/memory/search",
+            json_body={
+                "tenant_id": "t",
+                "workspace_id": "w",
+                "query": "alice private secret",
+                "top_k": 5,
+                "tiers": ["stm"],
+            },
+        )
+    )["hits"]
+    assert hits_anon == []
+    assert_detail_error(
+        sc.post(
+            "/v1/memory/write",
+            json_body={
+                "tenant_id": "t",
+                "workspace_id": "w",
+                "tier": "wm",
+                "scope": "user",
+                "task_id": "t1",
+                "content": "x",
+                "metadata": {"user_id": "alice"},
+            },
+        ),
+        403,
+    )
+
+    # Privileged role explicitly asserted by trusted service-key caller works without env flag.
+    hits_admin = _data(
+        sc.post(
+            "/v1/memory/search",
+            json_body={
+                "tenant_id": "t",
+                "workspace_id": "w",
+                "query": "alice private secret",
+                "top_k": 5,
+                "tiers": ["stm"],
+                "actor_role": "admin",
+            },
+        )
+    )["hits"]
+    assert len(hits_admin) == 1
