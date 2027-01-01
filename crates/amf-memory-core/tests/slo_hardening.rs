@@ -40,8 +40,13 @@ fn ctx_req(query: &str) -> ContextRequest {
         fail_open: true,
         max_chars: 6000,
         max_search_queries: 2,
+        exclude_recent_turns: None,
+        as_of: None,
+        valid_at: None,
+        include_superseded: false,
         actor_user_id: Some("u1".into()),
         actor_role: Some("user".into()),
+        ..Default::default()
     }
 }
 
@@ -307,12 +312,67 @@ async fn context_success_path_makes_only_memory_retrieve_http_calls() {
     let mut req = ctx_req("q");
     req.include_preferences = false;
     req.include_stm = false;
-    req.include_graph = false;
+    // Legacy graph flag is set to `true` here to prove `/context` never issues
+    // a `graph` (or `wm`) lane even when the legacy flag is enabled.
+    req.include_graph = true;
     let ctx = build_context_for(&backend, req).await.unwrap();
     assert!(!ctx.degraded);
     let recorded = paths.lock().unwrap();
     assert!(!recorded.is_empty());
     assert!(recorded.iter().all(|p| p == "/v1/memory/retrieve"));
+}
+
+#[tokio::test]
+async fn context_batch_retrieve_sends_only_three_canonical_lanes() {
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let s = seen.clone();
+    let app = Router::new().route(
+        "/v1/memory/retrieve",
+        post(move |Json(body): Json<Value>| {
+            let s = s.clone();
+            async move {
+                s.lock().unwrap().push(body.clone());
+                let results: Vec<Value> = body["queries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|q| json!({"name": q["name"], "ok": true, "data": {"hits": []}}))
+                    .collect();
+                Json(json!({"status": "success", "data": {"results": results, "backend_calls": 1}}))
+            }
+        }),
+    );
+    let url = spawn_router(app).await;
+    let backend = ByragHttpBackend::new(
+        reqwest::Client::new(),
+        url,
+        None,
+        Duration::from_millis(800),
+        0,
+        false,
+        false,
+    )
+    .unwrap();
+    let mut req = ctx_req("q");
+    // Legacy flags on with task_id + graph_top_k: still never sent.
+    req.include_wm = true;
+    req.include_graph = true;
+    req.graph_top_k = Some(5);
+    req.task_id = Some("legacy-task".into());
+    let _ = build_context_for(&backend, req).await.unwrap();
+    let bodies = seen.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    let names: Vec<&str> = bodies[0]["queries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["preferences", "stm", "semantic"]);
+    let dumped = bodies[0].to_string();
+    assert!(!dumped.contains("\"tier\":\"wm\""));
+    assert!(!dumped.contains("\"tier\":\"graph\""));
+    assert!(!dumped.contains("legacy-task"));
 }
 
 #[tokio::test]

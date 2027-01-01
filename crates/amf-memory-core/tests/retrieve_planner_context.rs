@@ -38,8 +38,13 @@ fn ctx_req(query: &str) -> ContextRequest {
         fail_open: true,
         max_chars: 6000,
         max_search_queries: 2,
+        exclude_recent_turns: None,
+        as_of: None,
+        valid_at: None,
+        include_superseded: false,
         actor_user_id: Some("u1".into()),
         actor_role: Some("user".into()),
+        ..Default::default()
     }
 }
 
@@ -86,7 +91,6 @@ async fn retrieve_batch_single_http_call_assembles_exact_context_and_no_jwt() {
                             "preferences" => json!({"z_key": "last", "a_key": "first"}),
                             "stm" => json!([{"final_answer": "volatile turn summary"}]),
                             "semantic" => json!({"hits": [{"score": 1.0, "snippet": "stable semantic fact", "path": "p.md", "line": 2}]}),
-                            "graph" => json!({"hits": [{"snippet": "A -[rel]-> B", "path": "g.md", "line": 3}]}),
                             _ => Value::Null,
                         };
                         results.push(json!({"name": name, "ok": true, "data": data, "latency_ms": 1.5}));
@@ -160,18 +164,37 @@ async fn retrieve_batch_single_http_call_assembles_exact_context_and_no_jwt() {
     let pos_pref = ctx.content.find("## User Preferences").unwrap();
     let pos_stm = ctx.content.find("## Recent Conversation Memory").unwrap();
     let pos_sem = ctx.content.find("## Relevant Semantic Facts").unwrap();
-    let pos_graph = ctx.content.find("## Knowledge Graph").unwrap();
     assert!(pos_sys < pos_rules && pos_rules < pos_pref);
-    assert!(pos_pref < pos_stm && pos_stm < pos_sem && pos_sem < pos_graph);
-    // Python `_format_preferences_context` iterates `data.items()` in insertion order.
-    assert!(ctx.content.contains("- z_key: last\n- a_key: first"));
+    // stable_prefix (preferences) -> dynamic_context (semantic -> STM).
+    assert!(pos_pref < pos_sem && pos_sem < pos_stm);
+    assert!(!ctx.content.contains("## Knowledge Graph"));
+    assert!(!ctx.content.contains("## Working Memory"));
+    // Preferences are sorted by key (a_key < z_key), independent of insertion order.
+    assert!(ctx
+        .stable_prefix
+        .contains("- a_key: first\n- z_key: last"));
+    assert_eq!(
+        ctx.content,
+        format!(
+            "{}\n\n{}\n\n{}\n\n{}",
+            "FIXED_SYSTEM_PROMPT_V1", SDK_MEMORY_CONTEXT_RULES, ctx.stable_prefix, ctx.dynamic_context
+        )
+    );
 
     let sent = seen_body.lock().unwrap().clone();
     assert_eq!(sent["tenant_id"], "t1");
     assert_eq!(sent["workspace_id"], "w1");
     assert_eq!(sent["actor_user_id"], "u1");
     assert_eq!(sent["actor_role"], "user");
-    assert_eq!(sent["queries"].as_array().unwrap().len(), 4);
+    // 3 lanes only: preferences, stm, semantic (no wm/graph).
+    let names: Vec<&str> = sent["queries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["preferences", "stm", "semantic"]);
+    assert_eq!(sent["queries"].as_array().unwrap().len(), 3);
     assert_eq!(sent["queries"][0]["kind"], "read");
     assert_eq!(sent["queries"][0]["tier"], "preferences");
     let stm_q = sent["queries"]
@@ -181,7 +204,8 @@ async fn retrieve_batch_single_http_call_assembles_exact_context_and_no_jwt() {
         .find(|q| q["tier"] == "stm")
         .expect("STM query present");
     assert_eq!(stm_q["user_id"], "u1");
-    assert_eq!(sent["queries"][3]["kind"], "search");
+    assert_eq!(sent["queries"][2]["kind"], "search");
+    assert_eq!(sent["queries"][2]["tiers"], json!(["semantic"]));
 
     // Deterministic identical prefix across repeated identical inputs.
     let ctx2 = build_context_for(backend.as_ref(), ctx_req("semantic query"))
@@ -202,9 +226,9 @@ async fn retrieve_per_query_fail_open_keeps_other_sections() {
                         {"name": "preferences", "ok": false, "error": "boom"},
                         {"name": "stm", "ok": true, "data": [{"final_answer": "stm ok"}]},
                         {"name": "semantic", "ok": true, "data": {"hits": [{"snippet": "sem ok"}]}},
-                        {"name": "graph", "ok": false, "error": "graph down"}
+                        {"name": "graph", "ok": false, "error": "legacy graph lane ignored"}
                     ],
-                    "backend_calls": 4
+                    "backend_calls": 3
                 }
             }))
         }),
@@ -224,8 +248,13 @@ async fn retrieve_per_query_fail_open_keeps_other_sections() {
     assert_eq!(ctx.backend_calls, 1);
     assert!(!ctx.content.contains("## User Preferences"));
     assert!(!ctx.content.contains("## Knowledge Graph"));
+    assert!(!ctx.content.contains("legacy graph lane ignored"));
+    assert!(ctx.stable_prefix.is_empty());
+    assert!(ctx.dynamic_context.contains("## Relevant Semantic Facts"));
+    assert!(ctx.dynamic_context.contains("## Recent Conversation Memory"));
     assert!(ctx.content.contains("stm ok"));
     assert!(ctx.content.contains("sem ok"));
+    assert!(!ctx.prefix_stable);
 }
 
 #[tokio::test]
@@ -282,10 +311,10 @@ async fn retrieve_404_501_and_env_disabled_fall_back_to_at_most_four_calls() {
         assert_eq!(batch_hits.load(Ordering::SeqCst), 1);
         let fan = fanout_hits.load(Ordering::SeqCst);
         assert!(
-            (2..=4).contains(&fan),
-            "expected 2..=4 fanout calls, got {fan}"
+            (2..=3).contains(&fan),
+            "expected 2..=3 fanout calls (3 memory lanes), got {fan}"
         );
-        assert!(ctx.backend_calls <= 4);
+        assert!(ctx.backend_calls <= 3);
         assert!(ctx.content.contains("## User Preferences"));
     }
 
@@ -385,7 +414,6 @@ async fn decision_planner_429_retry_timeout_and_singleflight_fallback() {
                             "include_preferences": {"choice": "include", "confidence": 0.95},
                             "include_stm": {"choice": "exclude", "confidence": 0.9},
                             "include_semantic": {"choice": "include", "confidence": 0.9},
-                            "include_graph": {"choice": "exclude", "confidence": 0.9},
                             "semantic_top_k": {"score": 2, "confidence": 0.9}
                         }
                     })),
@@ -438,7 +466,7 @@ async fn decision_planner_429_retry_timeout_and_singleflight_fallback() {
         Some(5),
         "score index 2 maps to bucket 5"
     );
-    assert!(!req.include_graph);
+    // Legacy graph lane is ignored by /context (see context_three_tier_cache).
     assert_eq!(
         max_in_flight.load(Ordering::SeqCst),
         1,
