@@ -5,13 +5,14 @@ name: amf-rust-parity
 #
 # Default topology:
 # - redis: Redis 7 with AOF persistence (queue + conversation store + optional audit store).
-# - gateway: unified Rust `amf serve` on port 8080 hosting `/portal/v1/*`, `/v1/chat*`,
+# - gateway: unified Rust `amf serve` (default role `all`) on port 8080 hosting `/portal/v1/*`, `/v1/chat*`,
 #   `/v1/runs*`, `/v1/agents`, `/v1/full-chain/*`, `/healthz`, `/metrics`, and `/v1/memory/*`.
 #   `MEMORY_SERVICE_URL` is intentionally left unset so `amf` uses its own bound address for
-#   portal memory calls without creating an upstream proxy loop (`--upstream-url` binds MEMORY_SERVICE_URL).
-# - memory: Rust `amf serve` memory-only node on internal port 8001 (`expose: 8001`, never published
-#   to the host), started with profile `split` (or on demand). When running profile `split`, point
-#   the gateway at it via `MEMORY_SERVICE_URL=http://memory:8001` (see docs/RUST_DEPLOYMENT.md).
+#   portal memory calls without creating an upstream proxy loop (`--upstream-url` binds `AMF_GATEWAY_UPSTREAM`,
+#   never `MEMORY_SERVICE_URL`).
+# - memory: Rust `amf serve --role memory` memory-only node on internal port 8001 (`expose: 8001`,
+#   never published to the host), started on demand (`docker compose -f docker-compose.rust.yml up memory`)
+#   or when a split topology is used. It runs its own local file-first backend and never proxies upstream.
 # - distill_worker: standalone `amf-distill-worker` binary consuming Redis distill jobs.
 # - portal: Next.js Portal UI built from `portal-ui/Dockerfile`, proxying `/portal/v1/*`, `/v1/*`
 #   and `/api/*` to `http://gateway:8080` via Next.js rewrites (same-origin cookies).
@@ -34,8 +35,8 @@ x-amf-common-env: &amf-common-env
   REDIS_HOST: redis
   REDIS_PORT: "6379"
   REDIS_DB: "0"
-  MEMORY_SERVICE_API_KEY: ${MEMORY_SERVICE_API_KEY:-}
-  AGENT_MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:-}
+  MEMORY_SERVICE_API_KEY: ${MEMORY_SERVICE_API_KEY:-${AGENT_MEMORY_SERVICE_API_KEY:-dev-local-memory-key}}
+  AGENT_MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:-${MEMORY_SERVICE_API_KEY:-dev-local-memory-key}}
   AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV: ${AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV:-1}
   AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-dev-secret}
   AUTH_JWT_ALG: ${AUTH_JWT_ALG:-HS256}
@@ -69,6 +70,9 @@ x-amf-common-env: &amf-common-env
   PREFERENCE_REQUIRE_CONFIRMATION: ${PREFERENCE_REQUIRE_CONFIRMATION:-0}
   AGENT_STEP_MODE_ENABLED: ${AGENT_STEP_MODE_ENABLED:-0}
   CONTEXT_PLANNER_ENABLED: ${CONTEXT_PLANNER_ENABLED:-0}
+  # Decision-based planner is opt-in: leave DECISION_API_URL unset/empty to keep it disabled
+  # (operator must explicitly set DECISION_API_URL to an operator-controlled decision endpoint).
+  DECISION_API_URL: ${DECISION_API_URL:-}
   RUST_LOG: ${RUST_LOG:-info}
 
 services:
@@ -88,10 +92,10 @@ services:
       retries: 20
 
   # Internal memory service (port 8001). Not exposed on the host (security parity with Python compose).
-  # Enabled via `--profile split` or `docker compose -f docker-compose.rust.yml up memory gateway`.
+  # Started via `docker compose -f docker-compose.rust.yml up memory` (or as a standalone memory service).
   memory:
     build: *amf-build
-    command: ["serve", "--host", "0.0.0.0", "--port", "8001"]
+    command: ["serve", "--host", "0.0.0.0", "--port", "8001", "--role", "memory"]
     environment:
       <<: *amf-common-env
       AMF_PORT: "8001"
@@ -114,7 +118,7 @@ services:
         - "curl"
         - "-fsS"
         - "-H"
-        - "x-agent-memory-service-key: ${AGENT_MEMORY_SERVICE_API_KEY:-dev-local-memory-key}"
+        - "x-agent-memory-service-key: $${MEMORY_SERVICE_API_KEY}"
         - "http://127.0.0.1:8001/v1/memory/status"
       interval: 10s
       timeout: 5s
@@ -125,15 +129,12 @@ services:
     build: *amf-build
     # Unified single-binary mode by default: `MEMORY_SERVICE_URL` and `AMF_GATEWAY_UPSTREAM`
     # stay unset so gateway memory calls resolve to this listener's own address.
-    # For split topology (profile `split`), set `MEMORY_SERVICE_URL=http://memory:8001` and
-    # `AMF_GATEWAY_UPSTREAM=http://memory:8001` in `.env.rust` (documented in docs/RUST_DEPLOYMENT.md).
+    # To proxy gateway memory calls to a separate memory service, set `AMF_GATEWAY_UPSTREAM=http://memory:8001`
+    # explicitly on this service (see docs/RUST_DEPLOYMENT.md).
     command: ["serve", "--host", "0.0.0.0", "--port", "8080"]
     environment:
       <<: *amf-common-env
       AMF_PORT: "8080"
-      MEMORY_SERVICE_URL: ${MEMORY_SERVICE_URL:-}
-      AMF_GATEWAY_UPSTREAM: ${AMF_GATEWAY_UPSTREAM:-}
-      AGENT_MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:-dev-local-memory-key}
       AGENT_OBSERVABILITY_REDIS_ENABLED: ${AGENT_OBSERVABILITY_REDIS_ENABLED:-0}
       AGENT_GATEWAY_API_KEY: ${AGENT_GATEWAY_API_KEY:-}
       AMF_BOOTSTRAP_ADMIN_USERNAME: ${AMF_BOOTSTRAP_ADMIN_USERNAME:-admin}
@@ -169,8 +170,8 @@ services:
     command: ["distill_worker"]
     environment:
       MEMORY_SERVICE_URL: ${DISTILL_MEMORY_SERVICE_URL:-http://gateway:8080}
-      MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:-dev-local-memory-key}
-      AGENT_MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:-dev-local-memory-key}
+      MEMORY_SERVICE_API_KEY: ${MEMORY_SERVICE_API_KEY:-${AGENT_MEMORY_SERVICE_API_KEY:-dev-local-memory-key}}
+      AGENT_MEMORY_SERVICE_API_KEY: ${AGENT_MEMORY_SERVICE_API_KEY:-${MEMORY_SERVICE_API_KEY:-dev-local-memory-key}}
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       REDIS_DB: "0"

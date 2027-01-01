@@ -1,14 +1,18 @@
 # Black-Box HTTP Parity Suite (`parity-tests/`)
 
-Python 3 `pytest` + stdlib-only (`http.client`, `urllib`, `socketserver`, `subprocess`, `sqlite3`)
+Python 3 `pytest` + stdlib-only HTTP/process helpers (`http.client`, `urllib`, `socketserver`, `subprocess`, `sqlite3`)
 black-box HTTP parity tests translated from the original Python suite at commit
 `9496a6886f540cdf664d5613d3d67e9a45519343` (`tests/unit/` and `tests/integration/`).
 
-No Python application modules are imported. Every suite launches the compiled Rust
-binaries (`target/release/amf` and `target/release/amf-distill-worker`) on ephemeral
+Except for the dedicated SDK/Python-differential gates (`test_python_sdk_and_parity_gates.py` and
+`test_python_original_policy_stm_ttl_alias_and_redis_helper_roundtrip` in `test_workflows_and_policies.py`),
+Python application modules are not imported into the pytest process. Every suite launches the compiled Rust
+binaries (`target/release/amf` or `target/debug/amf`, and `amf-distill-worker`) on ephemeral
 `127.0.0.1` ports, runs them with a **temporary working directory** so `.runtime`
 never lands in the repository root, uses a fresh temporary `AGENT_MEMORY_FILE_ROOT`,
-and terminates children and removes temp dirs in fixture teardown.
+and terminates children and removes temp dirs in fixture teardown. The differential gate spawns the
+original Python memory service in its own separate `uvicorn` subprocess and compares HTTP/SDK responses
+against Rust side by side.
 
 ## How to run
 
@@ -122,16 +126,15 @@ There are **77 tests** across 10 test files (exact counts by file):
 
 ## Original Python behaviors that are ambiguous or in tension with canonical Rust rules
 
-1. **Actor identity on `/v1/memory/*` (Python memory service vs canonical Rust `amf-api`)**:
+1. **Actor identity on `/v1/memory/*` (restored to Python `file_first.py` least-privilege rules)**:
    - Python `agent_memory_service/app.py` accepts `actor_user_id`/`actor_role` in service-key
-     JSON bodies (`MemoryClient.with_actor`), and `test_memory_service_app` / `test_file_first_memory`
-     rely on that to simulate Alice vs Bob through a service client.
-   - Canonical Rust `amf-api` (`sanitize_client_actor_fields`) rejects client-supplied
-     `actor_user_id` (unless equal to JWT `sub`) and privileged `actor_role` (`service`,
-     `admin`, `system`) with `403`, and derives `actor_user_id` from JWT `sub` (or `service`).
-   - Our tests follow the canonical Rust HTTP contract: JWT callers for per-user private-tier
-     isolation, service-key callers for scope and `403` elevation rejection. Also note
-     `AGENT_MEMORY_SERVICE_ALLOW_PRIVILEGED_SERVICE_ACTOR` is forbidden in prod.
+     JSON bodies (`MemoryClient.with_actor`). Omitted `actor_role` fails closed to `"user"`
+     (`file_first.py:115-121`, `test_audit_remediation_regressions.py:832-876`):
+     bare service key (no `actor_user_id`) gets `403` on private write/owner `read` and `0` private
+     search hits; `actor_user_id="u"` (with or without `actor_role="user"`) reads/writes user `u`'s
+     private entries; explicit `actor_role="admin"` on the service-key path is privileged.
+   - JWT callers cannot spoof `actor_user_id != JWT sub` or privileged `actor_role` (agreed exclusion #5).
+   - `AGENT_MEMORY_SERVICE_ALLOW_PRIVILEGED_SERVICE_ACTOR` is forbidden in production.
 2. **Cross-user same `conversation_id` in chat**:
    - Python `core_routes.py` namespaces the conversation store key as
      `tenant:workspace:user_id:conversation_id` (so Bob gets isolated history), while
@@ -151,10 +154,13 @@ There are **77 tests** across 10 test files (exact counts by file):
      subprocesses; per safe contract we test enabled `status`/`services`/`logs`/`logs/stream`,
      disabled-action `403` on `start`/`restart`, unknown-log `404` (`core_routes.py:616-618`),
      and port validation `400` (`core_routes.py:447-449`) without spawning uncontrolled child servers.
-4. **Login rate limiting (`test_p1_7_spoofed_xff_ignored_by_default`)**:
-   - Python allows 5 requests then returns 429 for 15 when `LOGIN_RATE_LIMIT_MAX=5`.
-     Our test asserts spoofed `X-Forwarded-For` does not bypass throttling (`>=10` 429s out
-     of 20 attempts, or exact contract when `max=5` is respected).
+4. **Login rate limiting (`test_p1_7_spoofed_xff_ignored_by_default`)** (restored exact Python count):
+   - Python allows 5 requests then returns 429 for 15 when `LOGIN_RATE_LIMIT_MAX=5`
+     (`rate_limit.py:128-141`). Our test asserts exact counts `codes.count(429) == 15` and
+     zero `200` responses (all 20 login attempts used wrong passwords), with spoofed `X-Forwarded-For`.
 5. **Preference `metadata.key` vs `key` and `metadata.value` vs `value` priority**:
-   - Canonical Rust folds top-level fields into `metadata` only if missing (so `metadata`
-     wins on conflict). Tests use consistent `key`/`value` fields and verify roundtrip.
+   - Python `file_first.py:1238-1264` reads `metadata.get("key") or payload.get("key")` on memory-service
+     `write` and `metadata.get("value", payload.get("value", content))` (`payload` top-level fields are not
+     forwarded by `FileFirstWriteRequest` on standalone memory service; the gateway's `_write_metadata_for_gateway`
+     merges non-None top-level fields into metadata before proxying). Tests pass consistent `key`/`value` in
+     `metadata` (and top-level for gateway JWT callers) and verify roundtrip.

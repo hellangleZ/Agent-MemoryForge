@@ -76,16 +76,20 @@ def test_search_filters_memory_kinds_scopes_path_prefixes_and_invalid_prefix(ser
         for h in sem_only
     )
 
+    # Original file_first.py:226-236 `_clean_path_prefixes`: ".." path segments raise HTTPException(422).
     bad_prefix = c.post(
         "/v1/memory/search",
         json_body={"query": "UniqueFilterPhraseA1", "top_k": 5, "path_prefixes": ["../"]},
     )
-    if bad_prefix.status != 422:
-        assert bad_prefix.status in {400, 200}
-        if bad_prefix.status == 200:
-            assert bad_prefix.json()["data"]["hits"] == []
-    else:
-        assert_detail_error(bad_prefix, 422)
+    assert_detail_error(bad_prefix, 422)
+
+    # Original file_first.py:1419-1426: top_k outside 1..100 returns 422 (never silently coerced).
+    for bad_top_k in (0, -1, 101):
+        r_bad_top = c.post(
+            "/v1/memory/search",
+            json_body={"query": "UniqueFilterPhraseA1", "top_k": bad_top_k},
+        )
+        assert_detail_error(r_bad_top, 422)
 
 
 def test_context_endpoint_builds_scoped_context_and_respects_budget(server) -> None:

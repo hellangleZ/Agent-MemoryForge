@@ -9,8 +9,11 @@ Translated from (at 9496a68):
 
 from __future__ import annotations
 
+import http.server
 import json
 import os
+import sys
+import threading
 
 import pytest
 
@@ -165,16 +168,27 @@ def test_tool_policy_and_tools_status_contract(server, mock_llm) -> None:
     assert tbody["status"] == "success"
     assert "data" in tbody and "discovery" in tbody
 
-    # /tools?refresh=true runs discovery and caches it
+    # /tools?refresh=true runs discovery and caches it.
+    # Python portal_routes.py:503-546: response is
+    # {"status":"success","data":{...},"tools_by_namespace":{...},"warning":...,"discovery":{...}}.
+    # With no workspace MCP saved and no operator fallback env configured, discovery yields no
+    # fabricated groups (never hardcoded builtin_memory_tools or gateway memory_* tools).
     refreshed = user_c.get("/portal/v1/tools?refresh=true")
     assert refreshed.status == 200, refreshed.text
     rbody = refreshed.json()
     assert rbody["status"] == "success"
     assert isinstance(rbody["data"], dict)
-    assert rbody["discovery"]["cached"] is True or "data" in rbody
+    assert rbody["tools_by_namespace"] == rbody["data"]
+    assert rbody["discovery"]["cached"] is True
+    for ns, tools in rbody["data"].items():
+        names = [t.get("name", "") for t in tools]
+        assert "memory_write" not in names and "memory_read" not in names, (
+            f"gateway memory_* tools leaked into portal tool discovery namespace {ns}: {names}"
+        )
 
     cached = user_c.get("/portal/v1/tools?refresh=false").json()
     assert cached["discovery"]["cached"] is True
+    assert cached["data"] == rbody["data"]
 
     # /tools/status: reports saved/applied/env flags WITHOUT triggering discovery,
     # and never leaks raw env secrets into the payload.
@@ -200,6 +214,10 @@ def test_tool_policy_and_tools_status_contract(server, mock_llm) -> None:
     assert data["policy"]["allowlist"] == ["memory_search"]
     assert isinstance(data["workspace_secrets"], dict)
     assert isinstance(sbody.get("tools"), list)
+    # Saving config does NOT activate MCP clients (M-17: apply-only activation).
+    assert data["workspace_saved"] is True
+    assert data["workspace_applied"] is False
+    assert data["workspace_configured"] is True
     # Sensitive values never appear in serialized status
     assert "CONTEXT7_API_KEY" in json.dumps(data.get("workspace_secrets", {})) or "workspace_secrets" in data
 
@@ -208,6 +226,235 @@ def test_tool_policy_and_tools_status_contract(server, mock_llm) -> None:
     assert_detail_error(c_no_ws.get("/portal/v1/agents"), 400)
     assert_detail_error(c_no_ws.get("/portal/v1/tools/policy"), 400)
     assert_detail_error(c_no_ws.get("/portal/v1/workspace/config"), 400)
+
+
+class _McpHttpDiscoveryHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("content-length") or "0")
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            msg = json.loads(raw.decode("utf-8"))
+        except Exception:
+            msg = {}
+        method = msg.get("method")
+        if method == "initialize":
+            payload = {
+                "jsonrpc": "2.0",
+                "id": msg.get("id"),
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "parity-http-mcp", "version": "1.0"},
+                },
+            }
+        elif method == "tools/list":
+            payload = {
+                "jsonrpc": "2.0",
+                "id": msg.get("id"),
+                "result": {
+                    "tools": [
+                        {
+                            "name": "demo_tool",
+                            "description": "demo tool from local MCP",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"q": {"type": "string"}},
+                            },
+                        }
+                    ]
+                },
+            }
+        else:
+            # Notifications (notifications/initialized) have no body response.
+            self.send_response(202)
+            self.end_headers()
+            return
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@pytest.fixture
+def local_http_mcp():
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _McpHttpDiscoveryHandler)
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}/mcp"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_portal_tools_discovery_apply_and_workspace_applied_lifecycle(server_factory, local_http_mcp) -> None:
+    """Python portal_routes.py:503-546, 663-722, 787-916:
+    - /tools?refresh=true returns `data` == `tools_by_namespace` grouped by namespace; with a
+      configured MCP client, `data` comes from MCP `tools/list` only (never builtin_memory_tools).
+    - `workspace_applied` in /tools/status is bool(_workspace_mcp_clients().get(cache_key)):
+      False before apply, True after /workspace/apply, False again after /workspace/secrets.
+    """
+    srv = server_factory(
+        env={
+            "AGENT_WORKSPACE_MCP_HTTP_ALLOW_PRIVATE": "1",
+            "AGENT_WORKSPACE_MCP_HTTP_ALLOWED_HOSTS": "127.0.0.1",
+            "AGENT_WORKSPACE_MCP_USE_OPERATOR_FALLBACK": "0",
+            "PORTAL_TOOLS_DISCOVERY_CACHE_TTL_S": "300",
+        }
+    )
+    c = srv.client(token=srv.admin_token(), workspace_id="ws_default")
+
+    # Cold state: tools/status does not trigger discovery (test_tools_status_does_not_trigger_discovery).
+    st0 = c.get("/portal/v1/tools/status").json()
+    assert st0["status"] == "success"
+    assert st0["data"]["workspace_applied"] is False
+    assert st0["data"]["workspace_saved"] is False
+    assert st0["tools"] == []
+    assert st0["data"]["tool_inventory_refresh_required"] is True
+
+    # Cold /tools?refresh=false returns empty cache and refresh_required=True (no discovery).
+    cold = c.get("/portal/v1/tools?refresh=false").json()
+    assert cold["status"] == "success"
+    assert cold["data"] == {}
+    assert cold["tools_by_namespace"] == {}
+    assert cold["discovery"]["cached"] is False
+    assert cold["discovery"]["refresh_required"] is True
+
+    # Save workspace MCP HTTP config pointing at the local mock MCP server.
+    saved = c.post(
+        "/portal/v1/workspace/config",
+        json_body={
+            "mcp": {
+                "mcp_http_url": local_http_mcp,
+                "mcp_http_namespace": "context7",
+                "mcp_http_headers_json": "{}",
+            }
+        },
+    )
+    assert saved.status == 200, saved.text
+
+    # Saved but not applied yet -> workspace_applied is still False.
+    st_saved = c.get("/portal/v1/tools/status").json()["data"]
+    assert st_saved["workspace_saved"] is True
+    assert st_saved["workspace_applied"] is False
+
+    # Apply activates namespace "context7".
+    ap = c.post("/portal/v1/workspace/apply", json_body={})
+    assert ap.status == 200, ap.text
+    assert "context7" in ap.json()["data"]["namespaces"]
+    assert c.get("/portal/v1/tools/status").json()["data"]["workspace_applied"] is True
+
+    # Discover tools -> grouped by namespace "context7", namespaced tool name "context7.demo_tool".
+    refreshed = c.get("/portal/v1/tools?refresh=true").json()
+    assert refreshed["status"] == "success"
+    assert refreshed["data"] == refreshed["tools_by_namespace"]
+    assert set(refreshed["data"].keys()) == {"context7"}, refreshed["data"]
+    tool_names = [t["name"] for t in refreshed["data"]["context7"]]
+    assert "context7.demo_tool" in tool_names, tool_names
+    # No fabricated 8 memory_* gateway tools or builtin_memory_tools entries.
+    for forbidden in ("memory_read", "memory_write", "memory_search", "context7.memory_read"):
+        assert forbidden not in tool_names
+
+    # tools/status reflects cached inventory and policy defaults.
+    st_applied = c.get("/portal/v1/tools/status").json()
+    assert st_applied["data"]["workspace_applied"] is True
+    assert st_applied["data"]["tool_inventory_cached"] is True
+    listed_status_names = [t["name"] for t in st_applied["tools"]]
+    assert "context7.demo_tool" in listed_status_names
+
+    # Updating workspace secrets pops activated clients (portal_routes.py:826-828) -> unapplied again.
+    sec = c.post(
+        "/portal/v1/workspace/secrets",
+        json_body={"values": {"EXTRA_TOKEN_KEY": "secret-value-123456"}, "clear": []},
+    )
+    assert sec.status == 200, sec.text
+    st_after_secret = c.get("/portal/v1/tools/status").json()["data"]
+    assert st_after_secret["workspace_saved"] is True
+    assert st_after_secret["workspace_applied"] is False
+
+
+def test_portal_tools_stdio_env_discovery_no_mcp_returns_cleanly(server_factory, tmp_path) -> None:
+    """Python plugins.py:198-224 + portal_routes.py:267-271:
+    With `AGENT_MEMORY_MCP_STDIO` set (JSON `{command, args}`) and operator fallback enabled,
+    operator stdio discovery spawns the server and groups discovered tools under namespace `"mcp"`
+    with namespaced metadata name `"mcp.demo_tool"`. When no MCP is configured at all and
+    operator fallback is off, `/tools?refresh=true` returns `{}` (empty `data` & `tools_by_namespace`).
+    """
+    # 1. Empty config + operator fallback off -> no fabricated tool namespaces.
+    empty_srv = server_factory(
+        env={
+            "AGENT_MEMORY_MCP_STDIO": "",
+            "AGENT_MEMORY_MCP_SERVERS": "",
+            "AGENT_WORKSPACE_MCP_USE_OPERATOR_FALLBACK": "0",
+        }
+    )
+    ec = empty_srv.client(token=empty_srv.admin_token(), workspace_id="ws_default")
+    er = ec.get("/portal/v1/tools?refresh=true")
+    assert er.status == 200, er.text
+    eb = er.json()
+    assert eb["status"] == "success"
+    assert eb["data"] == {}, eb
+    assert eb["tools_by_namespace"] == {}
+    assert eb["discovery"]["cached"] is True
+
+    # 2. Tiny newline JSON-RPC stdio MCP server script.
+    script = tmp_path / "mock_mcp_stdio.py"
+    script.write_text(
+        """
+import json, sys
+
+def reply(rid, result):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    if line.lower().startswith("content-length:"):
+        continue
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        reply(rid, {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "tiny-stdio", "version": "1.0"}})
+    elif method == "tools/list":
+        reply(rid, {"tools": [{"name": "demo_tool", "description": "demo",
+                               "inputSchema": {"type": "object", "properties": {}}}]})
+    elif method == "tools/call":
+        reply(rid, {"content": [{"type": "text", "text": "ok"}], "isError": False})
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    stdio_env = json.dumps({"command": sys.executable, "args": [str(script)]})
+    stdio_srv = server_factory(
+        env={
+            "AGENT_MEMORY_MCP_STDIO": stdio_env,
+            "AGENT_MEMORY_MCP_SERVERS": "",
+            "AGENT_WORKSPACE_MCP_USE_OPERATOR_FALLBACK": "1",
+        }
+    )
+    sc = stdio_srv.client(token=stdio_srv.admin_token(), workspace_id="ws_default")
+    res = sc.get("/portal/v1/tools?refresh=true")
+    assert res.status == 200, res.text
+    body = res.json()
+    assert body["status"] == "success"
+    assert body["data"] == body["tools_by_namespace"]
+    assert "mcp" in body["data"], body
+    names = [t.get("name", "") for t in body["data"]["mcp"]]
+    assert "mcp.demo_tool" in names, f"expected mcp.demo_tool in {names} (full={body})"
+    for gw_tool in ("memory_read", "memory_write", "memory_search", "mcp.memory_read", "mcp.memory_write"):
+        assert gw_tool not in names
 
 
 def test_tools_status_env_redaction(server_factory) -> None:

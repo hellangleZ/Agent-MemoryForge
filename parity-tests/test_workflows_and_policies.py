@@ -1,20 +1,26 @@
-"""Black-box HTTP parity for tests/integration/test_workflows.py workflows.
+"""Parity for tests/integration/test_workflows.py workflows.
 
-Original test_workflows.py asserted Python helper internals (RedisHelper serialization,
-MemoryPolicy.from_config overrides/defaults/stm_ttl alias, logger file writes). Over
-black-box HTTP, those contracts map to:
-  1) Nested JSON metadata fidelity through write -> get/read roundtrip (no loss).
-  2) Context/memory policy parameter overrides vs defaults on /v1/memory/context and chat.
-  3) Server structured logging emits events without leaking credentials.
+Restores the Python-original helper assertions (RedisHelper serialization and
+MemoryPolicy.from_config `stm_ttl` alias vs `stm_ttl_s` non-alias) by executing the original
+Python helper classes in an isolated subprocess with `REPO_ROOT` on `sys.path` (so they pass on
+the Python source contract independent of the Rust server under test), and maps the workflows
+to black-box HTTP against the Rust server:
+  1) Nested JSON metadata fidelity through write -> get/search roundtrip (no loss).
+  2) Context/memory policy parameter overrides vs defaults on /v1/memory/context, including
+     `stm_last_k=0` skipping STM (`test_memory_manager_context_builder.py:88-95`) and
+     `include_preferences=False` opt-out (L207+).
+  3) Server structured logging emits events without leaking credentials or raw tokens.
 """
 
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 
 import pytest
 
-from _helpers import assert_detail_error
+from _helpers import REPO_ROOT, assert_detail_error
 
 pytestmark = [pytest.mark.parity, pytest.mark.hermetic]
 
@@ -58,6 +64,43 @@ def test_nested_json_metadata_roundtrips_losslessly_over_http(server) -> None:
     s = c.post("/v1/memory/search", json_body={"query": "Nested payload roundtrip", "top_k": 5})
     hits = s.json()["data"]["hits"]
     assert hits and any(h["metadata"].get("dict", {}).get("deep") == {"arr": [{"k": "v"}]} for h in hits)
+
+
+def test_python_original_policy_stm_ttl_alias_and_redis_helper_roundtrip() -> None:
+    """Restores original assertions from tests/integration/test_workflows.py:12-37:
+    - RedisHelper.deserialize(RedisHelper.serialize(data)) == data
+    - MemoryPolicy.from_config({"stm_max_summaries": 7, "wm_max_size": 99}) applies overrides & defaults
+    - MemoryPolicy.from_config({"stm_ttl": 60}).stm_ttl_s == 60, whereas `stm_ttl_s` key is IGNORED.
+    Runs against the Python source under REPO_ROOT (not Rust) so this contract is never inverted.
+    """
+    code = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from utils.redis_helper import RedisHelper
+from agent_memory_framework.memory_runtime.policies import MemoryPolicy
+
+data = {"string": "test", "number": 42, "list": [1, 2, 3], "dict": {"nested": "value"}}
+assert RedisHelper.deserialize(RedisHelper.serialize(data)) == data
+
+policy = MemoryPolicy.from_config({"stm_max_summaries": 7, "wm_max_size": 99})
+assert policy.stm_max_summaries == 7
+assert policy.wm_max_size == 99
+assert policy.stm_ttl_s == MemoryPolicy.stm_ttl_s
+assert policy.semantic_top_k == MemoryPolicy.semantic_top_k
+
+assert MemoryPolicy.from_config({"stm_ttl": 60}).stm_ttl_s == 60
+assert MemoryPolicy.from_config({"stm_ttl_s": 60}).stm_ttl_s != 60
+print(json.dumps({"ok": True}))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(REPO_ROOT)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert json.loads(proc.stdout.strip()) == {"ok": True}
 
 
 def test_context_policy_parameters_honor_overrides_and_defaults(server) -> None:
@@ -117,6 +160,23 @@ def test_context_policy_parameters_honor_overrides_and_defaults(server) -> None:
     )
     assert r_zero.status == 200
     assert len(r_zero.json()["data"]["content"]) <= 100
+
+    # Original test_memory_manager_context_builder.py:92,203,316-318: last_k=0 skips STM retrieval.
+    r_stm0 = c.post(
+        "/v1/memory/context",
+        json_body={
+            "query": "STM summary",
+            "user_id": "policyuser",
+            "conversation_id": "conv_policy_ctx",
+            "stm_last_k": 0,
+            "include_preferences": False,
+            "include_semantic": False,
+            "include_graph": False,
+            "include_wm": False,
+        },
+    )
+    assert r_stm0.status == 200, r_stm0.text
+    assert "STM summary round" not in r_stm0.json()["data"]["content"]
 
     ctx_bad_type = c.post(
         "/v1/memory/context",
