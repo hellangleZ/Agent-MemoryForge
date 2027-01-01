@@ -108,15 +108,14 @@ pub async fn authenticate_principal_with_headers(
     // client JWT `role` claim is never trusted to elevate privileges. Unknown subs
     // only get admin on exact "admin" tenant if not found in DB (legacy compat),
     // never on arbitrary `admin_*` prefixes.
-    let db_role = auth_store
-        .get_user(&p.sub)
-        .await
-        .ok()
-        .flatten()
-        .map(|u| {
-            let r = u.role.trim().to_ascii_lowercase();
-            if r == "admin" { "admin".to_string() } else { "user".to_string() }
-        });
+    let db_role = auth_store.get_user(&p.sub).await.ok().flatten().map(|u| {
+        let r = u.role.trim().to_ascii_lowercase();
+        if r == "admin" {
+            "admin".to_string()
+        } else {
+            "user".to_string()
+        }
+    });
     let resolved = db_role.unwrap_or_else(|| {
         if p.tenant_id == "admin" {
             "admin".to_string()
@@ -141,17 +140,6 @@ fn resolve_global_role(_config: &ApiConfig, tenant_id: &str, claim_role: Option<
     "user".into()
 }
 
-fn resolve_actor_role(
-    config: &ApiConfig,
-    tenant_id: &str,
-    _ws: &str,
-    _sub: &str,
-    claim_role: Option<&str>,
-) -> String {
-    // Memory RBAC actor_role matches gateway global role (`_role_for_me`), NOT workspace member_role.
-    resolve_global_role(config, tenant_id, claim_role)
-}
-
 pub fn member_role_in_config(cfg: &Value, tenant_id: &str, ws: &str, sub: &str) -> Option<String> {
     let empty = Value::Null;
     let ws_members = cfg
@@ -174,24 +162,20 @@ pub fn member_role_in_config(cfg: &Value, tenant_id: &str, ws: &str, sub: &str) 
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if candidate == sub {
-                return m
+                // Python `_workspace_member_role`: `str(member.get("role") or "member")`.
+                let role = m
                     .get("role")
                     .and_then(|v| v.as_str())
-                    .map(|r| r.to_lowercase());
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or("member")
+                    .to_lowercase();
+                return Some(role);
             }
         }
     }
     // Tenant-level legacy list lookup like Python fallback for ws_default
     None
-}
-
-pub fn workspace_owner(cfg: &Value, tenant_id: &str, ws: &str) -> Option<String> {
-    cfg.get("workspaces")
-        .and_then(|w| w.get(tenant_id))
-        .and_then(|w| w.get(ws))
-        .and_then(|w| w.get("owner"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
 }
 
 pub fn read_portal_config(config: &ApiConfig) -> Value {
@@ -220,11 +204,7 @@ pub fn assert_workspace_access(
         return Ok("admin".into());
     }
     let cfg = read_portal_config(config);
-    let member_role = member_role_in_config(&cfg, &p.tenant_id, &ws, &p.sub).or_else(|| {
-        workspace_owner(&cfg, &p.tenant_id, &ws)
-            .filter(|o| o == &p.sub)
-            .map(|_| "owner".to_string())
-    });
+    let member_role = member_role_in_config(&cfg, &p.tenant_id, &ws, &p.sub);
 
     let is_default = ws == "ws_default";
     if is_default && !is_write {
