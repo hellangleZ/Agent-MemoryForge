@@ -542,10 +542,32 @@ async fn context_budget_prioritizes_stable_sections_dedups_and_reports_state() {
     req.max_chars = 400;
     req.query = "STABLE_FACT_ALPHA".into();
     let ctx = build_context_for(&backend, req).await.unwrap();
-    assert!(ctx.content.chars().count() <= 400);
+    // Python MemoryClient.build_context with max_chars=400 on this fixture has no
+    // system_prompt and no stm_summary (STM read -> [{}] -> no STM section), so it
+    // formats to 333 chars and does not truncate at all (verified with Python
+    // create_app TestClient + MemoryClient.build_context).
+    assert_eq!(
+        ctx.content.chars().count(),
+        333,
+        "canonical section text should fit within 400 without truncation: {}",
+        ctx.content
+    );
+    assert!(!ctx.content.ends_with("\n..."));
     assert!(ctx.content.contains("## User Preferences"));
     assert!(ctx.content.contains("## Relevant Semantic Facts"));
+    assert!(ctx.content.contains("STABLE_FACT_ALPHA"));
+    assert!(!ctx.content.contains("## Recent Conversation Memory"));
     assert!(!ctx.content.contains("VOLATILE_STM_BETA"));
+
+    // Python `max_chars` truncation is `content[:max_chars].rstrip() + "\n..."`.
+    let mut trunc_req = ctx_req();
+    trunc_req.max_chars = 310;
+    trunc_req.query = "STABLE_FACT_ALPHA".into();
+    let trunc_ctx = build_context_for(&backend, trunc_req).await.unwrap();
+    assert!(trunc_ctx.content.chars().count() <= 314);
+    assert!(trunc_ctx.content.ends_with("\n..."));
+    assert!(trunc_ctx.content.contains("## User Preferences"));
+    assert!(!trunc_ctx.content.contains("STABLE_FACT_ALPHA"));
 
     let mut empty_req = ctx_req();
     empty_req.query = "no_such_memory".into();
@@ -557,7 +579,8 @@ async fn context_budget_prioritizes_stable_sections_dedups_and_reports_state() {
     assert_eq!(empty.state, "empty");
     assert!(!empty.prefix_stable);
 
-    // Dedup and stable source IDs when include_sources=true.
+    // Python _format_hits_context does not dedup identical snippets across hits
+    // and formats sources as ` (path:line)`.
     let app = Router::new().route(
         "/v1/memory/retrieve",
         post(|| async {
@@ -592,10 +615,11 @@ async fn context_budget_prioritizes_stable_sections_dedups_and_reports_state() {
     let with_sources = build_context_for(byrag.as_ref(), src_req).await.unwrap();
     assert_eq!(
         with_sources.content.matches("duplicate fact").count(),
-        1,
-        "duplicate entries must be deduplicated"
+        2,
+        "Python does not dedup identical snippets across hits"
     );
-    assert!(with_sources.content.contains("am:entry:e1"));
+    assert!(with_sources.content.contains("(memory/a.md:1)"));
+    assert!(!with_sources.content.contains("am:entry:"));
     assert!(!with_sources.prefix_stable);
 }
 

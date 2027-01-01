@@ -943,7 +943,16 @@ async fn build_context_formats_sections_and_bounds_chars() {
     assert!(content.contains("## User Preferences\n- theme: dark"));
     assert!(content.contains("## Recent Conversation Memory"));
     assert!(content.contains("## Relevant Semantic Facts"));
-    assert!(content.contains("## Relation Triple Memory"));
+    assert!(content.contains("## Knowledge Graph"));
+    assert!(
+        content.find("## User Preferences").unwrap()
+            < content.find("## Recent Conversation Memory").unwrap()
+            && content.find("## Recent Conversation Memory").unwrap()
+                < content.find("## Relevant Semantic Facts").unwrap()
+            && content.find("## Relevant Semantic Facts").unwrap()
+                < content.find("## Knowledge Graph").unwrap(),
+        "Python canonical section order prefs -> stm -> semantic -> graph: {content}"
+    );
     assert!(content.contains("架构重构 -[使用]-> Rust"));
 
     let small = build_context_for(
