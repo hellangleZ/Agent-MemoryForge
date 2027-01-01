@@ -322,6 +322,7 @@ name = "amf-portal"
 version = "0.1.0"
 dependencies = [
  "amf-contract",
+ "amf-memory-core",
  "amf-store",
  "axum",
  "base64 0.22.1",

@@ -1204,7 +1204,53 @@ the Gateway memory API plus the official Python SDK.
   - Responses are normalized for cross-profile compatibility: `stats` includes `stm`/`wm`/`ltm`/`knowledge_graph`, `delete` returns boolean `deleted` (plus `deleted_count`), `retrieve` reports `backend_calls: 1` for the single batch HTTP call, and upstream `message` error envelopes surface as readable `detail` strings. Private `read` by `key` with no match returns `null` (unkeyed returns `{}`).
   - Current `byrag-mem` (`validate_path_part`) rejects `.` in `actor_user_id` / `tenant_id` / `workspace_id` (e.g. email IDs) with `422 Invalid actor_user_id`; AMF surfaces this cleanly (`422`) rather than silently dropping data.
 
-### Opt-in BY_RAG document-RAG fanout (off by default)
+### BY_RAG Integration: Memory Backend, Document Fanout & Enterprise Account Sync
+
+AMF integrates with BY_RAG in three opt-in layers (each disabled by default, so default `simple` deployments are 100% unchanged):
+
+1. **Memory backend (`profile=byrag`)**: delegates memory storage/recall to BY_RAG's `byrag-mem` (`AGENT_MEMORY_BYRAG_BASE_URL` + `AGENT_MEMORY_BYRAG_SERVICE_KEY`), keeping `tenant_id`/`workspace_id`/`actor_user_id` isolation end-to-end.
+2. **Document-RAG fanout (`AGENT_MEMORY_BYRAG_DOCS_*`)**: optionally fuses `byrag-rag` document evidence (`/api/retrieve` only — **never** `/api/query`, zero LLM calls) into `/v1/memory/context` and `/v1/memory/retrieve` under a separate `data.documents` field.
+3. **Enterprise account sync bridge (`AGENT_MEMORY_BYRAG_USER_SYNC_*`)**: propagates AMF admin user disable/enable (`is_active: false/true`) and bulk user sync to `byrag-rag` `/api/tenant/sync/users`, so offboarded users are also blocked from BY_RAG projected access (provided the bridge ran successfully).
+
+```
+Enterprise users / IAM scripts
+        │  (JWT Bearer or x-agent-memory-service-key)
+        ▼
+┌─────────────────── AMF gateway (amf serve) ───────────────────┐
+│  Auth + tenant/user scoping + user active-status enforcement  │
+│  /portal/v1/admin/users/{disable,enable} · /byrag/sync-users  │
+└──────────┬───────────────────────────┬────────────────────────┘
+           │ /v1/memory/*              │ opt-in:
+           │ (service key +            │ X-Byrag-Tenant-Key + X-Tenant-Id
+           │  actor_user_id/role)      │ + X-Workspace-Id + X-Actor-User-Id
+           ▼                           ▼
+   ┌──────────────┐          ┌──────────────────────────────┐
+   │  byrag-mem   │          │           byrag-rag          │
+   │ (memory API) │          │ /api/retrieve (docs fanout)  │
+   └──────────────┘          │ /api/tenant/sync/users (sync)│
+                             └──────────────────────────────┘
+```
+
+- Full configuration reference: `docs/CONFIG_REFERENCE.md` ("BY_RAG integration")
+- HTTP request/response schemas: `docs/API_REFERENCE.md` ("BY_RAG document fanout & account sync")
+- Compose/env setup & BY_RAG corpus binding: `docs/FULL_STACK_DEPLOYMENT.md` and `docs/DEPLOYMENT_DOCKER.md`
+- Prefer an MCP-native integration instead? Use BY_RAG's `byrag-mcp` `context_pack` MCP tool, which fuses `byrag-mem` + `byrag-rag` in BY_RAG itself.
+
+#### Quick-start env table (all opt-in, off by default)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED` | `false` | Enable doc fanout into `/context` and `/retrieve` |
+| `AGENT_MEMORY_BYRAG_DOCS_URL` | unset | `byrag-rag` base URL (not `byrag-mem`) |
+| `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` | unset | Shared key (`X-Byrag-Tenant-Key`) — matches `byrag-rag` `BYRAG_TENANT_PROJECTION_KEY` or a per-tenant key |
+| `AGENT_MEMORY_BYRAG_DOCS_TIMEOUT_MS` | `2000` | Doc fanout timeout (clamped 100–15000 ms) |
+| `AGENT_MEMORY_BYRAG_DOCS_TOP_K` | `5` | Doc fanout `top_k` (1–20) |
+| `AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED` | `false` | Enable user status push to BY_RAG `/api/tenant/sync/users` |
+| `AGENT_MEMORY_BYRAG_RAG_URL` | falls back to `AGENT_MEMORY_BYRAG_DOCS_URL` | `byrag-rag` base URL for account sync |
+| `AGENT_MEMORY_BYRAG_USER_SYNC_TIMEOUT_MS` | `2000` | Per-batch sync timeout (clamped 100–15000 ms) |
+
+Admin bridge endpoints: `POST /portal/v1/admin/users/disable`, `POST /portal/v1/admin/users/enable`, and `POST /portal/v1/admin/byrag/sync-users` (admin JWT or `x-agent-memory-service-key`).
+
 
 AMF can optionally fuse document evidence from `byrag-rag` `/api/retrieve` (retrieval only — **never** `/api/query`, zero LLM calls) into `/v1/memory/context` and `/v1/memory/retrieve` responses under a separate `data.documents` field, leaving all existing memory fields unchanged:
 

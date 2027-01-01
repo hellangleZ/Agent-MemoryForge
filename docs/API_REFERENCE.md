@@ -400,3 +400,142 @@ through the SDK, runs a deterministic LangChain `RunnableLambda` in the customer
 LLM slot, writes back STM, and reports end-to-end and concurrent recall latency.
 Replace the deterministic Runnable with a real LangChain chat model in customer
 code.
+
+---
+
+## BY_RAG document fanout & enterprise account sync (Rust gateway)
+
+### `data.documents` on `/v1/memory/context` and `/v1/memory/retrieve`
+
+When `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED=true` and `AGENT_MEMORY_BYRAG_DOCS_URL` + `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` are configured, AMF also calls `byrag-rag` `POST /api/retrieve` (retrieval only — **never** `/api/query`, zero LLM calls) and adds an optional **`data.documents`** object to the normal response:
+
+```json
+{
+  "status": "success",
+  "data": {
+    "content": "## Memory Use Rules\n...",
+    "messages": [{"role": "system", "content": "..."}],
+    "backend_calls": 1,
+    "documents": {
+      "enabled": true,
+      "ok": true,
+      "source": "byrag-rag",
+      "degraded": false,
+      "count": 1,
+      "items": [
+        {
+          "text": "Passage text from document",
+          "content": "Passage text from document",
+          "source": "handbook.pdf",
+          "score": 0.95,
+          "id": "chunk-id"
+        }
+      ],
+      "source_documents": [],
+      "graph_context": null,
+      "reason": null,
+      "warnings": []
+    }
+  }
+}
+```
+
+- **Memory fields are never altered by fanout**: `data.content`, `data.messages`, `data.results` and `data.backend_calls` are identical to fanout-disabled responses.
+- **Identity headers**: for JWT callers `X-Tenant-Id`, `X-Workspace-Id` and `X-Actor-User-Id` are taken strictly from the authenticated principal (`tenant_id` claim, validated workspace, `sub`), so a caller cannot retrieve another user's/tenant's documents via body fields.
+- **Degradation rules**: if `byrag-rag` is unreachable, times out, returns non-2xx (including `400` when the tenant has not built a document corpus yet, `401` bad projection key, `403` tenant mismatch/disabled user, or `500`), the memory request still returns **200 OK** with its normal memory fields intact and:
+  ```json
+  "documents": {
+    "enabled": true, "ok": false, "source": "byrag-rag", "degraded": true,
+    "count": 0, "items": [], "source_documents": [], "graph_context": null,
+    "reason": "http_400 | http_401 | http_403 | http_500 | timeout | unreachable",
+    "warnings": ["byrag_docs_unavailable:<reason>"]
+  }
+  ```
+  AMF never falls back to another tenant's `tenant_id` on `403`.
+
+### Integrator notes on `/v1/memory/*` request contracts
+
+- `/v1/memory/write` HTTP layer requires explicit **`scope`** (string label, e.g. `"project"`, `"user"`, `"conversation"`) alongside `tenant_id`, `workspace_id`, `tier`, `content` on service-key writes (JWT gateway writes default `scope` to `"project"`).
+- Private preference lanes in `/v1/memory/context` and `/v1/memory/retrieve` require a resolved owner `user_id` (automatically defaulted to `sub` for JWT callers). For service-key callers, pass `user_id` (or `actor_user_id` for non-privileged roles) in body/queries; omitting it skips private lanes or returns `403` on direct `read`. STM lanes require `conversation_id`, WM requires `task_id`. Empty private sections without `user_id`/`conversation_id` are by design (least-privilege scoping).
+
+### Admin user activation & BY_RAG account sync endpoints
+
+Auth for all four endpoints below: **either** an admin JWT (`Authorization: Bearer <admin JWT>`) **or** `x-agent-memory-service-key: <MEMORY_SERVICE_API_KEY>` (platform service scripts). Non-admin JWT callers receive **403**. Tenant admins (`role=admin` whose tenant is not in `PLATFORM_ADMIN_TENANTS` / `admin`) are restricted to their own `tenant_id` — passing a different `tenant_id` returns **403 `tenant scope denied`**. Service-key / platform-admin callers omitting `tenant_id` on `disable`/`enable` receive **400** (`tenant_id is required...`).
+
+#### `POST /portal/v1/admin/users/disable`
+
+Body:
+```json
+{
+  "username": "alice",
+  "tenant_id": "tenant_acme",
+  "workspace_id": "ws_optional",
+  "strict_byrag_sync": false
+}
+```
+
+Behavior:
+1. If `strict_byrag_sync=true` and the BY_RAG user sync bridge is enabled: pushes `is_active: false` to BY_RAG **first**. If BY_RAG fails/times out, returns **502** with `"detail": "strict_byrag_sync requested and BY_RAG sync failed; local state unchanged"` and leaves AMF user **active**.
+2. Otherwise (default): sets local `portal_user_status.is_active = 0`, revokes all refresh tokens and families for that user immediately. The user's existing unexpired access JWT now returns **401** on `/v1/memory/*` and `/portal/v1/me`; login and `/portal/v1/token/refresh` return **401**.
+3. If the BY_RAG bridge is enabled and not strict-aborted above, pushes `is_active: false` for `external_user_id = username` to `POST {AGENT_MEMORY_BYRAG_RAG_URL}/api/tenant/sync/users` with header `X-Byrag-Tenant-Key` (chunk ≤500 per call; single user here).
+
+Response `200`:
+```json
+{
+  "status": "success",
+  "username": "alice",
+  "tenant_id": "tenant_acme",
+  "is_active": false,
+  "byrag_sync": {
+    "attempted": true,
+    "ok": false,
+    "detail": "BY_RAG sync timeout",
+    "internal_tenant_id": null
+  }
+}
+```
+`byrag_sync` semantics:
+- Bridge disabled: `"attempted": false, "ok": false, "detail": "bridge disabled ..."` — local disable still succeeded.
+- Bridge enabled & push succeeded: `"attempted": true, "ok": true, "internal_tenant_id": "<projected tenant>"`.
+- Bridge enabled but push timed out/failed: `"attempted": true, "ok": false, "detail": "BY_RAG sync timeout | BY_RAG sync HTTP <code>"` — local disable still succeeded (never fakes `ok: true`). `detail` never contains secrets or response bodies.
+
+Errors: `400` missing `username`/`tenant_id`, `401` missing/invalid auth, `403` non-admin or cross-tenant scope, `404` user not found in tenant, `422` invalid JSON, `502` `strict_byrag_sync=true` failure.
+
+#### `POST /portal/v1/admin/users/enable`
+
+Same body and auth as `disable`. Sets local `is_active = 1` (new JWTs can be issued by login; previously revoked refresh tokens are not un-revoked) and, when bridge enabled, pushes `is_active: true` to BY_RAG. Returns the same JSON shape with `"is_active": true` and `byrag_sync` object.
+
+#### `GET /portal/v1/admin/users` (and `GET /portal/v1/admin/users/status`)
+
+Returns `{"users": [...], "total": N}` (never includes `password_hash`). Each user item now additionally includes:
+- `username` (same as `id` — AMF's JWT `sub` and BY_RAG `external_user_id`);
+- `is_active` (boolean local status from `portal_user_status`);
+- `byrag_sync_enabled` (boolean — whether the BY_RAG user sync bridge is currently configured and active).
+
+`GET /portal/v1/admin/users/status` also accepts the `x-agent-memory-service-key` header directly (service-key callers see all tenants or may filter by `?tenant_id=` for scoped automation scripts; JWT callers get the standard tenant-scoped view).
+
+#### `POST /portal/v1/admin/byrag/sync-users` (one-click bulk sync)
+
+Body:
+```json
+{"tenant_id": "tenant_acme", "workspace_id": "ws_optional"}
+```
+(`tenant_id` optional for tenant admin — defaults to caller's own tenant and mismatched values return 403; required or defaulted to `"admin"` for platform callers. `workspace_id` optional, forwarded in sync body when set.)
+
+- If the bridge is not configured (`AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED` not true, or missing URL/key), returns **400** with `{"ok": false, "detail": "...set AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED=true, AGENT_MEMORY_BYRAG_RAG_URL..."}` (never fake success).
+- Reads all users in `tenant_id` from `portal_users`, joins `is_active` from `portal_user_status` (default `true`), maps role `admin` → `"admin"`, all other roles → `"member"`, `external_user_id` = **`username`** (exactly AMF JWT `sub`).
+- Chunks into batches of **≤500** and POSTs sequentially to `{AGENT_MEMORY_BYRAG_RAG_URL}/api/tenant/sync/users` (or falls back to `AGENT_MEMORY_BYRAG_DOCS_URL`).
+
+Response (HTTP 200 even on partial failure so per-batch results remain visible):
+```json
+{
+  "tenant_id": "tenant_acme",
+  "users_total": 3,
+  "batches": 1,
+  "synced_batches": 1,
+  "ok": true,
+  "byrag": {"internal_tenant_id": "proj_...", "created": 3, "updated": 0, "activated": 3, "deactivated": 0},
+  "errors": []
+}
+```
+If any batch fails, `ok` is `false`, `synced_batches` reflects successful batches and `errors` contains non-sensitive strings like `"batch 2: BY_RAG sync HTTP 500"` (projection key is never leaked). Retrying is idempotent.

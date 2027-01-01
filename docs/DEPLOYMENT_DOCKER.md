@@ -175,3 +175,13 @@ If you do, remove the `redis`/`neo4j` services from the compose file and set:
 
 - `REDIS_HOST`, `REDIS_PORT`
 - `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`
+
+---
+
+## BY_RAG Integration Env Passthrough (Rust compose)
+
+`docker-compose.rust.yml` (shared `x-amf-common-env`) and `docker-compose.rust.prod.yml` (`memory` and `gateway` services) pass through all `AGENT_MEMORY_BYRAG_*` backend, document-fanout and user-sync variables with **off-by-default** values (`AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED=false`, `AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED=false`, empty `DOCS_URL`/`RAG_URL`/`PROJECTION_KEY`).
+
+> Note: legacy `docker-compose.yml` and `docker-compose.prod.yml` run the Python services (`command: ["python", ...]`) and intentionally do **not** receive the Rust-only `AGENT_MEMORY_BYRAG_DOCS_*` / `USER_SYNC_*` passthroughs. Use `docker-compose.rust.yml` or `docker-compose.rust.prod.yml` (with `Dockerfile.rust`) for the Rust AMF binary.
+
+See `docs/FULL_STACK_DEPLOYMENT.md` ("Integrating with BY_RAG") and `docs/CONFIG_REFERENCE.md` for full configuration, identity mapping and BY_RAG corpus binding details.
