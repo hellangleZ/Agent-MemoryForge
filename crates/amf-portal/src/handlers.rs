@@ -16,7 +16,7 @@ use std::{
 use crate::{
     mcp::{
         build_workspace_mcp_specs, discover_tools_grouped_for_workspace, tool_status_list,
-        workspace_mcp_cache_key, PortalHttpError,
+        workspace_mcp_cache_key, PortalHttpError, APPLIED_MCP_NS_REGISTRY,
     },
     monitoring::{
         admin_usage, list_admin_quotas, monitoring_audit, monitoring_audit_export,
@@ -198,6 +198,71 @@ fn pydantic_bool(v: &Value) -> Option<bool> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Python Pydantic `Optional[int]` lax-mode validation/coercion for `limit` and `top_k`.
+fn coerce_optional_int_field(obj: &Map<String, Value>, field: &str, errors: &mut Vec<Value>) -> Option<i64> {
+    let v = obj.get(field)?;
+    if v.is_null() {
+        return None;
+    }
+    match v {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(i)
+            } else if let Some(f) = n.as_f64() {
+                if f.fract() == 0.0 && f.is_finite() {
+                    Some(f as i64)
+                } else {
+                    errors.push(perr(
+                        "int_from_float",
+                        loc_body(field),
+                        "Input should be a valid integer, got a number with a fractional part",
+                        v,
+                    ));
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if let Ok(i) = t.parse::<i64>() {
+                Some(i)
+            } else if let Ok(f) = t.parse::<f64>() {
+                if f.fract() == 0.0 && f.is_finite() {
+                    Some(f as i64)
+                } else {
+                    errors.push(perr(
+                        "int_from_float",
+                        loc_body(field),
+                        "Input should be a valid integer, got a number with a fractional part",
+                        v,
+                    ));
+                    None
+                }
+            } else {
+                errors.push(perr(
+                    "int_parsing",
+                    loc_body(field),
+                    "Input should be a valid integer, unable to parse string as an integer",
+                    v,
+                ));
+                None
+            }
+        }
+        Value::Bool(b) => Some(if *b { 1 } else { 0 }),
+        other => {
+            errors.push(perr(
+                "int_type",
+                loc_body(field),
+                "Input should be a valid integer",
+                other,
+            ));
+            None
+        }
     }
 }
 
@@ -605,7 +670,26 @@ pub async fn token_refresh(
         Ok(r) => r,
         Err(e) => return unauth(&e.to_string()),
     };
-    match issue_token_pair(&state, &rec.username, &rec.tenant_id, &rec.family_id).await {
+    // Re-check the live user record so stale refresh tokens cannot mint JWTs for a
+    // deleted user or a tenant the user has since moved out of.
+    let current_user = match state.auth.get_user(&rec.username).await {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            let _ = state.auth.revoke_refresh_family(&rec.family_id).await;
+            let _ = state
+                .auth
+                .revoke_refresh_tokens_for_user(&rec.username)
+                .await;
+            return unauth("user no longer exists");
+        }
+        Err(_) => {
+            let _ = state.auth.revoke_refresh_family(&rec.family_id).await;
+            return unauth("user lookup failed");
+        }
+    };
+    match issue_token_pair(&state, &current_user.username, &current_user.tenant_id, &rec.family_id)
+        .await
+    {
         Ok(tokens) => {
             let cookies = cookie_headers(
                 &tokens.access_token,
@@ -751,15 +835,38 @@ type ToolCacheMap = BTreeMap<String, (Value, Option<String>, f64)>;
 static TOOLS_DISCOVERY_CACHE: std::sync::LazyLock<parking_lot::Mutex<ToolCacheMap>> =
     std::sync::LazyLock::new(|| parking_lot::Mutex::new(BTreeMap::new()));
 
-static APPLIED_MCP_NAMESPACES: std::sync::LazyLock<
-    parking_lot::Mutex<BTreeMap<String, Vec<String>>>,
-> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(BTreeMap::new()));
-
 fn tools_cache_ttl_s() -> f64 {
-    std::env::var("PORTAL_TOOLS_DISCOVERY_CACHE_TTL_S")
-        .ok()
-        .and_then(|s| s.parse::<f64>().ok())
+    ["AGENT_MCP_TOOL_DISCOVERY_CACHE_TTL_S", "PORTAL_TOOLS_DISCOVERY_CACHE_TTL_S"]
+        .into_iter()
+        .find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+        })
         .unwrap_or(300.0)
+}
+
+/// Python `datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()`.
+fn iso_py(ts_s: f64) -> String {
+    if !ts_s.is_finite() {
+        return String::new();
+    }
+    let micros = (ts_s * 1_000_000.0).round() as i64;
+    let secs = micros.div_euclid(1_000_000);
+    let sub = micros.rem_euclid(1_000_000);
+    chrono::DateTime::from_timestamp(secs, (sub * 1_000) as u32)
+        .map(|dt| {
+            dt.to_rfc3339_opts(
+                if sub == 0 {
+                    chrono::SecondsFormat::Secs
+                } else {
+                    chrono::SecondsFormat::Micros
+                },
+                false,
+            )
+        })
+        .unwrap_or_default()
 }
 
 fn tools_cache_entry(cache_key: &str) -> Option<(Value, Option<String>, Option<String>, bool)> {
@@ -771,7 +878,7 @@ fn tools_cache_entry(cache_key: &str) -> Option<(Value, Option<String>, Option<S
     Some((
         payload,
         warning,
-        Some(amf_store::iso_from_ts(cached_at_s)),
+        Some(iso_py(cached_at_s)),
         stale,
     ))
 }
@@ -837,8 +944,16 @@ pub async fn list_tools(
     }
 
     let cfg = state.config.load().await.unwrap_or_else(|_| json!({}));
-    let (grouped, warn_detail) =
-        discover_tools_grouped_for_workspace(&cfg, &id.tenant_id, &ws, state.is_production).await;
+    let applied_cfg = state.applied_mcp.get(&id.tenant_id, &ws);
+    let (grouped, warn_detail) = discover_tools_grouped_for_workspace(
+        applied_cfg.as_ref(),
+        &cfg,
+        &id.tenant_id,
+        &ws,
+        state.is_production,
+        state.applied_mcp.as_ref(),
+    )
+    .await;
     let payload = serde_json::to_value(grouped).unwrap_or_else(|_| json!({}));
     let warning = warn_detail.map(|d| format!("Tool discovery unavailable: {d}"));
     {
@@ -907,18 +1022,25 @@ pub async fn tools_status(
         .cloned()
         .unwrap_or_else(|| json!({}));
     let workspace_saved = has_workspace_mcp_connection(&saved_mcp);
-    let secrets_status = secret_names_map(&cfg, &id.tenant_id, &ws);
+    let secrets_status = secret_names_map(&cfg, &id.tenant_id, &ws, state.is_production);
     let secrets_any = secrets_status
         .as_object()
         .map(|m| !m.is_empty())
         .unwrap_or(false);
     let cache_key = workspace_mcp_cache_key(&id.tenant_id, &ws);
-    let workspace_applied = APPLIED_MCP_NAMESPACES.lock().contains_key(&cache_key)
-        && !APPLIED_MCP_NAMESPACES
-            .lock()
-            .get(&cache_key)
-            .map(|v| v.is_empty())
-            .unwrap_or(true);
+    let ns_applied = APPLIED_MCP_NS_REGISTRY
+        .lock()
+        .get(&cache_key)
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let snap_applied = !ns_applied
+        && state
+            .applied_mcp
+            .get(&id.tenant_id, &ws)
+            .and_then(|snap| build_workspace_mcp_specs(&snap, &id.tenant_id, &ws, state.is_production).ok())
+            .map(|specs| !specs.is_empty())
+            .unwrap_or(false);
+    let workspace_applied = ns_applied || snap_applied;
     let cached = tools_cache_entry(&cache_key);
     let tools_payload = cached
         .as_ref()
@@ -1436,13 +1558,14 @@ pub async fn get_workspace_config(
         "workspace_id": ws,
         "system_prompt": workspace_prompt_for_tenant(&cfg, &id.tenant_id, &ws),
         "mcp": workspace_mcp_for_tenant(&cfg, &id.tenant_id, &ws),
-        "mcp_secrets": secret_names_map(&cfg, &id.tenant_id, &ws),
+        "mcp_secrets": secret_names_map(&cfg, &id.tenant_id, &ws, state.is_production),
     }}))
     .into_response()
 }
 
-fn secret_names_map(cfg: &Value, tenant: &str, ws: &str) -> Value {
+fn secret_names_map(cfg: &Value, tenant: &str, ws: &str, is_prod: bool) -> Value {
     let mut out: BTreeMap<String, Value> = BTreeMap::new();
+    let key = amf_store::secrets_key_from_env_pub(is_prod).ok();
     if let Some(raw) = cfg
         .get("tenant_workspace_mcp_secrets")
         .and_then(|v| v.get(tenant))
@@ -1453,23 +1576,17 @@ fn secret_names_map(cfg: &Value, tenant: &str, ws: &str) -> Value {
             if !valid_secret_name(name) {
                 continue;
             }
-            // Python `_workspace_mcp_secret_status_for_tenant` decrypts each secret and only reports
-            // non-empty decrypted values (`{name: bool(value)}`). Use configured tenant key from env.
-            let val_nonempty = match &val {
-                Value::String(s) => !s.is_empty(),
-                Value::Object(o) => {
-                    let alg_ok = o.get("alg").and_then(|v| v.as_str()) == Some("fernet-sha256");
-                    let ct_ok = o
-                        .get("ciphertext")
-                        .and_then(|v| v.as_str())
-                        .map(|s| !s.is_empty())
-                        .unwrap_or(false);
-                    alg_ok && ct_ok
-                }
-                _ => false,
+            // Python `_workspace_mcp_secrets_for_tenant` decrypts each secret and skips
+            // empty/failed decryptions; status is then `{name: bool(value)}`.
+            let decrypted = match (&key, val) {
+                (Some(k), Value::Object(_)) => amf_store::decrypt_secret_value(val, k),
+                (_, Value::String(s)) => s.clone(),
+                (_, Value::Number(n)) => n.to_string(),
+                (_, Value::Bool(b)) => b.to_string(),
+                _ => String::new(),
             };
-            if val_nonempty {
-                out.insert(name.clone(), Value::Bool(true));
+            if !decrypted.is_empty() {
+                out.insert(name.clone(), Value::Bool(!decrypted.is_empty()));
             }
         }
     }
@@ -1680,7 +1797,7 @@ pub async fn get_workspace_secrets(
         Err(r) => return r,
     };
     let cfg = state.config.load().await.unwrap_or_else(|_| json!({}));
-    let configured = secret_names_map(&cfg, &id.tenant_id, &ws);
+    let configured = secret_names_map(&cfg, &id.tenant_id, &ws, state.is_production);
     let mut names: Vec<String> = configured
         .as_object()
         .map(|m| m.keys().cloned().collect())
@@ -1740,10 +1857,13 @@ pub async fn set_workspace_secrets(
         .await;
     match res {
         Ok(cfg) => {
-            APPLIED_MCP_NAMESPACES
+            // Python `portal_set_workspace_secrets` pops `_workspace_mcp_clients()[cache_key]`,
+            // deactivating MCP clients until `/workspace/apply` is called again.
+            state.applied_mcp.remove(&id.tenant_id, &ws);
+            APPLIED_MCP_NS_REGISTRY
                 .lock()
                 .remove(&workspace_mcp_cache_key(&id.tenant_id, &ws));
-            let configured = secret_names_map(&cfg, &id.tenant_id, &ws);
+            let configured = secret_names_map(&cfg, &id.tenant_id, &ws, state.is_production);
             let mut names: Vec<String> = configured
                 .as_object()
                 .map(|m| m.keys().cloned().collect())
@@ -1893,7 +2013,8 @@ pub async fn apply_workspace_config(
     let mut namespaces: Vec<String> = specs.keys().cloned().collect();
     namespaces.sort();
     let cache_key = workspace_mcp_cache_key(&id.tenant_id, &ws);
-    APPLIED_MCP_NAMESPACES
+    state.applied_mcp.set(&id.tenant_id, &ws, cfg.clone());
+    APPLIED_MCP_NS_REGISTRY
         .lock()
         .insert(cache_key.clone(), namespaces.clone());
     TOOLS_DISCOVERY_CACHE.lock().remove(&cache_key);
@@ -2039,12 +2160,13 @@ async fn proxy_memory(
     let body_obj: Map<String, Value> = match &parsed_body {
         None => {
             if kind == "read" {
-                return validation_error_response(vec![err_missing(
-                    loc_body("tier"),
-                    &Value::Null,
-                )]);
+                return validation_error_response(vec![err_missing(vec![json!("body")], &Value::Null)]);
             }
             Map::new()
+        }
+        Some(Value::Null) if kind != "read" => Map::new(),
+        Some(Value::Null) => {
+            return validation_error_response(vec![err_missing(vec![json!("body")], &Value::Null)]);
         }
         Some(Value::Object(m)) => m.clone(),
         Some(v) => {
@@ -2059,23 +2181,39 @@ async fn proxy_memory(
     let mut errors = Vec::new();
     if kind == "read" {
         let _tier = check_string_field(&body_obj, "tier", true, 0, None, false, &mut errors);
-    }
-    for opt_str_field in ["conversation_id", "task_id", "user_id", "key", "query"] {
-        let _ = check_string_field(&body_obj, opt_str_field, false, 0, None, true, &mut errors);
+        for opt_str_field in ["conversation_id", "task_id", "user_id", "key", "query"] {
+            let _ = check_string_field(&body_obj, opt_str_field, false, 0, None, true, &mut errors);
+        }
+        for int_field in ["limit", "top_k"] {
+            let _ = coerce_optional_int_field(&body_obj, int_field, &mut errors);
+        }
+        if let Some(sc) = body_obj.get("scopes") {
+            if !sc.is_null() {
+                if let Some(arr) = sc.as_array() {
+                    for (idx, item) in arr.iter().enumerate() {
+                        if !item.is_string() {
+                            errors.push(perr(
+                                "string_type",
+                                vec![json!("body"), json!("scopes"), json!(idx)],
+                                "Input should be a valid string",
+                                item,
+                            ));
+                        }
+                    }
+                } else {
+                    errors.push(perr(
+                        "list_type",
+                        loc_body("scopes"),
+                        "Input should be a valid list",
+                        sc,
+                    ));
+                }
+            }
+        }
     }
     if let Some(mu) = body_obj.get("memory_url") {
         if !mu.is_null() && mu.as_str().is_none() {
             errors.push(err_string_type(loc_body("memory_url"), mu));
-        }
-    }
-    if let Some(sc) = body_obj.get("scopes") {
-        if !sc.is_null() && !sc.is_array() {
-            errors.push(perr(
-                "list_type",
-                loc_body("scopes"),
-                "Input should be a valid list",
-                sc,
-            ));
         }
     }
     if !errors.is_empty() {
@@ -2090,71 +2228,54 @@ async fn proxy_memory(
     // Build server-scoped upstream payload. Never forward client actor_user_id / actor_role.
     let mut payload = Map::new();
     if kind == "read" {
-        let tier = body_obj
+        let tier_raw = body_obj
             .get("tier")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let tier_lc = tier.trim().to_ascii_lowercase();
-        let mut user_id = body_obj
+        let tier_lc = tier_raw.trim().to_ascii_lowercase();
+        let mut user_id_val = body_obj
             .get("user_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
+            .filter(|v| v.is_string())
+            .cloned()
+            .unwrap_or(Value::Null);
         if matches!(tier_lc.as_str(), "preferences" | "stm" | "wm") {
-            if !user_id.is_empty() && user_id != id.sub && id.role != "admin" {
+            let requested_user = user_id_val
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !requested_user.is_empty() && requested_user != id.sub && id.role != "admin" {
                 return forbidden("preference user scope denied");
             }
-            if user_id.is_empty() {
-                user_id = id.sub.clone();
+            if requested_user.is_empty() {
+                user_id_val = json!(id.sub);
             }
         }
         payload.insert("tenant_id".into(), json!(id.tenant_id));
         payload.insert("workspace_id".into(), json!(ws));
-        payload.insert("tier".into(), json!(tier));
-        for f in [
-            "conversation_id",
-            "task_id",
-            "key",
-            "query",
-            "limit",
-            "top_k",
-            "scopes",
-        ] {
+        payload.insert("tier".into(), json!(tier_raw));
+        for f in ["conversation_id", "task_id", "key", "query"] {
             payload.insert(f.into(), body_obj.get(f).cloned().unwrap_or(Value::Null));
         }
-        payload.insert(
-            "user_id".into(),
-            if user_id.is_empty() {
-                Value::Null
-            } else {
-                json!(user_id)
-            },
-        );
+        for f in ["limit", "top_k"] {
+            payload.insert(f.into(), coerce_optional_int_field(&body_obj, f, &mut Vec::new()).map(Value::from).unwrap_or(Value::Null));
+        }
+        let scopes = body_obj
+            .get("scopes")
+            .filter(|v| v.as_array().map(|a| !a.is_empty()).unwrap_or(false))
+            .cloned()
+            .unwrap_or(Value::Null);
+        payload.insert("scopes".into(), scopes);
+        payload.insert("user_id".into(), user_id_val);
         payload.insert("actor_user_id".into(), json!(id.sub));
-        payload.insert("actor_role".into(), json!("user"));
+        payload.insert(
+            "actor_role".into(),
+            json!(if id.role.is_empty() { "user" } else { id.role.as_str() }),
+        );
     } else {
         payload.insert("tenant_id".into(), json!(id.tenant_id));
         payload.insert("workspace_id".into(), json!(ws));
-        for f in ["tier", "scope", "content", "target", "conversation_id", "task_id"] {
-            if let Some(v) = body_obj.get(f).filter(|v| !v.is_null()) {
-                payload.insert(f.to_string(), v.clone());
-            }
-        }
-        let mut metadata: Map<String, Value> = body_obj
-            .get("metadata")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        for f in ["key", "value"] {
-            if let Some(v) = body_obj.get(f).filter(|v| !v.is_null()) {
-                metadata.entry(f.to_string()).or_insert_with(|| v.clone());
-            }
-        }
-        payload.insert("metadata".into(), Value::Object(metadata));
-        payload.insert("actor_user_id".into(), json!(id.sub));
-        payload.insert("actor_role".into(), json!("user"));
     }
     let Value::Object(payload) = Value::Object(payload) else {
         unreachable!()
@@ -2853,6 +2974,16 @@ pub async fn update_admin_user(
         .await
     {
         Ok(u) => {
+            if u.tenant_id != current.tenant_id
+                || !u.role.trim().eq_ignore_ascii_case(current.role.trim())
+            {
+                // Tenant/role changes invalidate outstanding refresh tokens so they
+                // cannot mint JWTs carrying the previous tenant/role.
+                let _ = state
+                    .auth
+                    .revoke_refresh_tokens_for_user(&target_username)
+                    .await;
+            }
             record_admin_audit(
                 &state,
                 &id.tenant_id,
