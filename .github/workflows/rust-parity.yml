@@ -1,0 +1,104 @@
+name: rust-parity
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 3
+
+jobs:
+  rust-tests-and-parity:
+    name: Rust workspace, sdk-compat, and parity-tests gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            sdk-compat/*/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'sdk-compat/*/Cargo.lock', '**/Cargo.toml') }}
+
+      - name: Set up Python for parity tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python parity test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[dev]" pytest requests
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy (workspace, -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
+
+      # sdk-compat crates are separate Cargo workspaces (own [workspace] + Cargo.lock);
+      # do NOT add them to root Cargo.toml members (nested workspace error). Test each explicitly.
+      - name: cargo test sdk-compat/amf-sdk
+        run: |
+          if git ls-files --error-unmatch sdk-compat/amf-sdk/Cargo.lock >/dev/null 2>&1; then
+            cargo test --manifest-path sdk-compat/amf-sdk/Cargo.toml --locked
+          else
+            cargo test --manifest-path sdk-compat/amf-sdk/Cargo.toml
+          fi
+
+      - name: cargo test sdk-compat/amf-task-graph
+        run: cargo test --manifest-path sdk-compat/amf-task-graph/Cargo.toml
+
+      - name: cargo test sdk-compat/amf-portal-user
+        run: cargo test --manifest-path sdk-compat/amf-portal-user/Cargo.toml
+
+      - name: Build amf and amf-distill-worker binaries
+        run: cargo build -p amf-server --bin amf -p amf-distill-worker --bin amf-distill-worker
+
+      - name: pytest parity-tests (black-box tests against Rust binaries)
+        env:
+          AMF_BIN: ${{ github.workspace }}/target/debug/amf
+          AMF_AMF_BIN: ${{ github.workspace }}/target/debug/amf
+          AMF_DISTILL_WORKER_BIN: ${{ github.workspace }}/target/debug/amf-distill-worker
+          AMF_AMF_DISTILL_WORKER_BIN: ${{ github.workspace }}/target/debug/amf-distill-worker
+        run: pytest -c /dev/null -o addopts="" -p no:cacheprovider -m "not live" parity-tests -q
+
+  python-original-tests:
+    # Original Python codebase tests (does NOT exercise Rust binary).
+    # Verifies that the preserved Python source under tests/ has not regressed.
+    name: python-original-tests (Original Python codebase tests — does NOT exercise Rust binary)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[dev]"
+
+      - name: pytest tests -q (Original Python source tests — does NOT run the Rust binary)
+        run: pytest tests -q

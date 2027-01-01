@@ -19,11 +19,11 @@ The original Python deployment files (`Dockerfile`, `docker-compose.yml`, `docke
 
 | Command / mode | Effect |
 |---|---|
-| No args (with `CMD ["serve"]` default) | `exec amf serve` (`AMF_HOST`, `AMF_PORT` read by clap, defaults `0.0.0.0:8001`) |
+| No args (with `CMD ["serve"]` default) | `exec amf serve` (binds `0.0.0.0:8001` unless `--host/--port`, `AMF_HOST/AMF_PORT`, or `MEMORY_SERVICE_HOST/MEMORY_SERVICE_PORT` override it) |
 | `serve --host 0.0.0.0 --port 8080` | `exec amf serve --host 0.0.0.0 --port 8080` |
 | `distill_worker` / `worker` / `distill` | `exec amf-distill-worker` (extra args such as `--once` are forwarded) |
 | `AMF_CONTAINER_ROLE=distill_worker` with no args | `exec amf-distill-worker` |
-| `mcp`, `bench`, `status` | Forwarded to `amf <subcommand>` |
+| `mcp`, `bench`, `status`, `full-chain-*` | Forwarded to `amf <subcommand>` |
 | `amf ...` or `amf-distill-worker ...` | Direct binary invocation |
 | Shell/binary path (`/bin/sh`, `./script.sh`, ...) | Executed directly |
 
@@ -46,9 +46,12 @@ Default topology (starts with no profiles):
 | `redis` | `redis:7-alpine` | none (`expose: 6379`) | `6379` | AOF persistence, distill queue + conversation store |
 | `portal` | `./portal-ui/Dockerfile` (Next.js 15) | `${PORTAL_PORT:-3000}` | `3000` | Next.js rewrites proxy `/portal/v1/*`, `/v1/*`, `/api/*` to `PORTAL_API_PROXY_TARGET=http://gateway:8080` |
 
-Optional profiles:
+Optional services and profiles:
 
-- `memory` (port `8001` internal, never published on the host): `docker compose -f docker-compose.rust.yml up -d memory gateway`
+- `memory` (`amf serve --role memory` on internal port `8001`, never published on the host, with its own file-first volume):
+  `docker compose -f docker-compose.rust.yml up -d memory`. By default the unified `gateway` runs its own local
+  memory backend (`gateway_data`); `memory` is a separate node and is not automatically proxied by `gateway` unless
+  you explicitly pass `--upstream-url http://memory:8001` (or set `AMF_GATEWAY_UPSTREAM=http://memory:8001` on `gateway`).
 - `vector` — local Python ONNX `embedding` container on `${EMBEDDING_PORT:-7999}` (mounts `HOST_MODEL_PATH`, default `./models`).
   Alternatively skip the local model container and set `EMBEDDING_SERVICE_URL` to an external OpenAI-compatible
   endpoint (for example A102 or vLLM).
@@ -72,7 +75,7 @@ Mirrors the standalone service topology of `docker-compose.prod.yml` using Rust 
 internet ──> caddy (80/443, TLS termination, Let's Encrypt via CADDY_SITE_ADDRESS)
                ├── /portal/v1/*, /v1/*, /health, /healthz, /readyz, /metrics, /api/* ──> gateway:8080 (Rust amf)
                └── everything else (UI pages, static assets)                       ──> portal:3000 (Next.js)
-gateway:8080 ──(MEMORY_SERVICE_URL=http://memory:8001)──> memory:8001 (Rust amf memory service)
+gateway:8080 ──(AMF_GATEWAY_UPSTREAM=http://memory:8001)──> memory:8001 (Rust amf memory service)
 gateway:8080 ──> redis:6379 (conversations, Redis observability)
 distill_worker ──> redis:6379 (queue) and memory:8001 (memory writes)
 ```
@@ -125,28 +128,63 @@ curl -fsS https://memory.example.com/healthz
 - In `docker-compose.rust.prod.yml`, Caddy also routes API prefixes directly to `gateway:8080` and all UI
   routes to `portal:3000`, so both direct-origin and Next-rewrite paths work.
 
-## 3. Avoiding Memory Proxy Loops (`MEMORY_SERVICE_URL` vs `AMF_GATEWAY_UPSTREAM`)
+## 3. Server Roles, Memory Upstream, and Process Env (`--role`, `AMF_GATEWAY_UPSTREAM`, `DOTENV_PATH`)
 
-In `crates/amf-server/src/main.rs` (outside Worker D's write scope), `--upstream-url` currently has
-`#[arg(long, env = "MEMORY_SERVICE_URL")]` (line 48). Whenever `upstream_url` is `Some(...)`, `amf-api`'s
-`dispatch()` (line 853+) forwards `/v1/memory/*` HTTP calls to that URL.
+`amf serve` accepts `--role` (or env `AMF_SERVER_ROLE`, values `all` | `gateway` | `memory`):
 
-Therefore:
+- `all` (default when omitted): unified server with `/v1/memory/*`, `/portal/v1/*`, `/v1/chat*`, `/v1/agents`,
+  and `/v1/full-chain/*` (subject to `AMF_ENABLE_*_ROUTES` toggles).
+- `memory`: pure memory data-plane role matching Python `agent_memory_service/app.py` — only `/health`
+  and `/v1/memory/*` routes are exposed; `/v1/agents`, `/v1/chat*`, `/portal/v1/*`, and `/healthz` return `404`.
+- `gateway`: gateway role with portal/chat/full-chain routers enabled. When proxying memory calls to a separate
+  memory service, set `--upstream-url http://memory:8001` (or env `AMF_GATEWAY_UPSTREAM=http://memory:8001`).
 
-- **Single-binary unified deployment** (`docker-compose.rust.yml` `gateway` container): leave
-  `MEMORY_SERVICE_URL` and `AMF_GATEWAY_UPSTREAM` **unset/empty**. `main.rs` sets
-  `default_memory_service_url` to the server's own bound `actual_addr` and `state.upstream` stays `None`,
-  so memory calls run in-process with no HTTP hop.
-- **Split topology** (`docker-compose.rust.prod.yml` with separate `memory` and `gateway` containers):
-  set `MEMORY_SERVICE_URL=http://memory:8001` and `AMF_GATEWAY_UPSTREAM=http://memory:8001` on `gateway`,
-  and leave them **empty** on the `memory` container itself so `memory` never proxies upstream.
-- **`/v1/full-chain/start` spawned processes**: `memory_service` child is started with `MEMORY_SERVICE_URL=""`,
-  `AMF_GATEWAY_UPSTREAM=""` (and `AMF_PORT=memory_port`), while `gateway` child gets
-  `MEMORY_SERVICE_URL=http://127.0.0.1:<memory_port>` and `AMF_GATEWAY_UPSTREAM` pointing to `memory_service`.
-- **Recommended upstream cleanup for coordinator/integration** (tracked outside Worker D):
-  change `crates/amf-server/src/main.rs:48` from `#[arg(long, env = "MEMORY_SERVICE_URL")]` to
-  `#[arg(long, env = "AMF_GATEWAY_UPSTREAM")]` and sync `api_cfg.default_memory_service_url` with
-  `upstream_url` when `upstream_url` is `Some`. Until that lands, follow the rules above.
+**Upstream binding and self-proxy safety** (`crates/amf-server/src/main.rs`):
+
+- `--upstream-url` binds **`AMF_GATEWAY_UPSTREAM` only** (plus explicit `--upstream-url` CLI flag), never `MEMORY_SERVICE_URL`.
+  Empty/whitespace values are ignored (`state.upstream = None`). When `state.upstream` is `None`, memory writes,
+  reads, searches, stats, and context calls execute against this process's local/in-process backend.
+- `MEMORY_SERVICE_URL` is used only as a client/proxy target fallback (portal local proxy URL fallback and the
+  `amf status` / `amf mcp` client URL); it never sets `state.upstream` to `GatewayUpstream::Http`.
+- When `AMF_GATEWAY_UPSTREAM` is set to this same server's bound address (`127.0.0.1`/`localhost`/`0.0.0.0` and
+  matching port), a post-bind self-proxy guard disables `state.upstream` and logs a warning instead of recursing.
+- `default_memory_service_url` is synchronized with an explicit `AMF_GATEWAY_UPSTREAM` when set; otherwise in
+  non-memory roles it falls back to this server's bound `http://<actual_addr>` for portal local proxy calls only.
+
+**Process environment loading, ports, and logs**:
+
+- **`.env` loading (`DOTENV_PATH`)**: at the very start of `amf` (before clap `env` parsing or any env read),
+  `dotenvy` loads `DOTENV_PATH` when set and non-empty, otherwise `.env` from the current working directory.
+  Existing process environment variables are **never overridden** by `.env` values.
+- **Bind host/port precedence**: `--host`/`--port` CLI flags > `AMF_HOST`/`AMF_PORT` > `MEMORY_SERVICE_HOST`/`MEMORY_SERVICE_PORT`
+  > TOML config `host`/`port` (via `--config` / `AMF_CONFIG` or `AMF__HOST`/`AMF__PORT`) > `0.0.0.0` / `8001`.
+- **Logging**: `RUST_LOG` controls `EnvFilter` when set and non-empty. Otherwise `LOG_LEVEL` is used
+  (`DEBUG` -> `debug`, `INFO` -> `info`, `WARNING`/`WARN` -> `warn`, `ERROR` -> `error`, default `info`), emitted as
+  JSON logs on stderr. Default level is `info` so server startup/info events remain visible.
+- **Decision-based context planning (`DECISION_API_URL`)**: disabled unless `CONTEXT_PLANNER_ENABLED` is truthy
+  AND `DECISION_API_URL` is explicitly set to an operator-controlled endpoint URL (`DECISION_API_KEY` optional).
+  Do not set a public or third-party default URL; when `DECISION_API_URL` is unset/empty the context planner
+  stays off (`ContextPlanner::enabled() == false`). Non-Jina embedding URLs never receive a Jina `task` field
+  (override or force via `JINA_EMBEDDING_TASK` when needed); `EMBEDDING_PROVIDER=azure` posts to
+  `<AZURE_EMBEDDING_BASE_URL>/embeddings` with `Authorization: Bearer $AZURE_EMBEDDING_API_KEY` and no `task`.
+- **Unauthenticated local dev**: `AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV` is honored **only** when
+  explicitly truthy (`1`/`true`/`yes`/`on`, case-insensitive) AND not in production (`APP_ENV`/`ENVIRONMENT` not
+  `production`/`prod`). It is never auto-enabled by default just because the process runs in development.
+
+### Service-key actor rules (least privilege)
+
+With `x-agent-memory-service-key` matching the configured service key and **no `actor_user_id`/`actor_role`**
+supplied, the caller is **not** privileged: omitted `actor_role` fails closed to `"user"` (Python `file_first.py:115-121`,
+`test_audit_remediation_regressions.py:832`). Consequences:
+
+- Service key **without** actor identity can read/write non-private tiers (`semantic`, `graph`) and `stats`, but
+  private `preferences`/`stm`/`wm` reads/writes for a specific owner are denied (`403`) and private search hits are
+  filtered out (`0` private hits).
+- To act for a specific end user (as Python's distill worker and gateway do): pass
+  `actor_user_id="<user>"` together with `actor_role="user"` (or omit `actor_role`, which defaults to `"user"`).
+- Trusted internal privileged access (cross-user read/list/search/rebuild): pass `actor_role="admin"` (or `"service"`/`"system"`)
+  explicitly in the request body, with `actor_user_id`/`user_id` selecting the owner where required.
+- Do not rely on `AGENT_MEMORY_SERVICE_ALLOW_PRIVILEGED_SERVICE_ACTOR=1`: it is rejected at startup in production.
 
 ## 4. Optional pgvector, Neo4j, and Embedding Endpoints
 
@@ -212,6 +250,38 @@ Matches Python `agent_runtime/product/full_chain_manager.py` and `core_routes.py
 | `POST /v1/full-chain/start` | `start` | Body `FullChainStartRequest` (`memory_port=8001`, `gateway_port=8080`, `memory_url="http://127.0.0.1:8001"`, `verbose=false`, `start_distill_worker=false`, `restart=false`, `require_dependencies_healthy=true`). Ports outside `1024..=65535` return `400 {"detail":"invalid memory/gateway port"}`. Spawns `memory_service` (`amf serve --port <memory_port>`), `gateway` (`amf serve --port <gateway_port>`), and optionally `distill_worker` (`amf-distill-worker`) in their own process groups. When `require_dependencies_healthy=true`, polls `<memory_url>/health` and `http://127.0.0.1:<gateway_port>/health` and **rolls back** spawned processes on failure (`503`). Returns `{"status":"success","data":{"memory_service":{"pid":...,"log_path":...},"gateway":...}}`. |
 | `POST /v1/full-chain/restart` | `restart` | Parses the same `FullChainStartRequest`, forces `restart=true` (stops existing target services first, then starts the group, with the same readiness check and rollback). Returns same shape as `start`. |
 
+### Full-chain management CLI (`amf full-chain-*`)
+
+`amf` provides the Rust equivalent of `agent_runtime/product/cli.py`. Global connection options may be
+passed either before or after the subcommand (or via environment):
+
+| Option | Env | Default | Header sent |
+|---|---|---|---|
+| `--gateway-url <url>` | `AGENT_GATEWAY_URL` | `http://127.0.0.1:8080` | — (base URL) |
+| `--api-key <key>` | `AGENT_GATEWAY_API_KEY` | unset | `x-api-key: <key>` |
+| `--auth-token <token>` | `AGENT_GATEWAY_AUTH_TOKEN` | unset | `Authorization: Bearer <token>` |
+| `--workspace-id <ws>` | `AGENT_GATEWAY_WORKSPACE_ID` | unset | `x-workspace-id: <ws>` |
+
+Subcommands (matching `cli.py` names, flags, and stdout format):
+
+- `full-chain-status [--local]` — remote: `GET /v1/full-chain/status`, prints `<name>\tpid=<pid>\tlog=<log_path or '-'>` or `no running services`.
+- `full-chain-stop [--local]` — remote: `POST /v1/full-chain/stop`, prints `stopped`.
+- `full-chain-logs <service> [--tail 200] [--local]` — remote: `GET /v1/full-chain/logs?service=...&tail=...`
+  (reads `data.lines` or Rust's `data.logs`); local: reads `<repo>/logs/full_chain/<service>.log` tail.
+- `full-chain-logs-stream <service> [--tail 50] [--interval-s 0.25] [--max-events 0] [--local]` — remote:
+  `GET /v1/full-chain/logs/stream?...`, prints SSE `data:` payloads (and `event: error` lines) and stops after
+  `max_events` when `max_events > 0`; local: prints the last `--tail` lines of the log file.
+- `full-chain-deps` — `GET /v1/full-chain/dependencies`, prints `<name>\tok=<true|false>[(detail)]`.
+- `full-chain-services [--local]` — remote: `GET /v1/full-chain/services`; local prints the three known service names.
+- `full-chain-start [--memory-port 8001] [--gateway-port 8080] [--memory-url http://127.0.0.1:8001] [--start-distill-worker] [--verbose] [--restart] [--no-deps]`
+  — `POST /v1/full-chain/start` with the exact Python payload (`require_dependencies_healthy = !--no-deps`).
+
+HTTP requests use `reqwest` with redirect policy `none` (5s timeout for JSON, 10s for start, 30s for streams).
+Non-2xx responses exit non-zero with a concise stderr message that never prints API keys or tokens.
+For `--local`, status/stop read `<cwd>/.runtime/full_chain/<service>.pid` and `logs/full_chain/` directly
+(or `FULL_CHAIN_REPO_ROOT`/`AMF_REPO_ROOT` when set); `--local stop` only sends `SIGTERM` to validated positive
+PIDs greater than 1.
+
 ### Process lifecycle and leak prevention (`FullChainManager`)
 
 - **Known services**: `known_services()` returns `["memory_service", "gateway", "distill_worker"]`,
@@ -270,15 +340,20 @@ Matches Python `agent_runtime/product/full_chain_manager.py` and `core_routes.py
 
 ## 7. Healthchecks and Operational Notes
 
-- Container image built-in `HEALTHCHECK` calls `curl -fsS http://127.0.0.1:${AMF_PORT:-8001}/healthz`.
+- Original Python `Dockerfile` installs `curl` for container healthchecks and leaves `HEALTHCHECK` definitions to Compose.
+- `Dockerfile.rust` built-in `HEALTHCHECK` calls `curl -fsS http://127.0.0.1:${AMF_PORT:-8001}/healthz`
+  (`/healthz` returns static `200 {"ok":true}` — it proves the HTTP listener is alive, not dependency readiness).
 - `docker-compose.rust.prod.yml` overrides healthchecks per service:
   `memory` calls `GET /v1/memory/status` with header `x-agent-memory-service-key` (authenticated service probe),
   `gateway` calls `GET /healthz` (public, returns `{"ok":true}`), `redis` calls `redis-cli ping`, `postgres` calls
   `pg_isready`, and `portal` uses Node `http.get` on `/`.
-- `/health` and `/readyz` on the unified server are currently mounted inside `amf-api`'s authenticated
-  `protected_memory_router` (`/health` returns the detailed Rust health document with `status`, `backend`, `profile`,
-  `checks`, etc.; `/readyz` returns `{"status":"ready"|"not_ready", ...}`). `/healthz` is unauthenticated `{"ok":true}`.
-  Integration note: making `/readyz` public with Python gateway dependency details is tracked by the coordinator in `amf-api`.
+- `docker-compose.rust.yml` `memory` healthcheck also calls `/v1/memory/status` with container env
+  `x-agent-memory-service-key: $${MEMORY_SERVICE_API_KEY}` (defaults to `dev-local-memory-key` for all services
+  when unset, matching `AGENT_MEMORY_SERVICE_API_KEY`). `/v1/memory/status` returning 200 proves service-key auth and
+  status serialization work; it does not write memory. For readiness gating that checks external dependencies
+  (`redis`, `neo4j`, `embedding`, `memory`), use `/readyz`: `200 {"ok": true, "dependencies": ...}` only when all
+  dependencies are `ok`, else `503 {"detail": {"ok": false, "dependencies": ...}}`.
+- `/health`, `/healthz`, and `/readyz` are public (`/health` returns the server health document; `/healthz` returns `{"ok":true}`).
 - Logs from spawned full-chain children go to `logs/full_chain/t_<tenant>__ws_<ws>/<service>.log` (appended, closed
   in the parent immediately after spawn so fds do not leak). Container stdout/stderr is JSON-formatted via `tracing-subscriber`.
 
@@ -290,6 +365,11 @@ They are separate binaries from `amf` and can be built once and run from scripts
 ### Building
 
 ```bash
+# Debug build (standalone workspace: binary lands in sdk-compat/amf-task-graph/target/debug/amf-task-graph):
+cargo build --manifest-path sdk-compat/amf-task-graph/Cargo.toml
+# Or with shared CARGO_TARGET_DIR: `CARGO_TARGET_DIR=target cargo build --manifest-path ...` -> target/debug/amf-task-graph.
+
+# Release builds:
 cargo build --release --manifest-path sdk-compat/amf-task-graph/Cargo.toml
 cargo build --release --manifest-path sdk-compat/amf-portal-user/Cargo.toml
 # Binaries:
@@ -362,5 +442,9 @@ export MEMORY_SERVICE_API_KEY="<memory-service-key>"
 - `--planner-md` defaults to `workflows/AUTO_TASK_GRAPH.md`. Run from the repository root to use the repo's file;
   if the default relative path is missing, built-in default coordinator instructions are used automatically.
   Pass an explicit `--planner-md /path/to/instructions.md` to customize coordinator instructions.
+- **LLM planner (`LLMTaskGraphPlanner`)**: `amf-task-graph` uses a real LLM coordinator planner (`planner-md`
+  system prompt + user task, JSON graph extraction, one replan on validation/DAG errors via
+  `TaskGraphOrchestrator` with `max_replans=1`). This is distinct from memory context planning
+  (`CONTEXT_PLANNER_ENABLED`, which is off by default for `amf serve` and unrelated to `amf-task-graph`).
 - Stdout is the orchestration result JSON (`run_id`, `goal`, `final`, `artifacts`, `steps`, `orchestration_trace`),
   suitable for piping to `jq`. Exit code is non-zero on planner, validation, LLM, or task execution failure.

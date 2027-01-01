@@ -3910,9 +3910,9 @@ v
 | `AUTH_JWT_SECRET` | Honored in Rust (`crypto.rs:52`) | ``dev-secret` (rejected in prod by Rust `ApiConfig::validate`)` | .env.template **Required in prod.** |
 | `AUTH_REFRESH_TOKEN_HASH_SECRET` | Honored in Rust (`auth.rs:217`) | ``dev-secret` in Python (prod must override; Rust reads it too)` | agent_runtime/product/auth_store.py **Required in prod.** |
 | `AUTH_REFRESH_TOKEN_TTL_S` | Honored in Rust (`auth.rs:533`) | `2592000` | agent_runtime/product/auth_store.py |
-| `AZURE_EMBEDDING_API_KEY` | Honored in Rust (`dependencies.rs:301`) | `see Python source (config/agent_config.py)` | config/agent_config.py |
-| `AZURE_EMBEDDING_BASE_URL` | Honored in Rust (`dependencies.rs:300`) | `see Python source (config/agent_config.py)` | config/agent_config.py |
-| `AZURE_EMBEDDING_DEPLOYMENT` | Honored in Rust (`dependencies.rs:302`) | `see Python source (config/agent_config.py)` | config/agent_config.py |
+| `AZURE_EMBEDDING_API_KEY` | Honored in Rust (`jina.rs`, `dependencies.rs`) | `required with EMBEDDING_PROVIDER=azure` | config/agent_config.py |
+| `AZURE_EMBEDDING_BASE_URL` | Honored in Rust (`jina.rs`, `dependencies.rs`) | `posts to <base>/embeddings without task field` | config/agent_config.py |
+| `AZURE_EMBEDDING_DEPLOYMENT` | Honored in Rust (`jina.rs`, `dependencies.rs`) | `used as embedding model name` | config/agent_config.py |
 | `AZURE_OPENAI_API_KEY` | Honored in Rust (`settings.rs:145`) | `None` | .env.template |
 | `AZURE_OPENAI_API_STYLE` | Honored in Rust (`llm.rs:45`) | `auto` | agent_runtime/product/gateway/portal_helpers.py |
 | `AZURE_OPENAI_API_VERSION` | Honored in Rust (`llm.rs:50`) | `2024-02-15-preview (Rust distill default)` | agent_memory_framework/llm_clients.py |
@@ -3934,7 +3934,7 @@ v
 | `CONTEXT_PLANNER_PROVIDER` | Compose wiring only (`docker-compose.rust.prod.yml` passes env; Python/Neo4j container consumes it) | `see Python source (config/context_planner.env.example)` | config/context_planner.env.example |
 | `CONTEXT_PLANNER_RETRY_BASE_SLEEP_S` | Compose wiring only (`docker-compose.rust.prod.yml` passes env; Python/Neo4j container consumes it) | `see Python source (docker-compose.yml)` | docker-compose.yml |
 | `CONTEXT_PLANNER_TEMPERATURE` | Compose wiring only (`docker-compose.rust.prod.yml` passes env; Python/Neo4j container consumes it) | `see Python source (config/context_planner.env.example)` | config/context_planner.env.example |
-| `DOTENV_PATH` | Not read by Rust | `see Python source (agent_runtime/product/gateway/app.py)` | agent_runtime/product/gateway/app.py |
+| `DOTENV_PATH` | Honored in Rust (`main.rs` dotenvy) | `loads specified .env file at startup without overriding existing process env; else loads .env` | agent_runtime/product/gateway/app.py |
 | `EMBEDDING_BATCH_SIZE` | Not read by Rust | `see Python source (env.full.example)` | env.full.example |
 | `EMBEDDING_DIMENSION` | Not read by Rust | `see Python source (e2e_suite.py)` | e2e_suite.py |
 | `EMBEDDING_MODEL_NAME` | Honored in Rust (`jina.rs:60`) | `qwen3-embedding-0___6b (Rust Jina client may default differently)` | config/agent_config.py |
@@ -3955,7 +3955,7 @@ v
 | `LOGIN_RATE_LIMIT_DISABLED` | Honored in Rust (`rate_limit.rs:150`) | ``0` / unset (truthy `1,true,yes,on` disables)` | agent_runtime/product/gateway/rate_limit.py |
 | `LOGIN_RATE_LIMIT_TRUSTED_PROXIES` | Honored in Rust (`rate_limit.rs:140`) | `unset = trust NO proxies (XFF ignored); alias `TRUSTED_PROXIES`` | agent_runtime/product/gateway/rate_limit.py |
 | `LOG_FILE` | Not read by Rust | `see Python source (env.full.example)` | env.full.example |
-| `LOG_LEVEL` | Not read by Rust | `see Python source (agent_runtime/product/logging_setup.py)` | agent_runtime/product/logging_setup.py |
+| `LOG_LEVEL` | Honored in Rust (`main.rs` EnvFilter) | ``INFO` (used when `RUST_LOG` unset/empty; `DEBUG`/`INFO`/`WARNING`/`ERROR` mapped)` | agent_runtime/product/logging_setup.py |
 | `MCP_ENABLED` | Not read by Rust | `see Python source (agent_memory_framework/mcp_stdio_client.py)` | agent_memory_framework/mcp_stdio_client.py |
 | `MCP_NAMESPACE` | Not read by Rust | `see Python source (agent_memory_framework/mcp_stdio_client.py)` | agent_memory_framework/mcp_stdio_client.py |
 | `MCP_STDIO_ARGS` | Not read by Rust | `see Python source (agent_memory_framework/mcp_stdio_client.py)` | agent_memory_framework/mcp_stdio_client.py |
@@ -3993,8 +3993,8 @@ v
 | `MEMORY_DISTILL_WORKER_LEASE_TTL_S` | Honored in Rust (`settings.rs:86`) | `900 (min 30)` | env.full.example |
 | `MEMORY_SAFETY_TYPESAFE_ENABLED` | Not read by Rust | `see Python source (agent_memory_framework/memory_runtime/memory_safety_typesafe.py)` | agent_memory_framework/memory_runtime/memory_safety_typesafe.py |
 | `MEMORY_SERVICE_API_KEY` | Honored in Rust (`byrag.rs:39`) | `None / alias `AGENT_MEMORY_SERVICE_API_KEY`` | agent_memory_lib/client.py **Required in prod.** |
-| `MEMORY_SERVICE_HOST` | Not read by Rust | `see Python source (env.full.example)` | env.full.example |
-| `MEMORY_SERVICE_PORT` | Not read by Rust | `see Python source (env.full.example)` | env.full.example |
+| `MEMORY_SERVICE_HOST` | Honored in Rust (`main.rs` bind host fallback) | ``0.0.0.0` (after `--host` and `AMF_HOST`)` | env.full.example |
+| `MEMORY_SERVICE_PORT` | Honored in Rust (`main.rs` bind port fallback) | ``8001` (after `--port` and `AMF_PORT`)` | env.full.example |
 | `MEMORY_SERVICE_TIMEOUT` | Not read by Rust | `see Python source (env.full.example)` | env.full.example |
 | `MEMORY_SERVICE_URL` | Honored in Rust (`lib.rs:105`) | `http://127.0.0.1:8001 (see proxy-loop caveat in RUST_DEPLOYMENT.md)` | agent_memory_framework/factory.py |
 | `MODEL_PATH` | Compose wiring only (`docker-compose.rust.yml` passes env; Python/Neo4j container consumes it) | `see Python source (docker-compose.prod.yml)` | docker-compose.prod.yml |
@@ -4073,13 +4073,11 @@ Black-box `parity-tests` (from coordinator commit `610872e`, copied for local ru
 
 ### 8.2 Known remaining gaps / notes for integration coordinator
 
-1. **`MEMORY_SERVICE_URL` proxy loop in `crates/amf-server/src/main.rs` (outside D's write scope)**:
-   line 48 `#[arg(long, env = "MEMORY_SERVICE_URL")] upstream_url: Option<String>` sets `state.upstream` (lines 217–227),
-   causing `amf-api::dispatch` to proxy `/v1/memory/*` over HTTP. D's compose files avoid loops by leaving
-   `MEMORY_SERVICE_URL`/`AMF_GATEWAY_UPSTREAM` empty in single-binary unified mode and pointing them at `http://memory:8001`
-   (a separate container) in split mode, and by clearing them in spawned `memory_service` children.
-   Recommended coordinator fix: change line 48 to `env = "AMF_GATEWAY_UPSTREAM"` and set `api_cfg.default_memory_service_url`
-   from `upstream_url` when present (and only use `upstream` in `dispatch` when `upstream_url` is explicitly set).
+1. **`MEMORY_SERVICE_URL` vs `AMF_GATEWAY_UPSTREAM` in `crates/amf-server/src/main.rs`** (resolved):
+   `--upstream-url` binds `AMF_GATEWAY_UPSTREAM` (never `MEMORY_SERVICE_URL`), empty strings are filtered out, and a
+   post-bind self-proxy guard disables `GatewayUpstream::Http` when it points back to this process's bound address.
+   `MEMORY_SERVICE_URL` is only used as the portal local proxy URL fallback / client target and never creates an HTTP
+   memory upstream proxy. `--role memory` runs a pure memory role without `/portal/v1/*` or `/v1/agents`.
 2. **`/readyz` and `/health` public auth and payload shape** (`crates/amf-api`, coordinator/B1):
    `/readyz` currently requires auth (401 unauthenticated); Python gateway `/readyz` is public and returns
    `{"ok": bool, "dependencies": {"redis","neo4j","embedding","memory"}}` (200 or 503 with `detail={"ok":false,"dependencies":...}`).

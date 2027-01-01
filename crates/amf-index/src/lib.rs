@@ -1173,6 +1173,54 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn tier_visible_matches_python_hit_visibility_for_all_viewer_cases() {
+        let owner_meta: Map<String, Value> =
+            serde_json::from_value(json!({"user_id": "alice"})).unwrap();
+        let missing_meta: Map<String, Value> = Map::new();
+        let null_meta: Map<String, Value> =
+            serde_json::from_value(json!({"user_id": null})).unwrap();
+        let empty_meta: Map<String, Value> =
+            serde_json::from_value(json!({"user_id": "  "})).unwrap();
+        let bob_meta: Map<String, Value> =
+            serde_json::from_value(json!({"user_id": "bob"})).unwrap();
+
+        // Case 1: privileged viewer (`None`) sees all tiers including private.
+        for tier in ["preferences", "stm", "wm", "semantic", "graph"] {
+            assert!(tier_visible(tier, &owner_meta, None));
+            assert!(tier_visible(tier, &missing_meta, None));
+            assert!(tier_visible(tier, &null_meta, None));
+        }
+
+        // Case 2: non-privileged viewer `Some(Some("alice"))` sees non-private + own private.
+        let alice_viewer = Some(Some("alice"));
+        assert!(tier_visible("preferences", &owner_meta, alice_viewer));
+        assert!(tier_visible("stm", &owner_meta, alice_viewer));
+        assert!(tier_visible("wm", &owner_meta, alice_viewer));
+        assert!(tier_visible("semantic", &owner_meta, alice_viewer));
+        assert!(!tier_visible("preferences", &bob_meta, alice_viewer));
+        assert!(!tier_visible("stm", &missing_meta, alice_viewer));
+        assert!(!tier_visible("wm", &null_meta, alice_viewer));
+        assert!(!tier_visible("preferences", &empty_meta, alice_viewer));
+
+        // Case 3: anonymous non-privileged `Some(None)` sees non-private only.
+        // Private entries with missing/empty/null user_id must NEVER leak to anonymous viewers.
+        for private in ["preferences", "stm", "wm"] {
+            assert!(!tier_visible(private, &owner_meta, Some(None)));
+            assert!(!tier_visible(private, &missing_meta, Some(None)));
+            assert!(!tier_visible(private, &null_meta, Some(None)));
+            assert!(!tier_visible(private, &empty_meta, Some(None)));
+        }
+        for shared in ["semantic", "graph", "unknown"] {
+            assert!(tier_visible(shared, &owner_meta, Some(None)));
+            assert!(tier_visible(shared, &missing_meta, Some(None)));
+        }
+
+        // Case 2b: empty-string inner owner (`Some(Some(""))`) also hides private.
+        assert!(!tier_visible("preferences", &owner_meta, Some(Some(""))));
+        assert!(tier_visible("semantic", &owner_meta, Some(Some(""))));
+    }
+
+    #[test]
     fn entry_format_roundtrip_preserves_metadata_and_lines() {
         let mut m = Map::new();
         m.insert("id".into(), json!("e1"));

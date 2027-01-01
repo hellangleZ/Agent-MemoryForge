@@ -10,6 +10,10 @@ Translated from (at 9496a68):
 
 from __future__ import annotations
 
+import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -154,9 +158,41 @@ def test_login_rate_limit_ignores_spoofed_xff_by_default(server_factory) -> None
             headers={"X-Forwarded-For": f"203.0.113.{i}"},
         )
         codes.append(r.status)
-    assert 429 in codes, f"expected rate limiting (429) after repeated failed logins, got {codes}"
-    assert codes.count(429) >= 10, f"expected spoofed XFF to be ignored by default, got {codes}"
+    # Original test_audit_remediation_regressions.py:673-684 (`test_p1_7_spoofed_xff_ignored_by_default`)
+    # and rate_limit.py:128-141 (`if len(dq) >= self._max: return 429` before appending):
+    # with LOGIN_RATE_LIMIT_MAX=5 and 20 attempts from one real IP, exactly 5 pass (non-429 -> 401/400)
+    # and exactly 15 are throttled with 429. Spoofed XFF must not widen the quota.
+    assert codes.count(429) == 15, f"expected exactly 15 rate-limited responses (429), got {codes}"
+    assert codes.count(429) + codes.count(401) + codes.count(400) + codes.count(422) == 20, codes
+    assert codes.count(200) == 0, f"all login passwords were wrong; none may return 200: {codes}"
     assert srv.client().get("/health").status in {200, 401}
+
+
+def test_readyz_public_python_schema_and_consistency(server) -> None:
+    """Original core_routes.py:493-507 (`readyz`):
+    - Public (never 401), returns 200 {"ok": True, "dependencies": {...}} iff all dependencies ok,
+      otherwise 503 {"detail": {"ok": False, "dependencies": {...}}} where dependencies includes redis.
+    Never unconditionally assert 200: local dev environments commonly have no Redis/Neo4j up.
+    """
+    r = server.client().get("/readyz")
+    assert r.status != 401, f"/readyz must be public: {r.status} {r.text}"
+    assert r.status in {200, 503}, f"unexpected /readyz status {r.status}: {r.text}"
+    body = r.json()
+    assert isinstance(body, dict)
+    if r.status == 200:
+        assert body.get("ok") is True, body
+        deps = body.get("dependencies")
+        assert isinstance(deps, dict) and deps, body
+        for name, info in deps.items():
+            assert isinstance(info, dict) and info.get("ok") is True, (name, deps)
+        assert deps.get("redis", {}).get("ok") is True
+    else:
+        detail = body.get("detail")
+        assert isinstance(detail, dict), f"503 body must be {{'detail': ...}}: {body}"
+        assert detail.get("ok") is False, body
+        deps = detail.get("dependencies")
+        assert isinstance(deps, dict) and deps, body
+        assert any(v.get("ok") is False for v in deps.values() if isinstance(v, dict)), deps
 
 
 def test_auth_bearer_header_takes_precedence_over_cookie(server) -> None:
@@ -255,3 +291,124 @@ def test_compose_async_distill_worker_wiring() -> None:
     )
     assert "MEMORY_DISTILL_STORE_PREFERENCES" in worker_block
     assert "depends_on:" in worker_block
+
+
+def _resolve_compose_vars(value, env):
+    """Minimal Compose `${VAR:-default}` / `${VAR-default}` / `$${VAR}` interpolation for fallback."""
+    import re
+
+    if isinstance(value, dict):
+        return {k: _resolve_compose_vars(v, env) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_resolve_compose_vars(v, env) for v in value]
+    if not isinstance(value, str):
+        return value
+    placeholder = "\x00LIT_DOLLAR\x00"
+    s = value.replace("$${", placeholder)
+    pattern = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:?[-?])?([^}]*)\}")
+    while True:
+        m = pattern.search(s)
+        if not m:
+            break
+        name, op, arg = m.group(1), m.group(2) or "", m.group(3)
+        present = name in env and (env[name] != "" if op.startswith(":") else True)
+        if op in ("-", ":-"):
+            rep = env[name] if present else arg
+        elif op in ("?", ":?"):
+            if not present:
+                raise AssertionError(f"required env {name} missing in compose interpolation")
+            rep = env[name]
+        else:
+            rep = env.get(name, "")
+        s = s[: m.start()] + rep + s[m.end() :]
+    return s.replace(placeholder, "${")
+
+
+def _merged_yaml_services(raw: dict, env: dict) -> dict:
+    anchor = raw.get("x-amf-common-env") or {}
+    services = {}
+    for name, spec in (raw.get("services") or {}).items():
+        env_map = {}
+        env_map.update(anchor)
+        env_map.update(spec.get("environment") or {})
+        spec_copy = dict(spec)
+        spec_copy["environment"] = _resolve_compose_vars(env_map, env)
+        if "healthcheck" in spec:
+            spec_copy["healthcheck"] = _resolve_compose_vars(spec["healthcheck"], env)
+        services[name] = spec_copy
+    return services
+
+
+def _load_rust_compose_services(compose_filename: str, extra_env: dict | None = None) -> dict:
+    path = REPO_ROOT / compose_filename
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("MEMORY_SERVICE_API_KEY", "AGENT_MEMORY_SERVICE_API_KEY")
+    }
+    clean_env.update(extra_env or {})
+
+    if shutil.which("docker"):
+        proc = subprocess.run(
+            ["docker", "compose", "-f", str(path), "config", "--format", "json"],
+            cwd=str(REPO_ROOT),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if proc.returncode == 0:
+            parsed = json.loads(proc.stdout)
+            return parsed["services"]
+
+    import yaml  # PyYAML
+
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return _merged_yaml_services(raw, clean_env)
+
+
+def test_rust_dev_compose_service_keys_and_upstream_env_coherent() -> None:
+    """H10/H6 regression gate on docker-compose.rust.yml and docker-compose.rust.prod.yml:
+    - With host keys unset, gateway, memory, and distill_worker all receive the SAME non-empty
+      default key (`dev-local-memory-key`) for BOTH `MEMORY_SERVICE_API_KEY` and
+      `AGENT_MEMORY_SERVICE_API_KEY` (no empty `""` shadowing).
+    - With host `AGENT_MEMORY_SERVICE_API_KEY=custom123` and `MEMORY_SERVICE_API_KEY` unset,
+      all three services get `custom123` for both variables.
+    - Dev `gateway` never sets empty `AMF_GATEWAY_UPSTREAM` / `MEMORY_SERVICE_URL` (so no `Some("")`
+      upstream proxy breakage), and `memory` never proxies upstream to itself.
+    - Production compose memory service uses service-key auth without empty upstream vars.
+    """
+    for extra in ({}, {"AGENT_MEMORY_SERVICE_API_KEY": "custom123"}):
+        expected = "dev-local-memory-key" if not extra else "custom123"
+        services = _load_rust_compose_services("docker-compose.rust.yml", extra)
+        for svc in ("gateway", "memory", "distill_worker"):
+            env = services[svc]["environment"]
+            assert env.get("MEMORY_SERVICE_API_KEY") == expected, (svc, env.get("MEMORY_SERVICE_API_KEY"))
+            assert env.get("AGENT_MEMORY_SERVICE_API_KEY") == expected, (
+                svc,
+                env.get("AGENT_MEMORY_SERVICE_API_KEY"),
+            )
+        gw_env = services["gateway"]["environment"]
+        assert not gw_env.get("AMF_GATEWAY_UPSTREAM"), gw_env.get("AMF_GATEWAY_UPSTREAM")
+        assert not gw_env.get("MEMORY_SERVICE_URL"), gw_env.get("MEMORY_SERVICE_URL")
+        mem_env = services["memory"]["environment"]
+        assert not mem_env.get("AMF_GATEWAY_UPSTREAM")
+        assert not mem_env.get("MEMORY_SERVICE_URL")
+        assert "ports" not in services["memory"] or not services["memory"]["ports"]
+
+    prod_services = _load_rust_compose_services(
+        "docker-compose.rust.prod.yml",
+        {
+            "AGENT_MEMORY_SERVICE_API_KEY": "prod-mem-key-1234567890",
+            "AGENT_GATEWAY_API_KEY": "prod-gw-key-1234567890",
+            "AUTH_JWT_SECRET": "prod-jwt-secret-0123456789abcdef-0123456789abcdef",
+            "AUTH_REFRESH_TOKEN_HASH_SECRET": "prod-refresh-hash-secret-0123456789abcdef",
+            "PORTAL_SECRETS_KEY": "prod-portal-secrets-key-0123456789abcdef",
+            "POSTGRES_PASSWORD": "prod-pg-pass-1234567890",
+            "NEO4J_PASSWORD": "prod-neo4j-pass-1234567890",
+        },
+    )
+    pm = prod_services["memory"]["environment"]
+    assert not pm.get("AMF_GATEWAY_UPSTREAM")
+    assert not pm.get("MEMORY_SERVICE_URL")
+    assert pm.get("AGENT_MEMORY_SERVICE_ALLOW_UNAUTHENTICATED_LOCAL_DEV") == "0"
