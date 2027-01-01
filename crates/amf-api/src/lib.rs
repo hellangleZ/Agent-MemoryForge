@@ -6,6 +6,7 @@ pub use auth::{AuthMode, AuthPrincipal, JwtConfig};
 pub use runtime_init::RuntimeStores;
 
 use amf_contract::*;
+use amf_memory_core::byrag_docs::{ByragDocsClient, DocsCallerIdentity};
 use amf_memory_core::{dual_profile_configured, ContextPlanner, MemoryBackendHandle};
 use axum::{
     extract::{OriginalUri, Request, State},
@@ -2047,12 +2048,16 @@ async fn retrieve_handler(
     raw: axum::body::Bytes,
 ) -> Response {
     match retrieve_impl(&state, &ctx, &raw).await {
-        Ok(r) => r,
+        Ok((r, identity, query)) => attach_documents_if_enabled(r, &identity, &query).await,
         Err(e) => e.into_response(),
     }
 }
 
-async fn retrieve_impl(state: &AppState, ctx: &Ctx, raw: &[u8]) -> Result<Response, ApiError> {
+async fn retrieve_impl(
+    state: &AppState,
+    ctx: &Ctx,
+    raw: &[u8],
+) -> Result<(Response, DocsCallerIdentity, String), ApiError> {
     let mut val = parse_body(raw)?;
     let mut p = ctx.principal.clone();
     if !ctx.is_service_key {
@@ -2084,7 +2089,20 @@ async fn retrieve_impl(state: &AppState, ctx: &Ctx, raw: &[u8]) -> Result<Respon
             return Err(ApiError::new(422, "timeout_ms must be between 1 and 15000"));
         }
     }
-    dispatch_value(state, "/v1/memory/retrieve", val).await
+    let docs_identity = docs_caller_identity(ctx, &p, &val);
+    let docs_query = val
+        .get("queries")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|q| q.get("query").and_then(Value::as_str))
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+        .to_string();
+    let resp = dispatch_value(state, "/v1/memory/retrieve", val).await?;
+    Ok((resp, docs_identity, docs_query))
 }
 
 async fn status_handler(
@@ -2197,6 +2215,84 @@ async fn status_handler(
     Json(success_json(data)).into_response()
 }
 
+fn docs_caller_identity(ctx: &Ctx, p: &AuthPrincipal, val: &Value) -> DocsCallerIdentity {
+    if ctx.is_service_key {
+        // Authenticated internal service-key caller: tenant/workspace/actor already
+        // scoped and validated by scope_service_body (never from a privileged role).
+        let tenant_id = val
+            .get("tenant_id")
+            .and_then(Value::as_str)
+            .unwrap_or(&p.tenant_id)
+            .trim()
+            .to_string();
+        let workspace_id = val
+            .get("workspace_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let actor = val
+            .get("actor_user_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                val.get("user_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        DocsCallerIdentity {
+            tenant_id,
+            workspace_id,
+            actor_user_id: actor,
+        }
+    } else {
+        // JWT caller: ALWAYS use the authenticated principal's identity — never body fields.
+        DocsCallerIdentity {
+            tenant_id: p.tenant_id.clone(),
+            workspace_id: p.workspace_id.clone().unwrap_or_default(),
+            actor_user_id: Some(p.sub.clone()),
+        }
+    }
+}
+
+async fn attach_documents_if_enabled(
+    resp: Response,
+    identity: &DocsCallerIdentity,
+    question: &str,
+) -> Response {
+    let Some(client) = ByragDocsClient::from_env() else {
+        return resp;
+    };
+    if !resp.status().is_success() {
+        return resp;
+    }
+    let (parts, body) = resp.into_parts();
+    let bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return Response::from_parts(parts, axum::body::Body::empty());
+        }
+    };
+    let mut val: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return Response::from_parts(parts, axum::body::Body::from(bytes)),
+    };
+    let docs = client.fetch_documents(identity, question).await;
+    if let Some(obj) = val.get_mut("data").and_then(Value::as_object_mut) {
+        obj.entry("documents".to_string()).or_insert(docs);
+    } else if let Some(obj) = val.as_object_mut() {
+        obj.entry("documents".to_string()).or_insert(docs);
+    }
+    let encoded = serde_json::to_vec(&val).unwrap_or_else(|_| bytes.to_vec());
+    let mut out = Response::from_parts(parts, axum::body::Body::from(encoded));
+    out.headers_mut().remove(axum::http::header::CONTENT_LENGTH);
+    out
+}
+
 async fn context_handler(
     State(state): State<AppState>,
     axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
@@ -2204,7 +2300,7 @@ async fn context_handler(
     raw: axum::body::Bytes,
 ) -> Response {
     match context_impl(&state, &ctx, &raw, uri.path()).await {
-        Ok(r) => r,
+        Ok((r, identity, query)) => attach_documents_if_enabled(r, &identity, &query).await,
         Err(e) => e.into_response(),
     }
 }
@@ -2214,7 +2310,7 @@ async fn context_impl(
     ctx: &Ctx,
     raw: &[u8],
     incoming_path: &str,
-) -> Result<Response, ApiError> {
+) -> Result<(Response, DocsCallerIdentity, String), ApiError> {
     let mut val = parse_body(raw)?;
     let mut p = ctx.principal.clone();
     if !ctx.is_service_key {
@@ -2258,7 +2354,10 @@ async fn context_impl(
             .unwrap_or("user")
             .trim()
             .to_ascii_lowercase();
-        let is_privileged_role = matches!(role_lower.as_str(), "admin" | "service" | "system");
+        let is_privileged_role = matches!(
+            role_lower.as_str(),
+            "admin" | "owner" | "service" | "system"
+        );
         let actor_present = val
             .get("actor_user_id")
             .and_then(Value::as_str)
@@ -2284,6 +2383,12 @@ async fn context_impl(
         }
     }
 
+    let docs_identity = docs_caller_identity(ctx, &p, &val);
+    let docs_query = val
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     if let Some(GatewayUpstream::Http {
         base_url,
         service_key,
@@ -2306,7 +2411,8 @@ async fn context_impl(
             Some(forward_body),
         )
         .await
-        .map(upstream_pair_into_response);
+        .map(upstream_pair_into_response)
+        .map(|r| (r, docs_identity.clone(), docs_query.clone()));
     }
 
     let req: ContextRequest =
@@ -2324,16 +2430,20 @@ async fn context_impl(
             .map_err(|e| ApiError::from_backend(&e))?,
     };
     amf_metrics::METRICS.inc_counter("build_context_calls");
-    Ok(Json(success_json(json!({
-        "messages": result.messages,
-        "content": result.content,
-        "backend_calls": result.backend_calls,
-        "prefix_stable": result.prefix_stable,
-        "prompt_chars": result.prompt_chars,
-        "degraded": result.degraded,
-        "state": result.state,
-    })))
-    .into_response())
+    Ok((
+        Json(success_json(json!({
+            "messages": result.messages,
+            "content": result.content,
+            "backend_calls": result.backend_calls,
+            "prefix_stable": result.prefix_stable,
+            "prompt_chars": result.prompt_chars,
+            "degraded": result.degraded,
+            "state": result.state,
+        })))
+        .into_response(),
+        docs_identity,
+        docs_query,
+    ))
 }
 
 pub fn normalize_base_url(raw: &str) -> String {

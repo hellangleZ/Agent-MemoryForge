@@ -1,4 +1,5 @@
 mod byrag;
+pub mod byrag_docs;
 mod context;
 mod local;
 mod planner;
