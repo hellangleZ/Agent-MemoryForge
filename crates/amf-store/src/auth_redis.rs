@@ -2,15 +2,18 @@
 
 use async_trait::async_trait;
 use redis::AsyncCommands;
+use tokio::sync::OnceCell;
 
 use crate::auth::{
-    generate_refresh_token, hash_password, hash_refresh_token, normalize_user_role,
-    verify_password, AuthStore, RefreshRecord, UserRecord,
+    generate_refresh_token, hash_password_blocking, hash_refresh_token, normalize_user_role,
+    refresh_token_secret_from_env, validate_refresh_token_secret, verify_password_blocking,
+    AuthStore, RefreshRecord, UserRecord,
 };
 use crate::error::{StoreError, StoreResult};
 
 pub struct RedisAuthStore {
     client: redis::Client,
+    manager: OnceCell<redis::aio::ConnectionManager>,
     prefix: String,
     token_secret: String,
     refresh_ttl_s: i64,
@@ -20,7 +23,7 @@ impl RedisAuthStore {
     pub fn new(redis_url: &str) -> StoreResult<Self> {
         Self::with_prefix(
             redis_url,
-            std::env::var("AUTH_REFRESH_TOKEN_HASH_SECRET").unwrap_or_else(|_| "dev-secret".into()),
+            refresh_token_secret_from_env("dev-secret"),
             refresh_ttl_s(),
             "amf:portal:auth",
         )
@@ -32,12 +35,15 @@ impl RedisAuthStore {
         refresh_ttl_s: i64,
         prefix: impl Into<String>,
     ) -> StoreResult<Self> {
+        let token_secret = token_secret.into();
+        validate_refresh_token_secret(&token_secret)?;
         let client = redis::Client::open(redis_url)
             .map_err(|e| StoreError::Backend(format!("invalid REDIS_URL: {e}")))?;
         Ok(Self {
             client,
+            manager: OnceCell::new(),
             prefix: prefix.into(),
-            token_secret: token_secret.into(),
+            token_secret,
             refresh_ttl_s: refresh_ttl_s.max(1),
         })
     }
@@ -46,26 +52,22 @@ impl RedisAuthStore {
         Self::new(&crate::conv::redis_url_from_env())
     }
 
+    /// Return a cheap clone of the single cached multiplexed `ConnectionManager`.
+    /// Cloning shares one underlying TCP connection and reconnect task across all calls.
     async fn conn(&self) -> StoreResult<redis::aio::ConnectionManager> {
-        let cfg = redis::aio::ConnectionManagerConfig::new()
-            .set_connection_timeout(std::time::Duration::from_millis(500))
-            .set_response_timeout(std::time::Duration::from_millis(1500))
-            .set_number_of_retries(1);
-        redis::aio::ConnectionManager::new_with_config(self.client.clone(), cfg)
+        let client = self.client.clone();
+        let manager = self
+            .manager
+            .get_or_try_init(|| async move {
+                let cfg = redis::aio::ConnectionManagerConfig::new()
+                    .set_connection_timeout(std::time::Duration::from_millis(500))
+                    .set_response_timeout(std::time::Duration::from_millis(1500))
+                    .set_number_of_retries(1);
+                redis::aio::ConnectionManager::new_with_config(client, cfg).await
+            })
             .await
-            .map_err(StoreError::from)
-    }
-
-    pub(crate) async fn store_user_record(&self, rec: &UserRecord) -> StoreResult<()> {
-        let mut conn = self.conn().await?;
-        let key = self.user_key(&rec.username);
-        let body = serde_json::to_string(rec)?;
-        let _: () = redis::pipe()
-            .hset(&key, "record", &body)
-            .sadd(self.users_set_key(), &rec.username)
-            .query_async(&mut conn)
-            .await?;
-        Ok(())
+            .map_err(StoreError::from)?;
+        Ok(manager.clone())
     }
 
     fn user_key(&self, username: &str) -> String {
@@ -88,6 +90,10 @@ impl RedisAuthStore {
         format!("{}:family:{}", self.prefix, family_id)
     }
 
+    fn family_key_prefix(&self) -> String {
+        format!("{}:family:", self.prefix)
+    }
+
     fn user_families_key(&self, username: &str) -> String {
         format!("{}:ufamilies:{}", self.prefix, username)
     }
@@ -96,13 +102,57 @@ impl RedisAuthStore {
         format!("{}:ftokens:{}", self.prefix, family_id)
     }
 
-    async fn is_family_revoked(
+    async fn store_user_record(&self, rec: &UserRecord) -> StoreResult<()> {
+        let mut conn = self.conn().await?;
+        let key = self.user_key(&rec.username);
+        let body = serde_json::to_string(rec)?;
+        let _: () = redis::pipe()
+            .hset(&key, "record", &body)
+            .sadd(self.users_set_key(), &rec.username)
+            .query_async(&mut conn)
+            .await?;
+        Ok(())
+    }
+
+    async fn revoke_family_tokens_only(
         &self,
         conn: &mut redis::aio::ConnectionManager,
         family_id: &str,
-    ) -> bool {
-        let v: Option<String> = conn.get(self.family_key(family_id)).await.unwrap_or(None);
-        v.as_deref() == Some("1")
+    ) -> StoreResult<()> {
+        let tokens: Vec<String> = conn.smembers(self.family_tokens_key(family_id)).await?;
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let mut raws = Vec::with_capacity(tokens.len());
+        for chunk in tokens.chunks(200) {
+            let mut pipe = redis::pipe();
+            for th in chunk {
+                pipe.cmd("GET").arg(self.token_key(th));
+            }
+            let chunk_raws: Vec<Option<String>> = pipe.query_async(conn).await?;
+            raws.extend(chunk_raws);
+        }
+        let mut set_pipe = redis::pipe();
+        let mut any = false;
+        for (th, raw) in tokens.iter().zip(raws) {
+            if let Some(s) = raw {
+                if let Ok(mut rec) = serde_json::from_str::<RefreshRecord>(&s) {
+                    if !rec.revoked {
+                        rec.revoked = true;
+                        set_pipe
+                            .cmd("SET")
+                            .arg(self.token_key(th))
+                            .arg(serde_json::to_string(&rec)?)
+                            .arg("KEEPTTL");
+                        any = true;
+                    }
+                }
+            }
+        }
+        if any {
+            let _: () = set_pipe.query_async(conn).await?;
+        }
+        Ok(())
     }
 
     async fn revoke_family_conn(
@@ -117,24 +167,7 @@ impl RedisAuthStore {
                 (self.refresh_ttl_s * 2).max(60) as u64,
             )
             .await?;
-        let tokens: Vec<String> = conn.smembers(self.family_tokens_key(family_id)).await?;
-        for th in tokens {
-            let key = self.token_key(&th);
-            let raw: Option<String> = conn.get(&key).await?;
-            if let Some(s) = raw {
-                if let Ok(mut rec) = serde_json::from_str::<RefreshRecord>(&s) {
-                    rec.revoked = true;
-                    let body = serde_json::to_string(&rec)?;
-                    let _: Result<(), _> = redis::cmd("SET")
-                        .arg(&key)
-                        .arg(body)
-                        .arg("KEEPTTL")
-                        .query_async(conn)
-                        .await;
-                }
-            }
-        }
-        Ok(())
+        self.revoke_family_tokens_only(conn, family_id).await
     }
 }
 
@@ -157,22 +190,34 @@ impl AuthStore for RedisAuthStore {
     ) -> StoreResult<UserRecord> {
         let record = UserRecord {
             username: username.to_string(),
-            password_hash: hash_password(password),
+            password_hash: hash_password_blocking(password).await?,
             tenant_id: tenant_id.to_string(),
             role: normalize_user_role(role, tenant_id),
             created_at: chrono::Utc::now().timestamp(),
         };
+        let body = serde_json::to_string(&record)?;
         let mut conn = self.conn().await?;
-        let created: Option<String> = redis::cmd("SET")
-            .arg(self.marker_key(username))
-            .arg("1")
-            .arg("NX")
-            .query_async(&mut conn)
+        // Atomically reserve the marker, store the record hash, and index the username
+        // so a failure cannot leave a marker without a user record (or vice versa).
+        let script = r#"
+if redis.call('SET', KEYS[1], '1', 'NX') == false then
+  return 0
+end
+redis.call('HSET', KEYS[2], 'record', ARGV[1])
+redis.call('SADD', KEYS[3], ARGV[2])
+return 1
+"#;
+        let created: i64 = redis::Script::new(script)
+            .key(self.marker_key(username))
+            .key(self.user_key(username))
+            .key(self.users_set_key())
+            .arg(&body)
+            .arg(username)
+            .invoke_async(&mut conn)
             .await?;
-        if created.is_none() {
+        if created != 1 {
             return Err(StoreError::Conflict("user already exists".into()));
         }
-        self.store_user_record(&record).await?;
         Ok(record)
     }
 
@@ -186,9 +231,18 @@ impl AuthStore for RedisAuthStore {
         let mut conn = self.conn().await?;
         let names: Vec<String> = conn.smembers(self.users_set_key()).await?;
         let mut out = Vec::with_capacity(names.len());
-        for n in names {
-            if let Some(u) = self.get_user(&n).await? {
-                out.push(u);
+        for chunk in names.chunks(200) {
+            let mut pipe = redis::pipe();
+            for name in chunk {
+                pipe.cmd("HMGET").arg(self.user_key(name)).arg("record");
+            }
+            let rows: Vec<Vec<Option<String>>> = pipe.query_async(&mut conn).await?;
+            for row in rows {
+                if let Some(Some(s)) = row.into_iter().next() {
+                    if let Ok(u) = serde_json::from_str::<UserRecord>(&s) {
+                        out.push(u);
+                    }
+                }
             }
         }
         out.sort_by(|a, b| a.username.cmp(&b.username));
@@ -201,7 +255,16 @@ impl AuthStore for RedisAuthStore {
         password: &str,
     ) -> StoreResult<Option<UserRecord>> {
         let rec = self.get_user(username).await?;
-        Ok(rec.filter(|r| verify_password(password, &r.password_hash)))
+        match rec {
+            Some(r) => {
+                if verify_password_blocking(password, &r.password_hash).await? {
+                    Ok(Some(r))
+                } else {
+                    Ok(None)
+                }
+            }
+            None => Ok(None),
+        }
     }
 
     async fn update_password(&self, username: &str, new_password: &str) -> StoreResult<()> {
@@ -209,7 +272,7 @@ impl AuthStore for RedisAuthStore {
             .get_user(username)
             .await?
             .ok_or_else(|| StoreError::NotFound("user not found".into()))?;
-        rec.password_hash = hash_password(new_password);
+        rec.password_hash = hash_password_blocking(new_password).await?;
         self.store_user_record(&rec).await?;
         Ok(())
     }
@@ -260,22 +323,32 @@ impl AuthStore for RedisAuthStore {
         let mut count = 0u64;
         for fam in families {
             let tokens: Vec<String> = conn.smembers(self.family_tokens_key(&fam)).await?;
-            for th in tokens {
-                let key = self.token_key(&th);
-                let raw: Option<String> = conn.get(&key).await?;
-                if let Some(s) = raw {
-                    if let Ok(mut rec) = serde_json::from_str::<RefreshRecord>(&s) {
-                        if !rec.revoked {
-                            count += 1;
-                            rec.revoked = true;
-                            let _: Result<(), _> = redis::cmd("SET")
-                                .arg(&key)
-                                .arg(serde_json::to_string(&rec)?)
-                                .arg("KEEPTTL")
-                                .query_async(&mut conn)
-                                .await;
+            for chunk in tokens.chunks(200) {
+                let mut get_pipe = redis::pipe();
+                for th in chunk {
+                    get_pipe.cmd("GET").arg(self.token_key(th));
+                }
+                let raws: Vec<Option<String>> = get_pipe.query_async(&mut conn).await?;
+                let mut set_pipe = redis::pipe();
+                let mut writes = 0usize;
+                for (th, raw) in chunk.iter().zip(raws) {
+                    if let Some(s) = raw {
+                        if let Ok(mut rec) = serde_json::from_str::<RefreshRecord>(&s) {
+                            if !rec.revoked {
+                                count += 1;
+                                rec.revoked = true;
+                                set_pipe
+                                    .cmd("SET")
+                                    .arg(self.token_key(th))
+                                    .arg(serde_json::to_string(&rec)?)
+                                    .arg("KEEPTTL");
+                                writes += 1;
+                            }
                         }
                     }
+                }
+                if writes > 0 {
+                    let _: () = set_pipe.query_async(&mut conn).await?;
                 }
             }
             self.revoke_family_conn(&mut conn, &fam).await?;
@@ -323,61 +396,69 @@ impl AuthStore for RedisAuthStore {
     async fn validate_and_rotate_refresh(&self, refresh_token: &str) -> StoreResult<RefreshRecord> {
         let token_hash = hash_refresh_token(refresh_token, &self.token_secret);
         let mut conn = self.conn().await?;
-        let raw: Option<String> = conn.get(self.token_key(&token_hash)).await?;
-        let raw = raw.ok_or_else(|| StoreError::Unauthorized("invalid refresh token".into()))?;
-        let mut rec: RefreshRecord = serde_json::from_str(&raw)
-            .map_err(|_| StoreError::Unauthorized("invalid refresh token".into()))?;
-        if self.is_family_revoked(&mut conn, &rec.family_id).await {
-            return Err(StoreError::Unauthorized(
-                "refresh token family revoked".into(),
-            ));
-        }
         let now = chrono::Utc::now().timestamp();
-        if rec.expires_at <= now {
-            rec.revoked = true;
-            let _: () = redis::cmd("SET")
-                .arg(self.token_key(&token_hash))
-                .arg(serde_json::to_string(&rec)?)
-                .arg("KEEPTTL")
-                .query_async(&mut conn)
-                .await?;
-            return Err(StoreError::Unauthorized("refresh token expired".into()));
-        }
-        if rec.revoked {
-            self.revoke_family_conn(&mut conn, &rec.family_id).await?;
-            return Err(StoreError::Unauthorized(
-                "refresh token reuse detected".into(),
-            ));
-        }
-        rec.revoked = true;
-        let body = serde_json::to_string(&rec)?;
+        // Single atomic Lua script: reads and marks the token revoked only if it is
+        // active and unexpired and its family is not revoked. On reuse it also marks
+        // the family revoked and revokes every token in that family before returning,
+        // so concurrent replays cannot slip in between flag-setting and family cleanup.
         let script = r#"
 local cur = redis.call('GET', KEYS[1])
-if not cur then return 0 end
-if string.find(cur, '"revoked":true', 1, true) then
-  redis.call('SET', KEYS[2], '1', 'EX', ARGV[2])
-  return -1
+if not cur then return {0, '', ''} end
+local ok, decoded = pcall(cjson.decode, cur)
+if not ok or type(decoded) ~= 'table' then return {0, '', ''} end
+local fam = tostring(decoded['family_id'] or '')
+local fam_key = ARGV[3] .. fam
+if redis.call('GET', fam_key) == '1' then return {-2, fam, ''} end
+local exp = tonumber(decoded['expires_at']) or 0
+if exp <= tonumber(ARGV[1]) then
+  decoded['revoked'] = true
+  redis.call('SET', KEYS[1], cjson.encode(decoded), 'KEEPTTL')
+  return {-3, fam, ''}
 end
-redis.call('SET', KEYS[1], ARGV[1], 'KEEPTTL')
-return 1
+if decoded['revoked'] == true then
+  redis.call('SET', fam_key, '1', 'EX', ARGV[2])
+  local members = redis.call('SMEMBERS', ARGV[4] .. fam)
+  for _, th in ipairs(members) do
+    local tkey = ARGV[5] .. th
+    local traw = redis.call('GET', tkey)
+    if traw then
+      local tok, trec = pcall(cjson.decode, traw)
+      if tok and type(trec) == 'table' and trec['revoked'] ~= true then
+        trec['revoked'] = true
+        redis.call('SET', tkey, cjson.encode(trec), 'KEEPTTL')
+      end
+    end
+  end
+  return {-1, fam, ''}
+end
+decoded['revoked'] = true
+local encoded = cjson.encode(decoded)
+redis.call('SET', KEYS[1], encoded, 'KEEPTTL')
+return {1, fam, encoded}
 "#;
-        let code: i64 = redis::Script::new(script)
+        let ftokens_prefix = format!("{}:ftokens:", self.prefix);
+        let token_prefix = format!("{}:refresh:", self.prefix);
+        let res: (i64, String, String) = redis::Script::new(script)
             .key(self.token_key(&token_hash))
-            .key(self.family_key(&rec.family_id))
-            .arg(&body)
+            .arg(now)
             .arg((self.refresh_ttl_s * 2).max(60))
+            .arg(self.family_key_prefix())
+            .arg(&ftokens_prefix)
+            .arg(&token_prefix)
             .invoke_async(&mut conn)
             .await
             .map_err(|e| StoreError::Backend(format!("redis rotation failed: {e}")))?;
-        if code == -1 {
-            self.revoke_family_conn(&mut conn, &rec.family_id).await?;
-            return Err(StoreError::Unauthorized(
+        let (code, _, updated_json) = res;
+        match code {
+            1 => Ok(serde_json::from_str(&updated_json)?),
+            -1 => Err(StoreError::Unauthorized(
                 "refresh token reuse detected".into(),
-            ));
+            )),
+            -2 => Err(StoreError::Unauthorized(
+                "refresh token family revoked".into(),
+            )),
+            -3 => Err(StoreError::Unauthorized("refresh token expired".into())),
+            _ => Err(StoreError::Unauthorized("invalid refresh token".into())),
         }
-        if code != 1 {
-            return Err(StoreError::Unauthorized("invalid refresh token".into()));
-        }
-        Ok(rec)
     }
 }

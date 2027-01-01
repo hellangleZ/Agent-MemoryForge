@@ -18,10 +18,13 @@ FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl tini && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --gid 10001 appuser && \
+    useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin appuser
 
 COPY --from=builder /app/target/release/amf /usr/local/bin/amf
 COPY --from=builder /app/target/release/amf-distill-worker /usr/local/bin/amf-distill-worker
+RUN chmod 0755 /usr/local/bin/amf /usr/local/bin/amf-distill-worker
 
 # Entrypoint behavior:
 # - Default (no args / `serve ...`): runs `amf serve` bound to $AMF_HOST / $AMF_PORT.
@@ -71,9 +74,11 @@ RUN printf '%s\n' \
     '    exec /usr/local/bin/amf "$@"' \
     '    ;;' \
     'esac' > /usr/local/bin/amf-entrypoint && \
-    chmod +x /usr/local/bin/amf-entrypoint
+    chmod 0755 /usr/local/bin/amf-entrypoint
 
-RUN mkdir -p /data/workspaces /app/.runtime /app/logs/full_chain
+RUN mkdir -p /data/workspaces /app/.runtime /app/logs/full_chain && \
+    chown -R appuser:appuser /data /app/.runtime /app/logs && \
+    chmod -R u+rwX,g+rwX /data /app/.runtime /app/logs
 VOLUME ["/data", "/app/.runtime"]
 WORKDIR /app
 
@@ -85,6 +90,8 @@ ENV AMF_HOST=0.0.0.0 \
     AGENT_MEMORY_FILE_ROOT=/data/workspaces \
     AMF_RUNTIME_DIR=/app/.runtime \
     RUST_LOG=info
+
+USER appuser
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=10 \
     CMD curl -fsS "http://127.0.0.1:${AMF_PORT:-8001}/healthz" || exit 1

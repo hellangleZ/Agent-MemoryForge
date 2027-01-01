@@ -10,6 +10,30 @@ use amf_store::{
 use serde_json::json;
 use std::process::Command;
 
+static AUTH_SECRET_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(v) => std::env::set_var(self.key, v),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
 #[test]
 fn normalize_role_and_pbkdf2_python_compatibility() {
     assert_eq!(normalize_user_role(Some("owner"), "t1"), "admin");
@@ -49,6 +73,8 @@ fn normalize_role_and_pbkdf2_python_compatibility() {
 
 #[tokio::test]
 async fn inmemory_auth_refresh_reuse_revokes_family() {
+    let _env_lock = AUTH_SECRET_ENV_LOCK.lock().await;
+    let _secret = EnvVarGuard::set("AUTH_REFRESH_TOKEN_HASH_SECRET", "parity-refresh-secret");
     let store = InMemoryAuthStore::new();
     store
         .create_user("u1", "pass1234", "t1", None)
@@ -106,9 +132,10 @@ async fn sqlite_auth_store_python_schema_and_migrations() {
 
 #[tokio::test]
 async fn sqlite_refresh_rotation_atomic_across_instances() {
+    let _env_lock = AUTH_SECRET_ENV_LOCK.lock().await;
+    let _secret = EnvVarGuard::set("AUTH_REFRESH_TOKEN_HASH_SECRET", "parity-refresh-secret");
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("auth.db");
-    std::env::set_var("AUTH_REFRESH_TOKEN_HASH_SECRET", "parity-refresh-secret");
     let s1 = SqliteAuthStore::open(&db).unwrap();
     s1.create_user("u1", "password123", "t1", None)
         .await
@@ -329,6 +356,8 @@ fn password_hash_custom_iterations_roundtrip() {
 async fn sqlite_auth_ignores_redis_mirror_and_blocks_account_takeover() {
     use amf_store::{AuthStore, StoreError};
 
+    let _env_lock = AUTH_SECRET_ENV_LOCK.lock().await;
+    let _secret = EnvVarGuard::set("AUTH_REFRESH_TOKEN_HASH_SECRET", "parity-refresh-secret");
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("auth.db");
     // If a mirror is configured, it must be ignored for reads and writes.
