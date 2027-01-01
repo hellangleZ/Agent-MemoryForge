@@ -376,13 +376,45 @@ async fn ensure_non_empty_stm_summary(
     provider: &dyn DistillProvider,
     parsed: &mut DistillResult,
 ) {
-    let has_final = parsed
-        .stm_summary
-        .get("final_answer")
-        .and_then(|v| v.as_str())
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    if has_final {
+    let non_blank = |key: &str| {
+        parsed
+            .stm_summary
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    };
+    if non_blank("summary") || non_blank("final_answer") || non_blank("user_request") {
+        // Normalize: ensure `summary` and the legacy-equal `final_answer` mirror each other.
+        let existing = parsed
+            .stm_summary
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                parsed
+                    .stm_summary
+                    .get("final_answer")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                parsed
+                    .stm_summary
+                    .get("user_request")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        if let Some(s) = existing {
+            parsed.stm_summary.insert("summary".into(), json!(s));
+            parsed.stm_summary.insert("final_answer".into(), json!(s));
+        }
         return;
     }
     let fallback_msgs = build_stm_checkpoint_messages(
@@ -412,6 +444,9 @@ async fn ensure_non_empty_stm_summary(
             )
         }
     };
+    parsed
+        .stm_summary
+        .insert("summary".into(), json!(text.trim()));
     parsed
         .stm_summary
         .insert("final_answer".into(), json!(text.trim()));
