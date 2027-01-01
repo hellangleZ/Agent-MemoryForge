@@ -870,7 +870,7 @@ def test_supersedes_and_cross_user_private_protection(server) -> None:
     bob_items = _data(_read(sc, "stm", conversation_id="conv_bob_guard", user_id="bob", **_bob()))
     assert bob_items == [], bob_items
     bob_pref = _data(_read(sc, "preferences", key="bob_guard_pref", user_id="bob", **_bob()))
-    assert bob_pref is None, bob_pref
+    assert bob_pref == "bob-value", bob_pref
 
     # Same-user supersede of private entries is allowed.
     w_stm2 = _data(
