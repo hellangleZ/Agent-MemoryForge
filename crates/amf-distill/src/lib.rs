@@ -13,8 +13,8 @@ pub mod worker;
 pub mod writer;
 
 pub use job::{
-    content_fingerprint, new_job, stable_job_id, DistillJob, DistillResult, KgRelation,
-    PreferenceCandidate, SemanticFact,
+    content_fingerprint, new_job, stable_job_id, DistillJob, DistillResult, PreferenceCandidate,
+    SemanticFact,
 };
 pub use parser::{build_distill_messages, build_stm_checkpoint_messages, parse_distill_output};
 pub use provider::{call_distill_llm, DistillLLMConfig, DistillProvider, HttpDistillProvider};
