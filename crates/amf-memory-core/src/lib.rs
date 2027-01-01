@@ -1,4 +1,5 @@
 mod byrag;
+pub mod canonical;
 pub mod byrag_docs;
 pub mod byrag_user_sync;
 mod context;

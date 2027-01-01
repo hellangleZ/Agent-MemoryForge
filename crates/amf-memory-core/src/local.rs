@@ -1740,7 +1740,7 @@ impl LocalFileBackend {
                     path_prefixes: Some(vec!["graph/relations/".into()]),
                     actor_user_id: None,
                     actor_role: None,
-                })
+            ..Default::default()})
                 .await;
         }
         Err(BackendError::unprocessable(
@@ -2419,7 +2419,7 @@ impl MemoryBackend for LocalFileBackend {
                                 scopes: q.scopes.clone(),
                                 actor_user_id,
                                 actor_role,
-                            })
+            ..Default::default()})
                             .await
                         }
                         "search" => {
@@ -2435,7 +2435,7 @@ impl MemoryBackend for LocalFileBackend {
                                 path_prefixes: q.path_prefixes.clone(),
                                 actor_user_id,
                                 actor_role,
-                            })
+            ..Default::default()})
                             .await
                         }
                         other => Err(BackendError::bad_request(format!(

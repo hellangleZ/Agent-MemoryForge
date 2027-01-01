@@ -138,6 +138,27 @@ pub struct WriteRequest {
     pub state: Option<Value>,
     #[serde(default)]
     pub ttl_s: Option<i64>,
+    /// Canonical per-tier JSON payload (alias `"json"`). Nullable time/supersedes fields inside
+    /// take precedence over top-level WriteRequest fields and `metadata` fallbacks.
+    #[serde(default, alias = "json", skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_from: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_to: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<Vec<String>>,
+    /// Opt-in automatic superseding of prior single-valued `semantic` relationships.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_supersede: Option<bool>,
     #[serde(default)]
     pub actor_user_id: Option<String>,
     #[serde(default)]
@@ -161,10 +182,26 @@ pub struct SearchRequest {
     pub memory_kinds: Option<Vec<String>>,
     #[serde(default)]
     pub path_prefixes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_at: Option<Value>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_superseded: bool,
+    /// Filter hits whose `relationship.subject` or `relationship.object` equals this entity (ASCII case-insensitive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
+    /// Filter hits whose canonical `relationship.relation` equals this predicate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
     #[serde(default)]
     pub actor_user_id: Option<String>,
     #[serde(default)]
     pub actor_role: Option<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl SearchRequest {
@@ -202,6 +239,18 @@ pub struct ReadRequest {
     pub top_k: Option<i64>,
     #[serde(default)]
     pub scopes: Option<Vec<String>>,
+    /// For `stm`: keep entries with `covers_to_turn <= max_turn - exclude_recent_turns`
+    /// (fall back to skipping the newest N entries when turn metadata is absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_recent_turns: Option<i64>,
+    /// System/record-time point-in-time filter (`recorded_at <= as_of`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<Value>,
+    /// Event/valid-time filter (`occurred_*` and `valid_from`/`valid_until` window).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_at: Option<Value>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_superseded: bool,
     #[serde(default)]
     pub actor_user_id: Option<String>,
     #[serde(default)]
@@ -298,6 +347,7 @@ pub struct ContextRequest {
     pub top_k: i64,
     #[serde(default)]
     pub semantic_top_k: Option<i64>,
+    /// Legacy ignored parameter (the `graph` memory tier was removed); accepted for JSON compatibility.
     #[serde(default)]
     pub graph_top_k: Option<i64>,
     #[serde(default = "default_stm_k")]
@@ -310,8 +360,10 @@ pub struct ContextRequest {
     pub include_stm: bool,
     #[serde(default = "default_true")]
     pub include_semantic: bool,
-    #[serde(default = "default_true")]
+    /// Legacy ignored flag (the `graph` memory tier was removed).
+    #[serde(default)]
     pub include_graph: bool,
+    /// Legacy ignored flag (the `wm` memory tier was removed).
     #[serde(default)]
     pub include_wm: bool,
     #[serde(default)]
@@ -322,10 +374,120 @@ pub struct ContextRequest {
     pub max_chars: usize,
     #[serde(default = "default_max_queries")]
     pub max_search_queries: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_recent_turns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_at: Option<Value>,
     #[serde(default)]
+    pub include_superseded: bool,
     pub actor_user_id: Option<String>,
     #[serde(default)]
     pub actor_role: Option<String>,
+}
+
+
+impl Default for SearchRequest {
+    fn default() -> Self {
+        Self {
+            tenant_id: String::new(),
+            workspace_id: String::new(),
+            query: String::new(),
+            top_k: default_top_k(),
+            tiers: None,
+            scopes: None,
+            memory_kinds: None,
+            path_prefixes: None,
+            as_of: None,
+            valid_at: None,
+            include_superseded: false,
+            entity: None,
+            relation: None,
+            actor_user_id: None,
+            actor_role: None,
+        }
+    }
+}
+
+impl Default for ReadRequest {
+    fn default() -> Self {
+        Self {
+            tenant_id: String::new(),
+            workspace_id: String::new(),
+            tier: String::new(),
+            conversation_id: None,
+            task_id: None,
+            user_id: None,
+            key: None,
+            query: None,
+            limit: None,
+            top_k: None,
+            scopes: None,
+            exclude_recent_turns: None,
+            as_of: None,
+            valid_at: None,
+            include_superseded: false,
+            actor_user_id: None,
+            actor_role: None,
+        }
+    }
+}
+
+impl Default for ContextRequest {
+    fn default() -> Self {
+        Self {
+            tenant_id: String::new(),
+            workspace_id: String::new(),
+            query: String::new(),
+            user_id: None,
+            conversation_id: None,
+            task_id: None,
+            system_prompt: None,
+            top_k: default_top_k(),
+            semantic_top_k: None,
+            graph_top_k: None,
+            stm_last_k: default_stm_k(),
+            preference_limit: default_pref_limit(),
+            include_preferences: true,
+            include_stm: true,
+            include_semantic: true,
+            include_graph: true,
+            include_wm: false,
+            include_sources: false,
+            fail_open: true,
+            max_chars: default_max_chars(),
+            max_search_queries: default_max_queries(),
+            exclude_recent_turns: None,
+            as_of: None,
+            valid_at: None,
+            include_superseded: false,
+            actor_user_id: None,
+            actor_role: None,
+        }
+    }
+}
+
+impl Default for ContextData {
+    fn default() -> Self {
+        Self {
+            messages: Vec::new(),
+            content: String::new(),
+            backend_calls: 0,
+            prefix_stable: true,
+            prompt_chars: 0,
+            degraded: false,
+            state: default_context_state(),
+            stable_prefix: String::new(),
+            dynamic_context: String::new(),
+        }
+    }
+}
+
+impl Default for RetrieveQuery {
+    fn default() -> Self {
+        Self::new("", "read")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,6 +504,14 @@ pub struct ContextData {
     /// Explicit outcome distinct from transport success: `ok`, `degraded`, or `empty`.
     #[serde(default = "default_context_state")]
     pub state: String,
+    /// Cache-stable prefix block containing only deterministic `## User Preferences`
+    /// (sorted by `key`); suitable for placement in the `system` prompt.
+    #[serde(default)]
+    pub stable_prefix: String,
+    /// Per-turn dynamic block (`## Relevant Semantic Facts` query-ranked +
+    /// `## Conversation History Summary` chronological STM chunks); place after conversation history.
+    #[serde(default)]
+    pub dynamic_context: String,
 }
 
 fn default_context_state() -> String {
@@ -378,6 +548,21 @@ pub struct RetrieveQuery {
     pub path_prefixes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_queries: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_recent_turns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_at: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_superseded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
+    /// Catch-all for additional per-query params forwarded verbatim into `queries[]` bodies.
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl RetrieveQuery {
@@ -398,6 +583,13 @@ impl RetrieveQuery {
             memory_kinds: None,
             path_prefixes: None,
             max_queries: None,
+            exclude_recent_turns: None,
+            as_of: None,
+            valid_at: None,
+            include_superseded: None,
+            entity: None,
+            relation: None,
+            extra: Map::new(),
         }
     }
 }
@@ -508,7 +700,7 @@ impl IndexHit {
 
 pub fn now_iso() -> String {
     chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S+00:00")
+        .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string()
 }
 pub fn utc_date() -> String {

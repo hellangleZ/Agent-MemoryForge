@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+amf-contract = { path = "../amf-contract" }
+chrono.workspace = true
 parking_lot.workspace = true
 once_cell.workspace = true
 regex.workspace = true
