@@ -1,5 +1,6 @@
 //! Execution loop and LLM response normalization matching `agent_memory_framework/execution_loop.py` and `llm.py`.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::future::Future;
 use std::pin::Pin;
@@ -8,12 +9,27 @@ use std::time::Instant;
 
 use crate::util::{compact_json_sorted, py_str};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NormalizedToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
-    pub raw_arguments: Value,
+}
+
+impl NormalizedToolCall {
+    /// Python `normalize_tool_calls` dict shape: `{"id", "name", "arguments"}`.
+    pub fn to_python_value(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "arguments": self.arguments,
+        })
+    }
+
+    /// Parsed arguments for execution (`execution_loop.py` parses JSON-string `arguments`).
+    pub fn parsed_arguments(&self) -> Value {
+        parse_tool_arguments(&self.arguments)
+    }
 }
 
 pub fn parse_tool_arguments(raw: &Value) -> Value {
@@ -29,7 +45,12 @@ pub fn normalize_tool_calls(response: &Value) -> anyhow::Result<Vec<NormalizedTo
     if response.is_null() {
         return Ok(Vec::new());
     }
-    if let Some(output) = response.get("output").and_then(Value::as_array) {
+    // Azure / Responses `output` array of `function_call` items:
+    // returns raw `arguments` (string or dict, may be None) like Python `llm.py`.
+    if let Some(out_field) = response.get("output") {
+        let Some(output) = out_field.as_array() else {
+            return Ok(Vec::new());
+        };
         let mut out = Vec::new();
         for item in output {
             if item.get("type").and_then(Value::as_str) == Some("function_call") {
@@ -41,11 +62,9 @@ pub fn normalize_tool_calls(response: &Value) -> anyhow::Result<Vec<NormalizedTo
                 if name.is_empty() {
                     anyhow::bail!("Invalid tool call: missing name");
                 }
-                let raw_arguments = item.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                let arguments = parse_tool_arguments(&raw_arguments);
+                let arguments = item.get("arguments").cloned().unwrap_or(Value::Null);
                 let id = item
                     .get("call_id")
-                    .or_else(|| item.get("id"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
@@ -53,50 +72,29 @@ pub fn normalize_tool_calls(response: &Value) -> anyhow::Result<Vec<NormalizedTo
                     id,
                     name,
                     arguments,
-                    raw_arguments,
                 });
             }
         }
-        if !out.is_empty() || response.get("output_text").is_none() {
-            return Ok(out);
-        }
+        return Ok(out);
     }
-    let tc_list = response
-        .get("tool_calls")
-        .cloned()
-        .or_else(|| {
-            response
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|c| c.first())
-                .and_then(|c| c.get("message"))
-                .and_then(|m| m.get("tool_calls"))
-                .cloned()
-        })
-        .or_else(|| {
-            response
-                .get("output")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    let items: Vec<Value> = arr
-                        .iter()
-                        .filter(|v| v.get("type").and_then(Value::as_str) == Some("function_call"))
-                        .cloned()
-                        .collect();
-                    if items.is_empty() {
-                        None
-                    } else {
-                        Some(Value::Array(items))
-                    }
-                })
-        });
+    if response.get("output_text").is_some() && response.get("tool_calls").is_none() {
+        return Ok(Vec::new());
+    }
+    let tc_list = response.get("tool_calls").cloned().or_else(|| {
+        response
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("tool_calls"))
+            .cloned()
+    });
     let Some(tc_val) = tc_list else {
         return Ok(Vec::new());
     };
     if tc_val.is_null() {
         return Ok(Vec::new());
     }
-    // Responses API function_call items may use name/arguments at top level.
     let arr = tc_val
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("Invalid tool_calls: expected list"))?;
@@ -109,17 +107,6 @@ pub fn normalize_tool_calls(response: &Value) -> anyhow::Result<Vec<NormalizedTo
             .get("function")
             .and_then(Value::as_object)
             .cloned()
-            .or_else(|| {
-                obj.get("name").map(|n| {
-                    let mut m = Map::new();
-                    m.insert("name".into(), n.clone());
-                    m.insert(
-                        "arguments".into(),
-                        obj.get("arguments").cloned().unwrap_or_else(|| json!("{}")),
-                    );
-                    m
-                })
-            })
             .ok_or_else(|| anyhow::anyhow!("Invalid tool call: missing function object"))?;
         let name = func_obj
             .get("name")
@@ -129,14 +116,9 @@ pub fn normalize_tool_calls(response: &Value) -> anyhow::Result<Vec<NormalizedTo
         if name.is_empty() {
             anyhow::bail!("Invalid tool call: missing function.name");
         }
-        let raw_arguments = func_obj
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let arguments = parse_tool_arguments(&raw_arguments);
+        let arguments = func_obj.get("arguments").cloned().unwrap_or(Value::Null);
         let id = obj
             .get("id")
-            .or_else(|| obj.get("call_id"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
@@ -144,7 +126,6 @@ pub fn normalize_tool_calls(response: &Value) -> anyhow::Result<Vec<NormalizedTo
             id,
             name,
             arguments,
-            raw_arguments,
         });
     }
     Ok(out)
@@ -426,7 +407,8 @@ impl ExecutionLoopRunner<'_> {
                 if tc.name.is_empty() {
                     continue;
                 }
-                let sig = format!("{}:{}", tc.name, compact_json_sorted(&tc.arguments));
+                let tc_args = parse_tool_arguments(&tc.arguments);
+                let sig = format!("{}:{}", tc.name, compact_json_sorted(&tc_args));
                 if last_tool_sig.as_deref() == Some(sig.as_str()) {
                     repeated_count += 1;
                 } else {
@@ -446,7 +428,7 @@ impl ExecutionLoopRunner<'_> {
                     event_type: "tool.start".into(),
                     tool_name: tc.name.clone(),
                     tool_call_id: tc.id.clone(),
-                    tool_args: tc.arguments.as_object().cloned(),
+                    tool_args: tc_args.as_object().cloned(),
                     ok: None,
                     duration_ms: None,
                     result_summary: None,
@@ -455,7 +437,7 @@ impl ExecutionLoopRunner<'_> {
                     cb(&hook_start);
                 }
                 let started = Instant::now();
-                let exec_fut = execute_tool(tc.name.clone(), tc.arguments.clone());
+                let exec_fut = execute_tool(tc.name.clone(), tc_args.clone());
                 let result = match tokio::time::timeout(
                     std::time::Duration::from_secs_f64(
                         self.config.tool_timeout_s.clamp(0.1, 600.0),
@@ -487,7 +469,7 @@ impl ExecutionLoopRunner<'_> {
                     cb(&hook_end);
                 }
 
-                let args_str = match &tc.raw_arguments {
+                let args_str = match &tc.arguments {
                     Value::String(s) => s.clone(),
                     other => serde_json::to_string(other).unwrap_or_else(|_| "{}".into()),
                 };
@@ -517,4 +499,200 @@ impl ExecutionLoopRunner<'_> {
 
 fn args_raw_placeholder(s: &str) -> String {
     s.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{LlmClient, TokenStream};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn normalize_tool_calls_azure_shape() {
+        let raw = json!({"output": [{"type": "function_call", "name": "search", "arguments": {"q": "x"}, "call_id": "id_1"}]});
+        let out = normalize_tool_calls(&raw).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].to_python_value(),
+            json!({"id": "id_1", "name": "search", "arguments": {"q": "x"}})
+        );
+        assert_eq!(out[0].arguments, json!({"q": "x"}));
+    }
+
+    #[test]
+    fn normalize_tool_calls_chat_completions_shape() {
+        let raw = json!({"tool_calls": [{"id": "id_2", "function": {"name": "lookup", "arguments": {"k": 1}}}]});
+        let out = normalize_tool_calls(&raw).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].to_python_value(),
+            json!({"id": "id_2", "name": "lookup", "arguments": {"k": 1}})
+        );
+    }
+
+    #[test]
+    fn normalize_tool_calls_nested_chat_completions_shape() {
+        let raw = json!({"choices": [{"message": {"tool_calls": [{"id": "id_3", "function": {"name": "lookup", "arguments": "{\"k\": 1}"}}]}}]});
+        let out = normalize_tool_calls(&raw).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to_python_value()["arguments"], "{\"k\": 1}");
+        assert_eq!(out[0].arguments, "{\"k\": 1}");
+        assert_eq!(out[0].parsed_arguments(), json!({"k": 1}));
+    }
+
+    #[test]
+    fn normalize_tool_calls_invalid_missing_name_raises() {
+        let raw = json!({"output": [{"type": "function_call", "name": null, "arguments": {"q": "x"}, "call_id": "c1"}]});
+        assert!(normalize_tool_calls(&raw).is_err());
+
+        let raw2 = json!({"tool_calls": [{"id": "x", "function": {"arguments": "{}"}}]});
+        assert!(normalize_tool_calls(&raw2).is_err());
+        assert!(normalize_tool_calls(
+            &json!({"tool_calls": [{"id": "x", "function": {"name": ""}}]})
+        )
+        .is_err());
+        assert!(normalize_tool_calls(&json!({"tool_calls": "not-a-list"})).is_err());
+        assert!(normalize_tool_calls(&json!({"tool_calls": ["not-dict"]})).is_err());
+        assert!(normalize_tool_calls(&json!({"tool_calls": [{"id": "x"}]})).is_err());
+        assert_eq!(normalize_tool_calls(&Value::Null).unwrap(), vec![]);
+        assert_eq!(
+            normalize_tool_calls(&json!({"tool_calls": null})).unwrap(),
+            vec![]
+        );
+        // Missing arguments defaults to Null (Python fn.get("arguments") -> None)
+        let no_args =
+            normalize_tool_calls(&json!({"tool_calls": [{"id": "a", "function": {"name": "f"}}]}))
+                .unwrap();
+        assert_eq!(no_args[0].to_python_value()["arguments"], Value::Null);
+    }
+
+    struct ScriptedLlm {
+        responses: std::sync::Mutex<Vec<Value>>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmClient for ScriptedLlm {
+        async fn complete(
+            &self,
+            _model: &str,
+            _messages: Vec<Value>,
+            _tools: &[Value],
+            _temperature: f64,
+        ) -> anyhow::Result<Value> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut q = self.responses.lock().unwrap();
+            if q.is_empty() {
+                Ok(json!({"choices": [{"message": {"content": "ok"}}]}))
+            } else {
+                Ok(q.remove(0))
+            }
+        }
+
+        async fn stream(
+            &self,
+            _model: &str,
+            _messages: Vec<Value>,
+            _tools: &[Value],
+            _temperature: f64,
+        ) -> anyhow::Result<TokenStream> {
+            anyhow::bail!("not used")
+        }
+    }
+
+    #[tokio::test]
+    async fn execution_loop_stops_repeated_identical_tool_calls_before_max_turns() {
+        let llm = ScriptedLlm {
+            responses: std::sync::Mutex::new(
+                (0..12)
+                    .map(|_| {
+                        json!({"tool_calls": [{"id": "call_repeat", "function": {"name": "repeat_me", "arguments": "{\"value\":\"same\"}"}}]})
+                    })
+                    .collect(),
+            ),
+            calls: AtomicUsize::new(0),
+        };
+        let executed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let executed_c = executed.clone();
+        let exec_cb: ToolExecCallback = std::sync::Arc::new(move |name: String, _args: Value| {
+            assert_eq!(name, "repeat_me");
+            executed_c.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(json!({"status": "success"})) })
+        });
+        let runner = ExecutionLoopRunner {
+            llm: &llm,
+            model: "m".into(),
+            tools: vec![json!({"type": "function", "name": "repeat_me"})],
+            temperature: 0.2,
+            config: ExecutionLoopConfig {
+                max_tool_turns: 12,
+                max_retries: 3,
+                repeated_tool_call_limit: 3,
+                tool_timeout_s: 30.0,
+            },
+            on_tool_hook: None,
+        };
+        let result = runner
+            .run(vec![json!({"role": "user", "content": "hi"})], exec_cb)
+            .await
+            .unwrap();
+        assert_eq!(executed.load(Ordering::SeqCst), 3);
+        assert!(result.contains("重复工具调用"), "got: {result}");
+        assert!(!result
+            .to_lowercase()
+            .contains("maximum number of tool calls"));
+    }
+
+    #[tokio::test]
+    async fn execution_loop_extracts_chat_completion_object_text() {
+        let llm = ScriptedLlm {
+            responses: std::sync::Mutex::new(vec![
+                json!({"choices": [{"message": {"content": "chat text"}}]}),
+            ]),
+            calls: AtomicUsize::new(0),
+        };
+        let exec_cb: ToolExecCallback =
+            std::sync::Arc::new(|_, _| Box::pin(async { Ok(json!(null)) }));
+        let runner = ExecutionLoopRunner {
+            llm: &llm,
+            model: "m".into(),
+            tools: vec![],
+            temperature: 0.2,
+            config: ExecutionLoopConfig::default(),
+            on_tool_hook: None,
+        };
+        let out = runner
+            .run(vec![json!({"role": "user", "content": "hi"})], exec_cb)
+            .await
+            .unwrap();
+        assert_eq!(out, "chat text");
+    }
+
+    #[tokio::test]
+    async fn execution_loop_zero_max_retries_still_calls_llm_once() {
+        let llm = ScriptedLlm {
+            responses: std::sync::Mutex::new(vec![json!({"output_text": "ok"})]),
+            calls: AtomicUsize::new(0),
+        };
+        let exec_cb: ToolExecCallback =
+            std::sync::Arc::new(|_, _| Box::pin(async { Ok(json!(null)) }));
+        let runner = ExecutionLoopRunner {
+            llm: &llm,
+            model: "m".into(),
+            tools: vec![],
+            temperature: 0.2,
+            config: ExecutionLoopConfig {
+                max_retries: 0,
+                ..ExecutionLoopConfig::default()
+            },
+            on_tool_hook: None,
+        };
+        let out = runner
+            .run(vec![json!({"role": "user", "content": "hi"})], exec_cb)
+            .await
+            .unwrap();
+        assert_eq!(out, "ok");
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+    }
 }

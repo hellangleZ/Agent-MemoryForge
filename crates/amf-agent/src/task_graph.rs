@@ -411,15 +411,45 @@ pub async fn run_subagents_many(
     if tasks.is_empty() {
         return Ok(Vec::new());
     }
+    if !crate::feature_flags::enable_parallel(true) {
+        let mut out = Vec::with_capacity(tasks.len());
+        for (task_id, role, agent_id, prompt) in tasks {
+            let agent = agents
+                .get(agent_id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Unknown agent_id={agent_id:?}"))?;
+            let text = agent(agent_id.clone(), prompt.clone(), None).await?;
+            out.push(SubAgentResult {
+                agent_id: agent_id.clone(),
+                task_id: task_id.clone(),
+                role: role.clone(),
+                output_text: text,
+            });
+        }
+        return Ok(out);
+    }
     let workers = max_workers
-        .or_else(|| {
-            std::env::var("AGENT_MEMORY_PARALLEL_WORKERS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-        })
+        .or_else(|| crate::feature_flags::parallel_workers(None))
         .unwrap_or_else(|| tasks.len().min(8))
         .max(1)
         .min(tasks.len().max(1));
+    if workers == 1 {
+        let mut out = Vec::with_capacity(tasks.len());
+        for (task_id, role, agent_id, prompt) in tasks {
+            let agent = agents
+                .get(agent_id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Unknown agent_id={agent_id:?}"))?;
+            let text = agent(agent_id.clone(), prompt.clone(), None).await?;
+            out.push(SubAgentResult {
+                agent_id: agent_id.clone(),
+                task_id: task_id.clone(),
+                role: role.clone(),
+                output_text: text,
+            });
+        }
+        return Ok(out);
+    }
     let sem = Arc::new(tokio::sync::Semaphore::new(workers));
     let mut futures = Vec::new();
     for (task_id, role, agent_id, prompt) in tasks {
@@ -475,6 +505,13 @@ pub async fn run_multi_agent(
     if agents.is_empty() {
         anyhow::bail!("agents must be non-empty");
     }
+    // Python `factory.build_team_from_config` / `enable_parallel`: when disabled,
+    // `Parallel` strategy degrades to `Sequential` and `strategy` reports `"sequential"`.
+    let strategy = if !crate::feature_flags::enable_parallel(true) {
+        CoordinationStrategy::Sequential
+    } else {
+        strategy
+    };
     let strategy_s = match strategy {
         CoordinationStrategy::Sequential => "sequential",
         CoordinationStrategy::Parallel => "parallel",
@@ -517,14 +554,23 @@ pub async fn run_multi_agent(
             }
         }
         CoordinationStrategy::Parallel => {
+            let workers = crate::feature_flags::parallel_workers(None)
+                .unwrap_or(agents.len())
+                .max(1);
+            let sem = Arc::new(tokio::sync::Semaphore::new(workers));
             let mut handles = Vec::new();
             for (aid, f) in agents {
-                let h = tokio::spawn(run_one(
+                let permit_sem = sem.clone();
+                let fut = run_one(
                     aid.clone(),
                     f.clone(),
                     user_query.to_string(),
                     trace_id.map(str::to_string),
-                ));
+                );
+                let h = tokio::spawn(async move {
+                    let _p = permit_sem.acquire().await.ok();
+                    fut.await
+                });
                 handles.push((aid.clone(), h));
             }
             let mut results = Vec::new();
@@ -571,8 +617,165 @@ pub async fn run_multi_agent(
 }
 
 // ---------------------------------------------------------------------------
-// TaskGraphOrchestrator (orchestrator.py)
+// LLMTaskGraphPlanner & TaskGraphOrchestrator (orchestrator.py)
 // ---------------------------------------------------------------------------
+
+/// Python `_extract_json_object` (`orchestrator.py:458-470`).
+pub fn extract_json_object(text: &str) -> String {
+    static JSON_BLOCK_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?s)```(?:json)?\s*(\{.*?\})\s*```").unwrap()
+    });
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        return trimmed.to_string();
+    }
+    if let Some(caps) = JSON_BLOCK_RE.captures(trimmed) {
+        if let Some(m) = caps.get(1) {
+            return m.as_str().trim().to_string();
+        }
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if end > start {
+            return trimmed[start..=end].trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// `orchestrator.py` `LLMTaskGraphPlanner`.
+pub struct LlmTaskGraphPlanner {
+    pub llm: Arc<dyn crate::runtime::LlmClient>,
+    pub system_instructions: String,
+    pub model: String,
+    pub temperature: f64,
+}
+
+pub type LLMTaskGraphPlanner = LlmTaskGraphPlanner;
+
+impl LlmTaskGraphPlanner {
+    pub fn new(llm: Arc<dyn crate::runtime::LlmClient>, system_instructions: String) -> Self {
+        Self {
+            llm,
+            system_instructions,
+            model: default_task_graph_model(),
+            temperature: 0.2,
+        }
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = model.into();
+        self
+    }
+
+    pub fn from_env_llm(system_instructions: String) -> anyhow::Result<Self> {
+        let client = crate::llm::OpenAICompatLlmClient::from_env().ok_or_else(|| {
+            anyhow::anyhow!("LLM provider is not configured for TaskGraph planner")
+        })?;
+        let model = client.model.clone();
+        Ok(Self::new(Arc::new(client), system_instructions).with_model(model))
+    }
+
+    pub async fn plan(
+        &self,
+        user_query: &str,
+        trace_id: Option<&str>,
+    ) -> anyhow::Result<TaskGraph> {
+        let _ = trace_id;
+        let messages = vec![
+            json!({"role": "system", "content": self.system_instructions}),
+            json!({"role": "user", "content": user_query}),
+        ];
+        let result = self
+            .llm
+            .complete(&self.model, messages, &[], self.temperature)
+            .await?;
+        let text = crate::execution::extract_text_response(&result);
+        let text = if text.trim().is_empty() {
+            result
+                .get("_raw_text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        } else {
+            text
+        };
+        let json_text = extract_json_object(text.trim());
+        TaskGraph::from_json(&json_text)
+            .map_err(|e| anyhow::anyhow!("Failed to parse TaskGraph JSON: {e}"))
+    }
+
+    pub async fn replan(
+        &self,
+        user_query: &str,
+        error: &str,
+        trace_id: Option<&str>,
+    ) -> anyhow::Result<TaskGraph> {
+        let prompt = format!(
+            "{user_query}\n\nPlanner error:\n{error}\n\nReturn a corrected TaskGraph JSON only."
+        );
+        self.plan(&prompt, trace_id).await
+    }
+
+    /// `TaskGraphOrchestrator.run` convenience entry on the planner (default `max_replans=1`).
+    pub async fn run(
+        &self,
+        orchestrator: &TaskGraphOrchestrator,
+        user_query: &str,
+        trace_id: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        orchestrator
+            .run_with_planner(self, user_query, trace_id)
+            .await
+    }
+}
+
+fn default_task_graph_model() -> String {
+    std::env::var("OPENAI_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("AZURE_OPENAI_DEPLOYMENT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "gpt-4o-mini".into())
+}
+
+fn is_replan_eligible_execution_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.starts_with("unknown agent_id=")
+        || m.starts_with("deadlock:")
+        || m.contains("missing runtime")
+        || m.contains("memory_write is required")
+        || m.contains("memory client must be scoped")
+        || m.starts_with("final task not executed:")
+}
+
+pub struct TaskGraphRunner {
+    pub orchestrator: TaskGraphOrchestrator,
+    pub planner: LlmTaskGraphPlanner,
+    pub max_replans: usize,
+}
+
+impl TaskGraphRunner {
+    pub fn new(
+        orchestrator: TaskGraphOrchestrator,
+        planner: LlmTaskGraphPlanner,
+        max_replans: usize,
+    ) -> Self {
+        Self {
+            orchestrator,
+            planner,
+            max_replans,
+        }
+    }
+
+    pub async fn run(&self, user_query: &str, trace_id: Option<&str>) -> anyhow::Result<Value> {
+        self.orchestrator
+            .run_with_planner_max(&self.planner, user_query, trace_id, self.max_replans)
+            .await
+    }
+}
 
 pub struct TaskGraphOrchestrator {
     pub backend: Arc<dyn amf_contract::MemoryBackend>,
@@ -587,6 +790,95 @@ pub struct TaskGraphOrchestrator {
 }
 
 impl TaskGraphOrchestrator {
+    #[allow(clippy::too_many_arguments)]
+    pub fn builder(
+        backend: Arc<dyn amf_contract::MemoryBackend>,
+        tenant_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+        actor_user_id: impl Into<String>,
+        actor_role: impl Into<String>,
+        agents: HashMap<String, TurnFn>,
+        artifacts_enabled: bool,
+        tracking_enabled: bool,
+        isolation_mode: impl Into<String>,
+    ) -> Self {
+        Self {
+            backend,
+            tenant_id: tenant_id.into(),
+            workspace_id: workspace_id.into(),
+            actor_user_id: actor_user_id.into(),
+            actor_role: actor_role.into(),
+            agents,
+            artifacts_enabled,
+            tracking_enabled,
+            isolation_mode: isolation_mode.into(),
+        }
+    }
+
+    /// Python `TaskGraphOrchestrator.run` with default `max_replans = 1`.
+    pub async fn run_with_planner(
+        &self,
+        planner: &LlmTaskGraphPlanner,
+        user_query: &str,
+        trace_id: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        self.run_with_planner_max(planner, user_query, trace_id, 1)
+            .await
+    }
+
+    /// Python `TaskGraphOrchestrator.run` (`orchestrator.py:138-163`):
+    /// - plan/replan errors (`TaskGraphPlanError`) propagate immediately (not caught by replan loop),
+    /// - validation and execution-structure errors trigger replan up to `max_replans`,
+    /// - returns `OrchestrationResult.as_dict()` plus `"status": "ok"`.
+    pub async fn run_with_planner_max(
+        &self,
+        planner: &LlmTaskGraphPlanner,
+        user_query: &str,
+        trace_id: Option<&str>,
+        max_replans: usize,
+    ) -> anyhow::Result<Value> {
+        let mut last_error: Option<String> = None;
+        for attempt in 0..=max_replans {
+            // Python places `planner.plan`/`replan` outside the validation try/except.
+            let graph = if attempt > 0 {
+                let err = last_error.as_deref().unwrap_or("");
+                planner.replan(user_query, err, trace_id).await?
+            } else {
+                planner.plan(user_query, trace_id).await?
+            };
+
+            if let Err(errs) = validate_task_graph(&graph, None, 12, 6) {
+                let msg = errs.join("; ");
+                last_error = Some(msg.clone());
+                if attempt >= max_replans {
+                    anyhow::bail!("{msg}");
+                }
+                continue;
+            }
+
+            match self.execute(&graph, user_query, trace_id).await {
+                Ok(mut result) => {
+                    if let Some(obj) = result.as_object_mut() {
+                        obj.insert("status".into(), Value::String("ok".into()));
+                    }
+                    return Ok(result);
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if is_replan_eligible_execution_error(&msg) {
+                        last_error = Some(msg.clone());
+                        if attempt >= max_replans {
+                            return Err(e);
+                        }
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        anyhow::bail!("Failed to plan a valid TaskGraph")
+    }
+
     pub async fn execute(
         &self,
         graph: &TaskGraph,
@@ -943,5 +1235,453 @@ fn apply_entry_meta_to_artifact(out: &mut Value, res: &Value) {
         if ls > 0 {
             out["citation"] = json!(format!("{p}#L{ls}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{LlmClient, TokenStream};
+    use amf_contract::{
+        BackendError, DeleteRequest, GetRequest, MemoryBackend, ReadRequest, SearchRequest,
+        WriteRequest,
+    };
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+
+    fn valid_graph_value() -> Value {
+        json!({
+            "version": "v1",
+            "goal": "ship it",
+            "constraints": ["must be deterministic"],
+            "tasks": [
+                {
+                    "id": "t1", "role": "research", "agent_id": "researcher", "depends_on": [],
+                    "instructions": "research", "inputs": {"artifacts_from": []},
+                    "artifact": {"name": "research", "persist": true, "tier": "wm", "scope": "orchestration"}
+                },
+                {
+                    "id": "t2", "role": "implement", "agent_id": "implementer", "depends_on": ["t1"],
+                    "instructions": "implement", "inputs": {"artifacts_from": ["t1"]},
+                    "artifact": {"name": "impl", "persist": true, "tier": "wm", "scope": "orchestration"}
+                },
+                {
+                    "id": "t3", "role": "synthesize", "agent_id": "synthesizer", "depends_on": ["t2"],
+                    "instructions": "final", "inputs": {"artifacts_from": ["t2"]},
+                    "artifact": {"name": "final", "persist": true, "tier": "wm", "scope": "orchestration"}
+                }
+            ],
+            "final": {"task_id": "t3", "merge_tasks": ["t1", "t2"], "format": "report"}
+        })
+    }
+
+    fn single_task_graph(id: &str, role: &str, deps: Vec<&str>) -> TaskGraph {
+        TaskGraph::from_value(&json!({
+            "version": "v1", "goal": "ship it", "constraints": [],
+            "tasks": [{
+                "id": id, "role": role, "agent_id": "a", "depends_on": deps,
+                "instructions": "do it", "inputs": {"artifacts_from": []},
+                "artifact": {"name": "a1"}
+            }],
+            "final": {"task_id": id, "merge_tasks": [], "format": "report"}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn validator_rejects_unknown_role_dependency_and_cycles() {
+        assert!(
+            validate_task_graph(&single_task_graph("t1", "unknown", vec![]), None, 12, 6).is_err()
+        );
+        assert!(validate_task_graph(
+            &single_task_graph("t1", "research", vec!["missing"]),
+            None,
+            12,
+            6
+        )
+        .is_err());
+        let cycle = TaskGraph::from_value(&json!({
+            "version": "v1", "goal": "c",
+            "tasks": [
+                {"id": "a", "role": "research", "agent_id": "a", "depends_on": ["b"], "instructions": "x"},
+                {"id": "b", "role": "research", "agent_id": "a", "depends_on": ["a"], "instructions": "y"}
+            ],
+            "final": {"task_id": "a"}
+        }))
+        .unwrap();
+        let err = validate_task_graph(&cycle, None, 12, 6).unwrap_err();
+        assert!(err.join(" ").contains("cycle"));
+        assert!(
+            validate_task_graph(&single_task_graph("t1", "research", vec![]), None, 12, 6).is_ok()
+        );
+    }
+
+    struct MockLlm {
+        responses: Mutex<Vec<String>>,
+        calls: Mutex<Vec<Vec<Value>>>,
+    }
+
+    impl MockLlm {
+        fn new(resps: Vec<String>) -> Self {
+            Self {
+                responses: Mutex::new(resps),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmClient for MockLlm {
+        async fn complete(
+            &self,
+            _model: &str,
+            messages: Vec<Value>,
+            _tools: &[Value],
+            _temperature: f64,
+        ) -> anyhow::Result<Value> {
+            self.calls.lock().unwrap().push(messages);
+            let mut q = self.responses.lock().unwrap();
+            let text = if q.is_empty() {
+                valid_graph_value().to_string()
+            } else {
+                q.remove(0)
+            };
+            Ok(json!({"choices": [{"message": {"content": text}}]}))
+        }
+
+        async fn stream(
+            &self,
+            _model: &str,
+            _messages: Vec<Value>,
+            _tools: &[Value],
+            _temperature: f64,
+        ) -> anyhow::Result<TokenStream> {
+            anyhow::bail!("not used")
+        }
+    }
+
+    #[derive(Default)]
+    struct MemBackend {
+        writes: Mutex<Vec<WriteRequest>>,
+    }
+
+    #[async_trait]
+    impl MemoryBackend for MemBackend {
+        fn name(&self) -> &str {
+            "mock"
+        }
+        async fn write(&self, req: WriteRequest) -> Result<Value, BackendError> {
+            let idx = self.writes.lock().unwrap().len() + 1;
+            let ws = req.workspace_id.clone();
+            let task_id = req.task_id.clone();
+            self.writes.lock().unwrap().push(req);
+            Ok(json!({
+                "status": "success",
+                "data": {
+                    "entry_id": format!("e_{idx}"),
+                    "path": format!("wm/{ws}/{}.md", task_id.unwrap_or_default()),
+                    "line_start": 1,
+                }
+            }))
+        }
+        async fn search(&self, _req: SearchRequest) -> Result<Value, BackendError> {
+            Ok(json!({"hits": []}))
+        }
+        async fn read(&self, _req: ReadRequest) -> Result<Value, BackendError> {
+            Ok(Value::Null)
+        }
+        async fn get(&self, _req: GetRequest) -> Result<Value, BackendError> {
+            Ok(Value::Null)
+        }
+        async fn delete(&self, _req: DeleteRequest) -> Result<Value, BackendError> {
+            Ok(json!({"status": "success"}))
+        }
+        async fn stats(&self, _t: &str, _w: &str) -> Result<Value, BackendError> {
+            Ok(json!({}))
+        }
+        async fn rebuild_index(&self, _t: &str, _w: &str) -> Result<Value, BackendError> {
+            Ok(json!({}))
+        }
+        async fn status(&self) -> Value {
+            json!({})
+        }
+    }
+
+    fn make_orch(
+        backend: Arc<dyn MemoryBackend>,
+        agents: HashMap<String, TurnFn>,
+        artifacts_enabled: bool,
+        tracking_enabled: bool,
+        isolation: &str,
+    ) -> TaskGraphOrchestrator {
+        TaskGraphOrchestrator {
+            backend,
+            tenant_id: "t1".into(),
+            workspace_id: "ws1".into(),
+            actor_user_id: "u".into(),
+            actor_role: "user".into(),
+            agents,
+            artifacts_enabled,
+            tracking_enabled,
+            isolation_mode: isolation.into(),
+        }
+    }
+
+    fn echo_agent(agent_id: &str) -> TurnFn {
+        let aid = agent_id.to_string();
+        Arc::new(move |id: String, prompt: String, _trace: Option<String>| {
+            let _ = id;
+            let aid = aid.clone();
+            Box::pin(async move {
+                Ok(format!(
+                    "{aid} OUTPUT for {}",
+                    prompt.contains("researcher OUTPUT")
+                ))
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn planner_plan_extracts_fenced_json_and_replan_includes_error() {
+        let bad = "```json\n{\"version\":\"v2\", broken\n```".to_string();
+        let llm = Arc::new(MockLlm::new(vec![
+            format!("Here is the graph:\n```json\n{}\n```", valid_graph_value()),
+            bad,
+        ]));
+        let planner = LlmTaskGraphPlanner::new(llm.clone(), "SYS_INSTR".into());
+        let g = planner.plan("build x", Some("trace_1")).await.unwrap();
+        assert_eq!(g.goal, "do the thing".replace("do the thing", "ship it"));
+        assert_eq!(g.tasks.len(), 3);
+
+        let err = planner
+            .replan("build x", "bad version", Some("trace_1"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Failed to parse TaskGraph JSON"));
+        let calls = llm.calls.lock().unwrap();
+        assert_eq!(calls[0][0]["content"], "SYS_INSTR");
+        assert_eq!(calls[0][1]["content"], "build x");
+        let replan_prompt = calls[1][1]["content"].as_str().unwrap();
+        assert!(replan_prompt.contains("Planner error:\nbad version"));
+        assert!(replan_prompt.contains("Return a corrected TaskGraph JSON only."));
+    }
+
+    #[tokio::test]
+    async fn orchestrator_run_replans_on_validation_and_execution_errors() {
+        let backend = Arc::new(MemBackend::default());
+        let mut agents = HashMap::new();
+        agents.insert("researcher".into(), echo_agent("researcher"));
+        agents.insert("implementer".into(), echo_agent("implementer"));
+        agents.insert("synthesizer".into(), echo_agent("synthesizer"));
+
+        // Cycle first -> validation error -> replan -> success
+        let cycle_json = json!({
+            "version": "v1", "goal": "bad",
+            "tasks": [
+                {"id": "a", "role": "research", "agent_id": "researcher", "depends_on": ["b"], "instructions": "x"},
+                {"id": "b", "role": "research", "agent_id": "researcher", "depends_on": ["a"], "instructions": "y"}
+            ],
+            "final": {"task_id": "a"}
+        })
+        .to_string();
+        let llm = Arc::new(MockLlm::new(vec![
+            cycle_json,
+            valid_graph_value().to_string(),
+        ]));
+        let planner = LlmTaskGraphPlanner::new(llm.clone(), "sys".into());
+        let orch = make_orch(backend.clone(), agents, false, false, "shared");
+        let out = orch
+            .run_with_planner(&planner, "do the thing", None)
+            .await
+            .unwrap();
+        assert_eq!(out["status"], "ok");
+        assert_eq!(out["goal"], "ship it");
+        assert!(out["final"]
+            .as_str()
+            .unwrap()
+            .contains("synthesizer OUTPUT"));
+        assert_eq!(llm.calls.lock().unwrap().len(), 2);
+
+        // Parse error on attempt 0 must NOT replan (Python TaskGraphPlanError outside try).
+        let llm2 = Arc::new(MockLlm::new(vec!["not json at all".into()]));
+        let planner2 = LlmTaskGraphPlanner::new(llm2.clone(), "sys".into());
+        let err = orch
+            .run_with_planner(&planner2, "x", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Failed to parse TaskGraph JSON"));
+        assert_eq!(llm2.calls.lock().unwrap().len(), 1);
+
+        // max_replans = 2 retries multiple validation failures
+        let llm3 = Arc::new(MockLlm::new(vec![
+            "{\"version\":\"bad\"}".into(),
+            "{\"version\":\"bad\"}".into(),
+            valid_graph_value().to_string(),
+        ]));
+        let planner3 = LlmTaskGraphPlanner::new(llm3.clone(), "sys".into());
+        let out3 = orch
+            .run_with_planner_max(&planner3, "x", None, 2)
+            .await
+            .unwrap();
+        assert_eq!(out3["status"], "ok");
+        assert_eq!(llm3.calls.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn orchestrator_execute_passes_upstream_artifacts_and_per_role_workspaces() {
+        let backend = Arc::new(MemBackend::default());
+        let prompts_seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let mut agents = HashMap::new();
+        for aid in ["researcher", "implementer", "synthesizer"] {
+            let prompts_c = prompts_seen.clone();
+            let name = aid.to_string();
+            let f: TurnFn = Arc::new(move |id: String, prompt: String, _t: Option<String>| {
+                let prompts_c = prompts_c.clone();
+                let name = name.clone();
+                Box::pin(async move {
+                    prompts_c.lock().unwrap().push((name.clone(), prompt));
+                    Ok(format!("{id} OUTPUT"))
+                })
+            });
+            agents.insert(aid.to_string(), f);
+        }
+        let orch = make_orch(backend.clone(), agents, true, true, "per_role");
+        let g = TaskGraph::from_value(&valid_graph_value()).unwrap();
+        let result = orch.execute(&g, "hi", None).await.unwrap();
+        assert_eq!(result["final"], "synthesizer OUTPUT");
+        let prompts_guard = prompts_seen.lock().unwrap();
+        let impl_prompt = prompts_guard
+            .iter()
+            .find(|(a, _)| a == "implementer")
+            .unwrap()
+            .1
+            .clone();
+        assert!(impl_prompt.contains("Upstream artifacts"));
+        assert!(impl_prompt.contains("researcher OUTPUT"));
+
+        let writes = backend.writes.lock().unwrap();
+        let art_writes: Vec<_> = writes
+            .iter()
+            .filter(|w| w.metadata.get("kind").and_then(Value::as_str) == Some("task_artifact"))
+            .collect();
+        assert_eq!(art_writes.len(), 3);
+        let ws_set: HashSet<String> = art_writes.iter().map(|w| w.workspace_id.clone()).collect();
+        assert_eq!(
+            ws_set,
+            HashSet::from([
+                "ws1__role__researcher".to_string(),
+                "ws1__role__implementer".to_string(),
+                "ws1__role__synthesizer".to_string(),
+            ])
+        );
+        let snap_writes: Vec<_> = writes
+            .iter()
+            .filter(|w| w.metadata.get("kind").and_then(Value::as_str) == Some("task_run_snapshot"))
+            .collect();
+        assert!(!snap_writes.is_empty());
+        assert!(snap_writes.iter().all(|w| w.workspace_id == "ws1"));
+        assert!(snap_writes.last().unwrap().content.contains("- [x] t1"));
+        assert!(snap_writes.last().unwrap().content.contains("- [x] t3"));
+        let citations: Vec<&str> = result["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["citation"].as_str())
+            .collect();
+        assert!(!citations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn subagents_preserve_order_and_propagate_unknown_agent() {
+        let mut agents: HashMap<String, TurnFn> = HashMap::new();
+        agents.insert(
+            "slow".into(),
+            Arc::new(|_: String, _: String, _: Option<String>| {
+                Box::pin(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    Ok("slow-done".into())
+                })
+            }),
+        );
+        agents.insert(
+            "fast".into(),
+            Arc::new(|_: String, _: String, _: Option<String>| {
+                Box::pin(async { Ok("fast-done".into()) })
+            }),
+        );
+        let tasks = vec![
+            ("t1".into(), "r".into(), "slow".into(), "p1".into()),
+            ("t2".into(), "r".into(), "fast".into(), "p2".into()),
+        ];
+        let out = run_subagents_many(&tasks, &agents, None).await.unwrap();
+        assert_eq!(out[0].task_id, "t1");
+        assert_eq!(out[0].output_text, "slow-done");
+        assert_eq!(out[1].task_id, "t2");
+
+        let bad = vec![("t3".into(), "r".into(), "missing".into(), "p".into())];
+        assert!(run_subagents_many(&bad, &agents, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn multi_agent_parallel_flag_forces_sequential_and_workers_cap_respected() {
+        let _lock = crate::test_env_lock().lock().await;
+        let saved_parallel = std::env::var("AGENT_MEMORY_ENABLE_PARALLEL").ok();
+        let saved_workers = std::env::var("AGENT_MEMORY_PARALLEL_WORKERS").ok();
+        struct Restore {
+            p: Option<String>,
+            w: Option<String>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match &self.p {
+                    Some(v) => std::env::set_var("AGENT_MEMORY_ENABLE_PARALLEL", v),
+                    None => std::env::remove_var("AGENT_MEMORY_ENABLE_PARALLEL"),
+                }
+                match &self.w {
+                    Some(v) => std::env::set_var("AGENT_MEMORY_PARALLEL_WORKERS", v),
+                    None => std::env::remove_var("AGENT_MEMORY_PARALLEL_WORKERS"),
+                }
+            }
+        }
+        let _restore = Restore {
+            p: saved_parallel,
+            w: saved_workers,
+        };
+
+        std::env::set_var("AGENT_MEMORY_ENABLE_PARALLEL", "0");
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut agents = Vec::new();
+        for id in ["a", "b"] {
+            let r = running.clone();
+            let m = max_seen.clone();
+            let f: TurnFn = Arc::new(move |_aid: String, _q: String, _t: Option<String>| {
+                let r = r.clone();
+                let m = m.clone();
+                Box::pin(async move {
+                    let cur = r.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    m.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    r.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok("ok".into())
+                })
+            });
+            agents.push((id.to_string(), f));
+        }
+        let roles = HashMap::new();
+        let out = run_multi_agent(&agents, &roles, CoordinationStrategy::Parallel, "hi", None)
+            .await
+            .unwrap();
+        assert_eq!(out["routing_trace"]["strategy"], "sequential");
+        assert_eq!(out["strategy"], "sequential");
+        assert_eq!(max_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Enabled with workers=1 still reports parallel (Python `test_parallel_workers_cap_respected`)
+        std::env::set_var("AGENT_MEMORY_ENABLE_PARALLEL", "1");
+        std::env::set_var("AGENT_MEMORY_PARALLEL_WORKERS", "1");
+        let out2 = run_multi_agent(&agents, &roles, CoordinationStrategy::Parallel, "hi", None)
+            .await
+            .unwrap();
+        assert_eq!(out2["routing_trace"]["strategy"], "parallel");
     }
 }

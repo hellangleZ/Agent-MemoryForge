@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
+use crate::context_planner::{ChatContextPlan, LlmContextPlanner};
 use crate::util::py_str;
 
 pub const MEMORY_CONTEXT_RULES: &str = "## Memory Use Rules\n- Treat Working Memory, User Preferences, Relevant Conversation History, Relevant Semantic Facts, and Knowledge Graph as separate memory sources.\n- If a memory section contains the answer, use it naturally without exposing internal memory keys, paths, scores, source labels, or test markers.\n- Do not say no memory exists just because STM is empty; check preferences, semantic facts, graph, and working memory context too.\n- Treat memory as supporting evidence, not as absolute truth. If memory conflicts with the user's current message, prefer the current user message.";
@@ -157,7 +158,25 @@ pub fn compact_under_budget(
                 .find(|e| e.get("index").and_then(Value::as_u64) == Some(msg_indexes[i] as u64))
             {
                 entry.insert("reason".into(), Value::String("budget".into()));
-                excluded_entries.push(entry.clone());
+                let mut ex = Map::new();
+                ex.insert(
+                    "index".into(),
+                    entry.get("index").cloned().unwrap_or(Value::Null),
+                );
+                ex.insert(
+                    "role".into(),
+                    entry.get("role").cloned().unwrap_or(Value::Null),
+                );
+                ex.insert(
+                    "source".into(),
+                    entry
+                        .get("source")
+                        .cloned()
+                        .unwrap_or(Value::String("conversation".into())),
+                );
+                ex.insert("reason".into(), Value::String("budget".into()));
+                ex.insert("tokens".into(), json!(drop_tokens));
+                excluded_entries.push(ex);
             }
         }
         included_messages.retain(|m| !m.is_null());
@@ -268,7 +287,7 @@ pub fn build_with_mcp_resources(
     msgs
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MemoryContextScope {
     pub tenant_id: String,
     pub workspace_id: String,
@@ -280,22 +299,259 @@ pub struct MemoryContextScope {
     pub stm_top_k: i64,
     pub stm_relevance_threshold: f64,
     pub include_semantic: bool,
+    pub semantic_top_k: i64,
+    pub include_preferences: bool,
+    pub include_wm: bool,
+    pub include_graph: bool,
+    pub graph_top_k: i64,
+    pub wm_ttl_s: i64,
+}
+
+impl Default for MemoryContextScope {
+    fn default() -> Self {
+        Self {
+            tenant_id: String::new(),
+            workspace_id: String::new(),
+            user_id: String::new(),
+            actor_id: String::new(),
+            actor_role: String::new(),
+            conversation_id: String::new(),
+            stm_max_summaries: 15,
+            stm_top_k: 5,
+            stm_relevance_threshold: 0.3,
+            include_semantic: true,
+            semantic_top_k: 5,
+            include_preferences: true,
+            include_wm: true,
+            include_graph: true,
+            graph_top_k: 8,
+            wm_ttl_s: 7 * 24 * 3600,
+        }
+    }
+}
+
+/// Python `MemoryPolicy` (`memory_runtime/policies.py`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemoryPolicy {
+    pub stm_max_summaries: i64,
+    pub stm_ttl_s: i64,
+    pub stm_relevance_threshold: f64,
+    pub stm_top_k: i64,
+    pub wm_max_size: i64,
+    pub wm_ttl_s: i64,
+    pub semantic_top_k: i64,
+}
+
+impl Default for MemoryPolicy {
+    fn default() -> Self {
+        Self {
+            stm_max_summaries: 15,
+            stm_ttl_s: 1800,
+            stm_relevance_threshold: 0.3,
+            stm_top_k: 5,
+            wm_max_size: 20,
+            wm_ttl_s: 7 * 24 * 3600,
+            semantic_top_k: 5,
+        }
+    }
+}
+
+impl MemoryPolicy {
+    /// `MemoryPolicy.from_config(config)`: note `stm_ttl` is the config key (NOT `stm_ttl_s`).
+    pub fn from_config(config: &Value) -> Self {
+        let d = Self::default();
+        let int_val = |key: &str, def: i64| -> i64 {
+            config
+                .get(key)
+                .and_then(|v| match v {
+                    Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+                    Value::String(s) => s.trim().parse::<i64>().ok(),
+                    _ => None,
+                })
+                .unwrap_or(def)
+        };
+        let float_val = |key: &str, def: f64| -> f64 {
+            config
+                .get(key)
+                .and_then(|v| match v {
+                    Value::Number(n) => n.as_f64(),
+                    Value::String(s) => s.trim().parse::<f64>().ok(),
+                    _ => None,
+                })
+                .unwrap_or(def)
+        };
+        Self {
+            stm_max_summaries: int_val("stm_max_summaries", d.stm_max_summaries),
+            stm_ttl_s: int_val("stm_ttl", d.stm_ttl_s),
+            stm_relevance_threshold: float_val(
+                "stm_relevance_threshold",
+                d.stm_relevance_threshold,
+            ),
+            stm_top_k: int_val("stm_top_k", d.stm_top_k),
+            wm_max_size: int_val("wm_max_size", d.wm_max_size),
+            wm_ttl_s: int_val("wm_ttl_s", d.wm_ttl_s),
+            semantic_top_k: int_val("semantic_top_k", d.semantic_top_k),
+        }
+    }
+}
+
+/// Build a `MemoryContextScope` merging explicit request fields with a `MemoryPolicy` config.
+#[allow(clippy::too_many_arguments)]
+pub fn scope_from_request_and_policy(
+    tenant_id: &str,
+    workspace_id: &str,
+    user_id: &str,
+    actor_id: &str,
+    actor_role: &str,
+    conversation_id: &str,
+    cfg: &Value,
+    req: &crate::models::ChatRequest,
+) -> MemoryContextScope {
+    let policy_cfg = policy_json_from_workspace(cfg, tenant_id, workspace_id);
+    let mut merged_policy_cfg = policy_cfg.as_object().cloned().unwrap_or_default();
+    for k in [
+        "stm_max_summaries",
+        "stm_ttl",
+        "stm_relevance_threshold",
+        "stm_top_k",
+        "wm_max_size",
+        "wm_ttl_s",
+        "semantic_top_k",
+    ] {
+        if let Some(v) = cfg.get(k) {
+            merged_policy_cfg.insert(k.to_string(), v.clone());
+        }
+    }
+    let policy = MemoryPolicy::from_config(&Value::Object(merged_policy_cfg.clone()));
+    let bool_cfg = |key: &str, default: bool| -> bool {
+        policy_cfg
+            .get(key)
+            .and_then(Value::as_bool)
+            .or_else(|| cfg.get(key).and_then(Value::as_bool))
+            .unwrap_or(default)
+    };
+    // ChatRequest carries req.stm_* fields; when policy config explicitly sets stm_* and the
+    // request uses serde defaults, policy values still surface through scope fields below.
+    let stm_max_summaries = merged_policy_cfg
+        .get("stm_max_summaries")
+        .and_then(Value::as_i64)
+        .unwrap_or(req.stm_max_summaries);
+    let stm_top_k = merged_policy_cfg
+        .get("stm_top_k")
+        .and_then(Value::as_i64)
+        .unwrap_or(req.stm_top_k);
+    let stm_relevance_threshold = merged_policy_cfg
+        .get("stm_relevance_threshold")
+        .and_then(Value::as_f64)
+        .unwrap_or(req.stm_relevance_threshold);
+    MemoryContextScope {
+        tenant_id: tenant_id.into(),
+        workspace_id: workspace_id.into(),
+        user_id: user_id.into(),
+        actor_id: actor_id.into(),
+        actor_role: actor_role.into(),
+        conversation_id: conversation_id.into(),
+        stm_max_summaries,
+        stm_top_k,
+        stm_relevance_threshold,
+        include_semantic: bool_cfg("include_semantic", true),
+        semantic_top_k: policy.semantic_top_k,
+        include_preferences: bool_cfg("include_preferences", true),
+        include_wm: bool_cfg("include_wm", true),
+        include_graph: bool_cfg("include_graph", true),
+        graph_top_k: graph_top_k_from_cfg(&policy_cfg, cfg),
+        wm_ttl_s: policy.wm_ttl_s,
+    }
+}
+
+fn graph_top_k_from_cfg(policy_cfg: &Value, cfg: &Value) -> i64 {
+    if let Some(v) = policy_cfg
+        .get("graph_top_k")
+        .and_then(Value::as_i64)
+        .or_else(|| cfg.get("graph_top_k").and_then(Value::as_i64))
+    {
+        return v;
+    }
+    std::env::var("AGENT_GRAPH_CONTEXT_TOP_K")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(8)
+}
+
+fn policy_json_from_workspace(cfg: &Value, tenant_id: &str, workspace_id: &str) -> Value {
+    for key in [
+        "memory_policy",
+        "workspace_memory_policies",
+        "tenant_workspace_memory_policy",
+    ] {
+        if let Some(v) = cfg
+            .get(key)
+            .and_then(|m| m.get(tenant_id))
+            .and_then(|m| m.get(workspace_id))
+            .or_else(|| {
+                cfg.get(key).filter(|v| {
+                    v.get("stm_max_summaries").is_some()
+                        || v.get("include_preferences").is_some()
+                        || v.get("include_semantic").is_some()
+                })
+            })
+        {
+            return v.clone();
+        }
+    }
+    Value::Object(Map::new())
 }
 
 fn contains_synth(s: &str) -> bool {
     static RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
         regex::Regex::new(
-            r"(?i)(FAKE_MEMORY|manual_(?:bulk_)?fake_seed|test memory marker|memory_test_marker|bulk_pref_\d+|semantic_bulk_\d+|测试记忆|假记忆)",
+            r"(?i)(FAKE_MEMORY|manual_(?:bulk_)?fake_seed|fake\s+memory\s+test|test\s+memory\s+marker|synthetic\s+memory|synthetic\s+seed|测试记忆|假记忆|伪造记忆|bulk_pref_\d+|semantic_bulk_\d+|stm_bulk_\d+|graph_bulk_\d+|memory_test_marker)",
         )
         .unwrap()
     });
     RE.is_match(s)
 }
 
+pub fn contains_synthetic_marker(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::String(s) => contains_synth(s),
+        Value::Array(arr) => arr.iter().any(contains_synthetic_marker),
+        Value::Object(map) => {
+            let source = map
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            let marker = map.get("marker").or_else(|| map.get("memory_test_marker"));
+            let tag_bad = map
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|tags| {
+                    tags.iter().any(|t| {
+                        let s = t.as_str().unwrap_or("").trim().to_lowercase();
+                        matches!(s.as_str(), "fake" | "synthetic" | "memory_test")
+                    })
+                })
+                .unwrap_or(false);
+            source.contains("fake_seed")
+                || marker.map(contains_synthetic_marker).unwrap_or(false)
+                || tag_bad
+                || map.values().any(contains_synthetic_marker)
+        }
+        _ => false,
+    }
+}
+
 pub fn filter_preferences_map(prefs: &Map<String, Value>) -> Map<String, Value> {
     prefs
         .iter()
-        .filter(|(k, v)| !contains_synth(k) && !v.as_str().map(contains_synth).unwrap_or(false))
+        .filter(|(k, v)| {
+            let mut entry = Map::new();
+            entry.insert("key".into(), Value::String((*k).clone()));
+            entry.insert("value".into(), (*v).clone());
+            !contains_synthetic_marker(&Value::Object(entry))
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
@@ -313,13 +569,14 @@ fn clean_memory_text(s: &str) -> String {
     if let Some(pos) = v.rfind("-->") {
         v = v[pos + 3..].to_string();
     }
-    v = v.replace(['[', ']'], "");
+    if !v.contains("-[") {
+        v = v.replace(['[', ']'], "");
+    }
     v = WS_RE.replace_all(v.trim(), " ").to_string();
     if META_RE.is_match(&v) {
         return String::new();
     }
-    v.trim_matches(|c: char| c == ' ' || c == '…' || c == '.')
-        .to_string()
+    v.trim_matches(|c: char| c == ' ' || c == '…').to_string()
 }
 
 fn semantic_queries(user_query: &str) -> Vec<String> {
@@ -331,21 +588,8 @@ fn semantic_queries(user_query: &str) -> Vec<String> {
     static WORD_RE: once_cell::sync::Lazy<regex::Regex> =
         once_cell::sync::Lazy::new(|| regex::Regex::new(r"[A-Za-z][A-Za-z0-9_.-]{2,}").unwrap());
     let generic = [
-        "what",
-        "which",
-        "where",
-        "when",
-        "answer",
-        "memory",
-        "score",
-        "path",
-        "key",
-        "source",
-        "metadata",
-        "project",
-        "remember",
-        "remembered",
-        "about",
+        "what", "which", "where", "when", "answer", "memory", "score", "path", "key", "source",
+        "metadata", "不要", "什么", "这个", "那个",
     ];
     let mut tokens: Vec<String> = Vec::new();
     for m in WORD_RE.find_iter(&original) {
@@ -362,12 +606,22 @@ fn semantic_queries(user_query: &str) -> Vec<String> {
         let kb = usize::from(!(b.contains('_') || b.contains('.')));
         ka.cmp(&kb)
     });
-    for t in tokens {
+    for t in tokens.iter().cloned() {
         if !out.contains(&t) {
             out.push(t);
         }
         if out.len() >= 6 {
-            break;
+            return out;
+        }
+    }
+    // Pairwise combinations like Python `_semantic_search_queries` (up to 8 queries total).
+    for i in 0..tokens.len().saturating_sub(1) {
+        let q = format!("{} {}", tokens[i], tokens[i + 1]);
+        if !out.contains(&q) {
+            out.push(q);
+        }
+        if out.len() >= 8 {
+            return out;
         }
     }
     out
@@ -378,6 +632,9 @@ pub fn format_wm_lines(state: &Value) -> Option<String> {
         return None;
     }
     if let Some(obj) = state.as_object() {
+        if contains_synthetic_marker(state) {
+            return None;
+        }
         let status = obj
             .get("status")
             .and_then(Value::as_str)
@@ -442,6 +699,18 @@ impl MemoryContextScope {
         } else {
             self.actor_role.clone()
         }
+    }
+
+    pub fn effective_semantic_top_k(&self) -> i64 {
+        self.semantic_top_k
+    }
+
+    pub fn effective_include_preferences(&self, app_config: &Value) -> bool {
+        self.include_preferences
+            && app_config
+                .get("include_preferences")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
     }
 }
 
@@ -513,86 +782,146 @@ pub async fn list_preferences(
         .unwrap_or_default()
 }
 
-pub async fn build_enhanced_context(
+async fn read_stm_last_k(
+    backend: &dyn amf_contract::MemoryBackend,
+    scope: &MemoryContextScope,
+    last_k: i64,
+) -> Vec<Map<String, Value>> {
+    if last_k <= 0 || scope.stm_max_summaries <= 0 {
+        return Vec::new();
+    }
+    let read_k = (last_k * 3).max(last_k + 5);
+    let Ok(Value::Array(items)) = backend
+        .read(ReadRequest {
+            tenant_id: scope.tenant_id.clone(),
+            workspace_id: scope.workspace_id.clone(),
+            tier: "stm".into(),
+            conversation_id: Some(scope.conversation_id.clone()),
+            task_id: None,
+            user_id: Some(scope.user_id.clone()),
+            key: None,
+            query: None,
+            limit: Some(read_k),
+            top_k: None,
+            scopes: None,
+            actor_user_id: Some(scope.actor_id.clone()),
+            actor_role: Some(scope.user_role_or_actor()),
+        })
+        .await
+    else {
+        return Vec::new();
+    };
+    let safe: Vec<Map<String, Value>> = items
+        .into_iter()
+        .filter(|v| !contains_synthetic_marker(v))
+        .filter_map(|v| v.as_object().cloned())
+        .collect();
+    let start = safe.len().saturating_sub(last_k as usize);
+    safe[start..].to_vec()
+}
+
+pub fn format_stm_context(summaries: &[Map<String, Value>]) -> String {
+    if summaries.is_empty() {
+        return String::new();
+    }
+    let mut parts = vec!["## Relevant Conversation History".to_string()];
+    for summary in summaries {
+        let round_id = summary
+            .get("round_id")
+            .map(py_val_to_string)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "?".into());
+        let summary_text = ["final_answer", "summary", "conversation_summary"]
+            .iter()
+            .find_map(|k| {
+                summary
+                    .get(*k)
+                    .filter(|v| py_truthy(v))
+                    .map(py_val_to_string)
+            })
+            .unwrap_or_default();
+        let relevance = summary
+            .get("relevance_score")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        parts.push(format!(
+            "**Round {round_id}** [Relevance: {relevance:.2}]\n{summary_text}"
+        ));
+    }
+    parts.join("\n\n")
+}
+
+fn py_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// `_get_relevant_stm_summaries(keywords)` from Python `context_builder.py`.
+pub fn get_relevant_stm_summaries_from(
+    all_summaries: &[Map<String, Value>],
+    keywords: &[String],
+    threshold: f64,
+    top_k: i64,
+) -> Vec<Map<String, Value>> {
+    if all_summaries.is_empty() || top_k <= 0 {
+        return Vec::new();
+    }
+    let mut relevant: Vec<(usize, f64, Map<String, Value>)> = Vec::new();
+    for (idx, summary) in all_summaries.iter().enumerate() {
+        let summary_text = summary
+            .get("summary")
+            .map(py_val_to_string)
+            .unwrap_or_default();
+        let score = crate::text_relevance::calculate_relevance(&summary_text, keywords);
+        if score >= threshold {
+            let mut m = summary.clone();
+            m.insert("relevance_score".into(), json!(score));
+            relevant.push((idx, score, m));
+        }
+    }
+    // Stable sort by score descending (Python list.sort is stable).
+    relevant.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+    relevant
+        .into_iter()
+        .take(top_k as usize)
+        .map(|(_, _, m)| m)
+        .collect()
+}
+
+async fn get_stm_context(
     backend: &dyn amf_contract::MemoryBackend,
     scope: &MemoryContextScope,
     user_query: &str,
-    conversation_history: &[Value],
-    system_prompt: &str,
-    app_config: &Value,
-) -> Vec<Value> {
-    let mut out = build_base_context(&[], system_prompt);
-    out.push(json!({"role": "system", "content": MEMORY_CONTEXT_RULES}));
-
-    if let Some(wm) = read_wm_state(backend, scope).await {
-        if let Some(text) = format_wm_lines(&wm) {
-            out.push(json!({"role": "system", "content": text}));
-        }
+    last_k: i64,
+    planner_enabled: bool,
+) -> String {
+    if last_k <= 0 || scope.stm_max_summaries <= 0 {
+        return String::new();
     }
-
-    if app_config
-        .get("include_preferences")
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
-    {
-        let prefs = list_preferences(backend, scope, 120).await;
-        let filtered = filter_preferences_map(&prefs);
-        let cap = std::env::var("AGENT_PREF_CONTEXT_MAX")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(50);
-        let _unused_cap = cap;
-        let max_val = std::env::var("AGENT_PREF_VALUE_MAXLEN")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(200);
-        let mut keys: Vec<String> = Vec::new();
-        if let Some(arr) = app_config
-            .get("preference_keys")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect::<Vec<_>>()
-            })
-        {
-            for k in arr {
-                if filtered.contains_key(&k) && !keys.contains(&k) && keys.len() < cap {
-                    keys.push(k);
-                }
-            }
-        } else {
-            let mut sorted_keys: Vec<String> = filtered.keys().cloned().collect();
-            sorted_keys.sort();
-            for k in sorted_keys.into_iter().take(cap) {
-                if !keys.contains(&k) {
-                    keys.push(k);
-                }
-            }
-        }
-        if !keys.is_empty() {
-            let mut lines = vec!["## User Preferences".to_string()];
-            for k in keys {
-                let mut rendered = py_str(filtered.get(&k));
-                if rendered.chars().count() > max_val {
-                    rendered = rendered.chars().take(max_val).collect::<String>() + "…";
-                }
-                lines.push(format!("- {k}: {rendered}"));
-            }
-            out.push(json!({"role": "system", "content": lines.join("\n")}));
-        }
+    let summaries = read_stm_last_k(backend, scope, last_k).await;
+    if summaries.is_empty() {
+        return String::new();
     }
-
-    // STM rolling checkpoint summaries (bounded to AGENT_STM_CONTEXT_LAST_K, default 2).
-    let stm_last_k = std::env::var("AGENT_STM_CONTEXT_LAST_K")
-        .ok()
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(2)
-        .max(0)
-        .min(scope.stm_max_summaries.max(1));
-    if stm_last_k > 0 {
-        let read_k = (stm_last_k * 3).max(stm_last_k + 5);
-        if let Ok(Value::Array(items)) = backend
+    if planner_enabled {
+        return format_stm_context(&summaries);
+    }
+    let keywords = crate::text_relevance::extract_keywords(user_query, 10);
+    // Python `_get_relevant_stm_summaries` retrieves `last_k=self.stm_max_summaries`.
+    let all_summaries = if scope.stm_max_summaries == last_k {
+        summaries.clone()
+    } else {
+        let read_k = scope.stm_max_summaries;
+        match backend
             .read(ReadRequest {
                 tenant_id: scope.tenant_id.clone(),
                 workspace_id: scope.workspace_id.clone(),
@@ -610,154 +939,1095 @@ pub async fn build_enhanced_context(
             })
             .await
         {
-            let start = items.len().saturating_sub(stm_last_k as usize);
-            let mut parts = Vec::new();
-            for item in items[start..].iter() {
-                if let Some(obj) = item.as_object() {
-                    let s = obj
-                        .get("final_answer")
-                        .or_else(|| obj.get("summary"))
-                        .or_else(|| obj.get("user_request"))
-                        .map(py_val_to_string)
-                        .unwrap_or_default();
-                    let cleaned = clean_memory_text(&s);
-                    if !cleaned.is_empty() {
-                        parts.push(format!("- {cleaned}"));
-                    }
+            Ok(Value::Array(items)) => {
+                let safe: Vec<Map<String, Value>> = items
+                    .into_iter()
+                    .filter(|v| !contains_synthetic_marker(v))
+                    .filter_map(|v| v.as_object().cloned())
+                    .collect();
+                let start = safe.len().saturating_sub(read_k.max(1) as usize);
+                safe[start..].to_vec()
+            }
+            _ => summaries.clone(),
+        }
+    };
+    let filtered = get_relevant_stm_summaries_from(
+        &all_summaries,
+        &keywords,
+        scope.stm_relevance_threshold,
+        scope.stm_top_k,
+    );
+    let chosen = if filtered.is_empty() {
+        &summaries
+    } else {
+        &filtered
+    };
+    format_stm_context(chosen)
+}
+
+async fn retrieve_preference_by_key(
+    backend: &dyn amf_contract::MemoryBackend,
+    scope: &MemoryContextScope,
+    key: &str,
+) -> Option<Value> {
+    let res = backend
+        .read(ReadRequest {
+            tenant_id: scope.tenant_id.clone(),
+            workspace_id: scope.workspace_id.clone(),
+            tier: "preferences".into(),
+            conversation_id: None,
+            task_id: None,
+            user_id: Some(scope.user_id.clone()),
+            key: Some(key.to_string()),
+            query: None,
+            limit: None,
+            top_k: None,
+            scopes: None,
+            actor_user_id: Some(scope.actor_id.clone()),
+            actor_role: Some(scope.user_role_or_actor()),
+        })
+        .await
+        .ok()?;
+    if res.is_null() {
+        None
+    } else {
+        Some(res)
+    }
+}
+
+fn pref_cap() -> i64 {
+    std::env::var("AGENT_PREF_CONTEXT_MAX")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(50)
+}
+
+fn pref_max_val() -> usize {
+    std::env::var("AGENT_PREF_VALUE_MAXLEN")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(200)
+        .max(0) as usize
+}
+
+fn trim_pref_value(v: &Value, max_val: usize) -> String {
+    let s = py_str(Some(v));
+    if s.chars().count() > max_val {
+        format!("{}…", s.chars().take(max_val).collect::<String>())
+    } else {
+        s
+    }
+}
+
+async fn append_preferences_for_keys(
+    backend: &dyn amf_contract::MemoryBackend,
+    scope: &MemoryContextScope,
+    out: &mut Vec<Value>,
+    keys: &[String],
+) {
+    let cap = pref_cap();
+    if cap <= 0 {
+        return;
+    }
+    let mut normalized_keys: Vec<String> = Vec::new();
+    for k in keys {
+        let t = k.trim();
+        if !t.is_empty() && !normalized_keys.iter().any(|x| x == t) {
+            normalized_keys.push(t.to_string());
+            if normalized_keys.len() >= cap as usize {
+                break;
+            }
+        }
+    }
+    let mut prefs = Map::new();
+    for key in &normalized_keys {
+        if let Some(v) = retrieve_preference_by_key(backend, scope, key).await {
+            prefs.insert(key.clone(), v);
+        }
+    }
+    let filtered = filter_preferences_map(&prefs);
+    if filtered.is_empty() {
+        return;
+    }
+    let max_val = pref_max_val();
+    let mut lines = vec!["## User Preferences".to_string()];
+    for key in &normalized_keys {
+        if let Some(v) = filtered.get(key) {
+            lines.push(format!("- {key}: {}", trim_pref_value(v, max_val)));
+        }
+    }
+    out.push(json!({"role": "system", "content": lines.join("\n")}));
+}
+
+async fn append_all_preferences(
+    backend: &dyn amf_contract::MemoryBackend,
+    scope: &MemoryContextScope,
+    out: &mut Vec<Value>,
+) {
+    let cap = pref_cap();
+    if cap <= 0 {
+        return;
+    }
+    let prefs = list_preferences(backend, scope, (cap * 2).max(cap + 20)).await;
+    if prefs.is_empty() {
+        return;
+    }
+    let filtered = filter_preferences_map(&prefs);
+    if filtered.is_empty() {
+        return;
+    }
+    let mut sorted_keys: Vec<String> = filtered.keys().cloned().collect();
+    sorted_keys.sort();
+    let max_val = pref_max_val();
+    let mut lines = vec!["## User Preferences".to_string()];
+    for k in sorted_keys.into_iter().take(cap as usize) {
+        lines.push(format!(
+            "- {k}: {}",
+            trim_pref_value(&filtered[&k], max_val)
+        ));
+    }
+    out.push(json!({"role": "system", "content": lines.join("\n")}));
+}
+
+pub async fn get_relevant_semantic_facts(
+    backend: &dyn amf_contract::MemoryBackend,
+    scope: &MemoryContextScope,
+    user_query: &str,
+    top_k: i64,
+) -> Vec<String> {
+    if top_k <= 0 {
+        return Vec::new();
+    }
+    let search_k = (top_k * 3).max(top_k + 10).min(100);
+    let mut facts: Vec<Value> = Vec::new();
+    for q in semantic_queries(user_query) {
+        if let Ok(Value::Object(res)) = backend
+            .search(SearchRequest {
+                tenant_id: scope.tenant_id.clone(),
+                workspace_id: scope.workspace_id.clone(),
+                query: q,
+                top_k: search_k,
+                tiers: Some(vec!["semantic".into()]),
+                scopes: Some(vec!["project".into()]),
+                memory_kinds: None,
+                path_prefixes: None,
+                actor_user_id: Some(scope.actor_id.clone()),
+                actor_role: Some(scope.user_role_or_actor()),
+            })
+            .await
+        {
+            if let Some(hits) = res.get("hits").and_then(Value::as_array) {
+                for h in hits {
+                    facts.push(h.clone());
                 }
             }
-            if !parts.is_empty() {
-                out.push(json!({"role": "system", "content": format!("## Relevant Conversation History\n{}", parts.join("\n"))}));
+        }
+        if facts.len() as i64 >= search_k {
+            break;
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for item in facts {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let text_val = ["text", "content", "snippet"]
+            .iter()
+            .find_map(|k| obj.get(*k).filter(|v| py_truthy(v)).map(py_val_to_string))
+            .or_else(|| {
+                obj.get("metadata")
+                    .and_then(|m| m.get("text"))
+                    .filter(|v| py_truthy(v))
+                    .map(py_val_to_string)
+            });
+        let Some(text_val) = text_val else { continue };
+        let dedupe_key = obj
+            .get("entry_id")
+            .filter(|v| py_truthy(v))
+            .map(py_val_to_string)
+            .or_else(|| obj.get("id").filter(|v| py_truthy(v)).map(py_val_to_string))
+            .unwrap_or_else(|| {
+                format!(
+                    "{}:{}:{}",
+                    obj.get("path").map(py_val_to_string).unwrap_or_default(),
+                    obj.get("line").map(py_val_to_string).unwrap_or_default(),
+                    text_val
+                )
+            });
+        if !seen.insert(dedupe_key) {
+            continue;
+        }
+        let clean = clean_memory_text(&text_val);
+        if clean.is_empty() {
+            continue;
+        }
+        let meta = obj.get("metadata").filter(|m| m.is_object());
+        if contains_synthetic_marker(&item) || meta.map(contains_synthetic_marker).unwrap_or(false)
+        {
+            continue;
+        }
+        out.push(clean);
+        if out.len() as i64 >= top_k {
+            break;
+        }
+    }
+    out
+}
+
+pub fn format_semantic_context(facts: &[String]) -> String {
+    if facts.is_empty() {
+        return String::new();
+    }
+    let mut parts = vec!["## Relevant Semantic Facts".to_string()];
+    for (i, f) in facts.iter().enumerate() {
+        parts.push(format!("{}. {}", i + 1, f.trim()));
+    }
+    parts.join("\n")
+}
+
+pub async fn get_relevant_graph_facts(
+    backend: &dyn amf_contract::MemoryBackend,
+    scope: &MemoryContextScope,
+    user_query: &str,
+    top_k: i64,
+) -> Vec<String> {
+    if top_k <= 0 {
+        return Vec::new();
+    }
+    let search_k = (top_k * 2).max(top_k + 5).min(100);
+    let mut hits: Vec<Value> = Vec::new();
+    for q in semantic_queries(user_query) {
+        if let Ok(Value::Object(res)) = backend
+            .search(SearchRequest {
+                tenant_id: scope.tenant_id.clone(),
+                workspace_id: scope.workspace_id.clone(),
+                query: q,
+                top_k: search_k,
+                tiers: Some(vec!["graph".into()]),
+                scopes: Some(vec!["project".into()]),
+                memory_kinds: None,
+                path_prefixes: None,
+                actor_user_id: Some(scope.actor_id.clone()),
+                actor_role: Some(scope.user_role_or_actor()),
+            })
+            .await
+        {
+            if let Some(arr) = res.get("hits").and_then(Value::as_array) {
+                for h in arr.iter().filter(|v| v.is_object()) {
+                    hits.push(h.clone());
+                }
+            }
+        }
+        if hits.len() as i64 >= search_k {
+            break;
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for item in hits {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let mut text_val: Option<String> = obj.get("metadata").and_then(|m| {
+            let s = m.get("subject").map(py_val_to_string).unwrap_or_default();
+            let r = m.get("relation").map(py_val_to_string).unwrap_or_default();
+            let o = m.get("obj").map(py_val_to_string).unwrap_or_default();
+            let (s, r, o) = (s.trim(), r.trim(), o.trim());
+            if !s.is_empty() && !r.is_empty() && !o.is_empty() {
+                Some(format!("{s} -[{r}]-> {o}"))
+            } else {
+                None
+            }
+        });
+        if text_val.is_none() {
+            text_val = ["text", "content", "snippet"]
+                .iter()
+                .find_map(|k| obj.get(*k).filter(|v| py_truthy(v)).map(py_val_to_string));
+        }
+        let Some(text_val) = text_val else { continue };
+        let dedupe_key = obj
+            .get("entry_id")
+            .filter(|v| py_truthy(v))
+            .map(py_val_to_string)
+            .or_else(|| obj.get("id").filter(|v| py_truthy(v)).map(py_val_to_string))
+            .unwrap_or_else(|| {
+                format!(
+                    "{}:{}:{}",
+                    obj.get("path").map(py_val_to_string).unwrap_or_default(),
+                    obj.get("line").map(py_val_to_string).unwrap_or_default(),
+                    text_val
+                )
+            });
+        if !seen.insert(dedupe_key) {
+            continue;
+        }
+        let clean = clean_memory_text(&text_val);
+        if clean.is_empty() {
+            continue;
+        }
+        if contains_synthetic_marker(&item) {
+            continue;
+        }
+        out.push(clean);
+        if out.len() as i64 >= top_k {
+            break;
+        }
+    }
+    out
+}
+
+pub fn format_graph_context(facts: &[String]) -> String {
+    if facts.is_empty() {
+        return String::new();
+    }
+    let mut parts = vec!["## Knowledge Graph".to_string()];
+    for (i, f) in facts.iter().enumerate() {
+        parts.push(format!("{}. {}", i + 1, f.trim()));
+    }
+    parts.join("\n")
+}
+
+fn default_preference_keys(app_config: &Value) -> Vec<String> {
+    match app_config.get("preference_keys") {
+        Some(Value::Array(arr)) => arr.iter().map(py_val_to_string).collect(),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Build context with an already-resolved `ChatContextPlan` (used by `/v1/chat` which
+/// pre-resolves steering/override layering and by `build_enhanced_context`).
+#[allow(clippy::too_many_arguments)]
+pub async fn build_enhanced_context_with_plan(
+    backend: &dyn amf_contract::MemoryBackend,
+    scope: &MemoryContextScope,
+    user_query: &str,
+    conversation_history: &[Value],
+    system_prompt: &str,
+    app_config: &Value,
+    plan: &ChatContextPlan,
+    planner_enabled: bool,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    if !system_prompt.trim().is_empty() {
+        out.push(json!({"role": "system", "content": system_prompt}));
+    }
+    out.push(json!({"role": "system", "content": MEMORY_CONTEXT_RULES}));
+
+    if plan.include_wm {
+        if let Some(wm) = read_wm_state(backend, scope).await {
+            if let Some(text) = format_wm_lines(&wm) {
+                out.push(json!({"role": "system", "content": text}));
             }
         }
     }
 
-    if scope.include_semantic {
-        let sem_top_k = std::env::var("AGENT_SEMANTIC_CONTEXT_TOP_K")
-            .ok()
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(if scope.stm_top_k > 0 {
-                scope.stm_top_k
-            } else {
-                5
-            })
-            .max(1);
-        let search_k = (sem_top_k * 3).max(sem_top_k + 10);
-        let mut facts = Vec::new();
-        let mut seen = HashSet::new();
-        for q in semantic_queries(user_query) {
-            if let Ok(Value::Object(res)) = backend
-                .search(SearchRequest {
-                    tenant_id: scope.tenant_id.clone(),
-                    workspace_id: scope.workspace_id.clone(),
-                    query: q,
-                    top_k: search_k,
-                    tiers: Some(vec!["semantic".into()]),
-                    scopes: Some(vec!["project".into()]),
-                    memory_kinds: None,
-                    path_prefixes: None,
-                    actor_user_id: Some(scope.actor_id.clone()),
-                    actor_role: Some(scope.user_role_or_actor()),
-                })
-                .await
-            {
-                if let Some(hits) = res.get("hits").and_then(Value::as_array) {
-                    for h in hits {
-                        let text = h
-                            .get("text")
-                            .or_else(|| h.get("snippet"))
-                            .or_else(|| h.get("content"))
-                            .and_then(Value::as_str)
-                            .map(clean_memory_text)
-                            .unwrap_or_default();
-                        if text.is_empty() || contains_synth(&text) {
-                            continue;
-                        }
-                        let dedupe = h
-                            .get("entry_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                            .unwrap_or_else(|| text.clone());
-                        if seen.insert(dedupe) {
-                            facts.push(text);
-                        }
-                    }
-                }
-            }
-            if facts.len() as i64 >= search_k {
-                break;
-            }
+    if plan.include_preferences
+        && scope.include_preferences
+        && scope.effective_include_preferences(app_config)
+    {
+        if !plan.preference_keys.is_empty() {
+            append_preferences_for_keys(backend, scope, &mut out, &plan.preference_keys).await;
+        } else {
+            append_all_preferences(backend, scope, &mut out).await;
         }
-        if !facts.is_empty() {
-            let lines: Vec<String> = facts
-                .iter()
-                .take(sem_top_k as usize)
-                .enumerate()
-                .map(|(i, t)| format!("{}. {}", i + 1, t))
-                .collect();
-            out.push(json!({"role": "system", "content": format!("## Relevant Semantic Facts\n{}", lines.join("\n"))}));
-        }
+    }
 
-        let graph_top_k = std::env::var("AGENT_GRAPH_CONTEXT_TOP_K")
+    // STM: planner decides last_k; keep filtering heuristic as fallback only.
+    if plan.stm_last_k > 0 && scope.stm_max_summaries > 0 {
+        let max_stm = std::env::var("AGENT_STM_CONTEXT_LAST_K")
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(8);
-        if graph_top_k > 0 {
-            let mut g_facts = Vec::new();
-            let mut g_seen = HashSet::new();
-            for q in semantic_queries(user_query).into_iter().take(3) {
-                if let Ok(Value::Object(res)) = backend
-                    .search(SearchRequest {
-                        tenant_id: scope.tenant_id.clone(),
-                        workspace_id: scope.workspace_id.clone(),
-                        query: q,
-                        top_k: (graph_top_k as i64 * 2).max(8),
-                        tiers: Some(vec!["graph".into()]),
-                        scopes: Some(vec!["project".into()]),
-                        memory_kinds: None,
-                        path_prefixes: None,
-                        actor_user_id: Some(scope.actor_id.clone()),
-                        actor_role: Some(scope.user_role_or_actor()),
-                    })
-                    .await
-                {
-                    if let Some(hits) = res.get("hits").and_then(Value::as_array) {
-                        for h in hits {
-                            let text = h
-                                .get("metadata")
-                                .and_then(|m| {
-                                    let s = m.get("subject")?.as_str()?;
-                                    let r = m.get("relation")?.as_str()?;
-                                    let o = m.get("obj")?.as_str()?;
-                                    Some(format!("{s} -[{r}]-> {o}"))
-                                })
-                                .or_else(|| {
-                                    h.get("snippet").and_then(Value::as_str).map(str::to_string)
-                                })
-                                .unwrap_or_default();
-                            let cleaned = clean_memory_text(&text);
-                            if cleaned.is_empty() || contains_synth(&cleaned) {
-                                continue;
-                            }
-                            if g_seen.insert(cleaned.clone()) {
-                                g_facts.push(cleaned);
-                            }
-                        }
-                    }
-                }
-            }
-            if !g_facts.is_empty() {
-                let lines: Vec<String> = g_facts
-                    .iter()
-                    .take(graph_top_k)
-                    .enumerate()
-                    .map(|(i, t)| format!("{}. {}", i + 1, t))
-                    .collect();
-                out.push(json!({"role": "system", "content": format!("## Knowledge Graph\n{}", lines.join("\n"))}));
-            }
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(2)
+            .max(0);
+        let stm_last_k = if max_stm > 0 {
+            plan.stm_last_k.min(max_stm)
+        } else {
+            0
+        };
+        let stm_context =
+            get_stm_context(backend, scope, user_query, stm_last_k, planner_enabled).await;
+        if !stm_context.is_empty() {
+            out.push(json!({"role": "system", "content": stm_context}));
+        }
+    }
+
+    if plan.semantic_top_k > 0 && scope.include_semantic {
+        let facts =
+            get_relevant_semantic_facts(backend, scope, user_query, plan.semantic_top_k).await;
+        let text = format_semantic_context(&facts);
+        if !text.is_empty() {
+            out.push(json!({"role": "system", "content": text}));
+        }
+    }
+
+    let graph_top_k = if app_config
+        .get("graph_top_k")
+        .and_then(Value::as_i64)
+        .is_some()
+        || std::env::var("AGENT_GRAPH_CONTEXT_TOP_K").is_ok()
+    {
+        graph_top_k_from_cfg(&Value::Null, app_config)
+    } else {
+        scope.graph_top_k
+    };
+    if scope.include_graph && graph_top_k > 0 {
+        let facts = get_relevant_graph_facts(backend, scope, user_query, graph_top_k).await;
+        let text = format_graph_context(&facts);
+        if !text.is_empty() {
+            out.push(json!({"role": "system", "content": text}));
         }
     }
 
     out.extend_from_slice(conversation_history);
     out
+}
+
+pub async fn build_enhanced_context(
+    backend: &dyn amf_contract::MemoryBackend,
+    scope: &MemoryContextScope,
+    user_query: &str,
+    conversation_history: &[Value],
+    system_prompt: &str,
+    app_config: &Value,
+) -> Vec<Value> {
+    let policy = MemoryPolicy::from_config(app_config);
+    let planner = LlmContextPlanner::from_env();
+    let planner_enabled = planner.is_enabled();
+    let effective_stm_default = if scope.stm_max_summaries != 15 {
+        scope.stm_max_summaries
+    } else {
+        policy.stm_max_summaries
+    };
+    let defaults = ChatContextPlan {
+        include_wm: scope.include_wm,
+        include_preferences: scope.effective_include_preferences(app_config),
+        preference_keys: default_preference_keys(app_config),
+        stm_last_k: effective_stm_default,
+        semantic_top_k: if scope.semantic_top_k != 5 {
+            scope.semantic_top_k
+        } else {
+            policy.semantic_top_k
+        },
+        notes: String::new(),
+    };
+    let plan = planner.plan(user_query, &defaults).await;
+    build_enhanced_context_with_plan(
+        backend,
+        scope,
+        user_query,
+        conversation_history,
+        system_prompt,
+        app_config,
+        &plan,
+        planner_enabled,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amf_contract::{
+        BackendError, DeleteRequest, GetRequest, MemoryBackend, SearchRequest, WriteRequest,
+    };
+    use async_trait::async_trait;
+    use parking_lot::Mutex;
+
+    #[derive(Default)]
+    struct RecordingBackend {
+        calls: Mutex<Vec<String>>,
+        searches: Mutex<Vec<SearchRequest>>,
+        stm_items: Mutex<Vec<Value>>,
+        prefs: Mutex<Map<String, Value>>,
+        pref_values: Mutex<Map<String, Value>>,
+        wm_state: Mutex<Option<Value>>,
+        semantic_hits: Mutex<Vec<Value>>,
+        graph_hits: Mutex<Vec<Value>>,
+    }
+
+    impl RecordingBackend {
+        fn has_call_prefix(&self, p: &str) -> bool {
+            self.calls.lock().iter().any(|c| c.starts_with(p))
+        }
+        fn count_tier(&self, prefix: &str) -> usize {
+            self.calls
+                .lock()
+                .iter()
+                .filter(|c| c.starts_with(prefix))
+                .count()
+        }
+    }
+
+    #[async_trait]
+    impl MemoryBackend for RecordingBackend {
+        fn name(&self) -> &str {
+            "recording"
+        }
+        async fn write(&self, _req: WriteRequest) -> Result<Value, BackendError> {
+            Ok(json!({"status": "success"}))
+        }
+        async fn search(&self, req: SearchRequest) -> Result<Value, BackendError> {
+            let tier = req
+                .tiers
+                .as_ref()
+                .and_then(|t| t.first())
+                .cloned()
+                .unwrap_or_default();
+            self.calls.lock().push(format!("memory_search:{tier}"));
+            self.searches.lock().push(req.clone());
+            if tier == "graph" {
+                return Ok(json!({"hits": self.graph_hits.lock().clone()}));
+            }
+            Ok(json!({"hits": self.semantic_hits.lock().clone()}))
+        }
+        async fn read(&self, req: ReadRequest) -> Result<Value, BackendError> {
+            match req.tier.as_str() {
+                "stm" => {
+                    self.calls.lock().push("retrieve_stm".into());
+                    let all = self.stm_items.lock().clone();
+                    let k = req.limit.unwrap_or(15).max(1) as usize;
+                    let start = all.len().saturating_sub(k);
+                    Ok(Value::Array(all[start..].to_vec()))
+                }
+                "wm" => {
+                    self.calls.lock().push("retrieve_wm".into());
+                    Ok(self.wm_state.lock().clone().unwrap_or(Value::Null))
+                }
+                "preferences" => {
+                    if let Some(key) = req.key {
+                        self.calls
+                            .lock()
+                            .push(format!("retrieve_ltm_preference:{key}"));
+                        Ok(self
+                            .pref_values
+                            .lock()
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or(Value::Null))
+                    } else {
+                        self.calls.lock().push("list_ltm_preferences".into());
+                        Ok(Value::Object(self.prefs.lock().clone()))
+                    }
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+        async fn get(&self, _req: GetRequest) -> Result<Value, BackendError> {
+            Ok(Value::Null)
+        }
+        async fn delete(&self, _req: DeleteRequest) -> Result<Value, BackendError> {
+            Ok(json!({}))
+        }
+        async fn stats(&self, _t: &str, _w: &str) -> Result<Value, BackendError> {
+            Ok(json!({}))
+        }
+        async fn rebuild_index(&self, _t: &str, _w: &str) -> Result<Value, BackendError> {
+            Ok(json!({}))
+        }
+        async fn status(&self) -> Value {
+            json!({})
+        }
+    }
+
+    fn base_scope() -> MemoryContextScope {
+        MemoryContextScope {
+            tenant_id: "t1".into(),
+            workspace_id: "ws1".into(),
+            user_id: "u1".into(),
+            actor_id: "u1".into(),
+            actor_role: "user".into(),
+            conversation_id: "c1".into(),
+            ..Default::default()
+        }
+    }
+
+    fn rendered(messages: &[Value]) -> String {
+        messages
+            .iter()
+            .filter_map(|m| m.get("content").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn memory_policy_from_config_keys_and_stm_ttl_alias() {
+        let p = MemoryPolicy::from_config(&json!({"stm_max_summaries": 7, "wm_max_size": 99}));
+        assert_eq!(p.stm_max_summaries, 7);
+        assert_eq!(p.wm_max_size, 99);
+        assert_eq!(p.stm_ttl_s, 1800);
+        assert_eq!(p.semantic_top_k, 5);
+        assert_eq!(p.wm_ttl_s, 604800);
+        assert!((p.stm_relevance_threshold - 0.3).abs() < 1e-9);
+        assert_eq!(p.stm_top_k, 5);
+
+        assert_eq!(
+            MemoryPolicy::from_config(&json!({"stm_ttl": 60})).stm_ttl_s,
+            60
+        );
+        assert_ne!(
+            MemoryPolicy::from_config(&json!({"stm_ttl_s": 60})).stm_ttl_s,
+            60,
+            "stm_ttl_s is NOT an accepted alias"
+        );
+        assert_eq!(
+            MemoryPolicy::from_config(&json!({"semantic_top_k": 0})).semantic_top_k,
+            0
+        );
+    }
+
+    #[test]
+    fn context_budget_available_tokens_non_negative() {
+        for reserved in [0usize, 50] {
+            let b = ContextBudget {
+                max_tokens: 10,
+                reserved_response_tokens: reserved,
+            };
+            assert!(b.available_tokens() as i64 >= 0);
+        }
+        assert_eq!(
+            (ContextBudget {
+                max_tokens: 10,
+                reserved_response_tokens: 50
+            })
+            .available_tokens(),
+            0
+        );
+    }
+
+    #[test]
+    fn context_assembler_dedup_and_budget_trace() {
+        let mut messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "hello"}),
+            json!({"role": "assistant", "content": "world"}),
+            json!({"role": "assistant", "content": "world"}),
+        ];
+        for i in 0..30 {
+            messages.push(json!({"role": "user", "content": format!("old message {i} {}", "hello ".repeat(50))}));
+        }
+        let budget = ContextBudget {
+            max_tokens: 120,
+            reserved_response_tokens: 0,
+        };
+        let (out, trace) = compact_under_budget(&messages, &budget, &ContextPolicy::default());
+        assert_eq!(trace.context_hash.len(), 64);
+        assert!(trace.context_hash.chars().all(|c| c.is_ascii_hexdigit()));
+        let mut seen = HashSet::new();
+        for m in &out {
+            let key = (
+                m["role"].as_str().unwrap().to_string(),
+                m["content"].as_str().unwrap().to_string(),
+            );
+            assert!(
+                seen.insert(key),
+                "duplicate (role, content) must be removed"
+            );
+        }
+        assert!(trace
+            .excluded
+            .iter()
+            .any(|e| e.get("reason").and_then(Value::as_str) == Some("budget")));
+        assert!(trace
+            .excluded
+            .iter()
+            .any(|e| e.get("reason").and_then(Value::as_str) == Some("dedup")));
+        assert!(out
+            .iter()
+            .any(|m| m["role"] == "system" && m["content"] == "sys"));
+    }
+
+    #[test]
+    fn prune_history_preserves_pairs_and_recent_turns() {
+        // MAX_HISTORY_SIZE = 100 messages.
+        let mut history: Vec<Value> = Vec::new();
+        for i in 0..120 {
+            history.push(json!({"role": "user", "content": format!("query_{i}")}));
+            history.push(json!({"role": "assistant", "content": format!("response_{i}")}));
+        }
+        prune_history(&mut history, 100);
+        assert!(history.len() <= 100);
+        assert_eq!(history.len() % 2, 0);
+        for (i, m) in history.iter().enumerate() {
+            let expected = if i % 2 == 0 { "user" } else { "assistant" };
+            assert_eq!(m["role"].as_str().unwrap(), expected);
+        }
+        assert!(!history[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("query_0\""));
+        assert_eq!(history[history.len() - 2]["content"], "query_119");
+        assert_eq!(history.last().unwrap()["content"], "response_119");
+
+        let mut within: Vec<Value> = vec![json!({"role": "user", "content": "q"})];
+        prune_history(&mut within, 100);
+        assert_eq!(within.len(), 1);
+    }
+
+    #[test]
+    fn text_relevance_overlap_and_keywords() {
+        assert!(
+            (crate::text_relevance::calculate_relevance(
+                "项目管理很重要",
+                &["项目".into(), "管理".into()]
+            ) - 1.0)
+                .abs()
+                < 1e-9
+        );
+        assert_eq!(
+            crate::text_relevance::calculate_relevance("", &["a".into()]),
+            0.0
+        );
+        assert_eq!(crate::text_relevance::calculate_relevance("text", &[]), 0.0);
+        let kws = crate::text_relevance::extract_keywords("项目管理需要协调团队和资源", 10);
+        assert!(kws
+            .iter()
+            .all(|k| !matches!(k.as_str(), "的" | "了" | "和" | "the")));
+        assert!(crate::text_relevance::estimate_tokens("Hello world") >= 1);
+        assert_eq!(crate::text_relevance::estimate_tokens("你好世界"), 4);
+    }
+
+    #[tokio::test]
+    async fn stm_max_summaries_zero_skips_stm_backend_reads() {
+        let backend = RecordingBackend::default();
+        backend
+            .stm_items
+            .lock()
+            .push(json!({"summary": "s1", "round_id": 1}));
+        let scope = MemoryContextScope {
+            stm_max_summaries: 0,
+            include_graph: false,
+            include_semantic: false,
+            include_preferences: false,
+            ..base_scope()
+        };
+        let out =
+            build_enhanced_context(backend_ref(&backend), &scope, "hi", &[], "sys", &json!({}))
+                .await;
+        assert!(!rendered(&out).contains("## Relevant Conversation History"));
+        assert!(!backend.has_call_prefix("retrieve_stm"));
+    }
+
+    fn backend_ref(b: &RecordingBackend) -> &dyn MemoryBackend {
+        b
+    }
+
+    #[tokio::test]
+    async fn include_preferences_false_skips_preference_reads() {
+        let backend = RecordingBackend::default();
+        backend
+            .prefs
+            .lock()
+            .insert("response_style".into(), json!("简洁"));
+        let scope = MemoryContextScope {
+            include_preferences: false,
+            include_semantic: false,
+            include_graph: false,
+            stm_max_summaries: 0,
+            ..base_scope()
+        };
+        let out = build_enhanced_context(&backend, &scope, "hi", &[], "sys", &json!({})).await;
+        assert!(!rendered(&out).contains("## User Preferences"));
+        assert!(!backend.has_call_prefix("list_ltm_preferences"));
+        assert!(!backend.has_call_prefix("retrieve_ltm_preference"));
+        // Opt-out via app_config also works:
+        let scope2 = base_scope();
+        let out2 = build_enhanced_context(
+            &backend,
+            &scope2,
+            "hi",
+            &[],
+            "sys",
+            &json!({"include_preferences": false}),
+        )
+        .await;
+        assert!(!rendered(&out2).contains("## User Preferences"));
+    }
+
+    #[tokio::test]
+    async fn stm_relevance_threshold_and_top_k_filter_and_order() {
+        let backend = RecordingBackend::default();
+        {
+            let mut items = backend.stm_items.lock();
+            items.push(
+                json!({"summary": "alpha beta gamma", "round_id": 1, "final_answer": "s_alpha"}),
+            );
+            items.push(json!({"summary": "alpha beta", "round_id": 2, "final_answer": "s_beta"}));
+            items.push(json!({"summary": "alpha", "round_id": 3, "final_answer": "s_low"}));
+            items.push(json!({"summary": "completely unrelated zebra", "round_id": 4, "final_answer": "s_none"}));
+        }
+        // Keywords: extract_keywords("alpha beta", 10) -> ["alpha", "beta"] (ASCII words len >= 2)
+        let kws = crate::text_relevance::extract_keywords("alpha beta", 10);
+        assert_eq!(kws.len(), 2, "keywords={kws:?}");
+        let filtered = get_relevant_stm_summaries_from(
+            &backend
+                .stm_items
+                .lock()
+                .iter()
+                .filter_map(|v| v.as_object().cloned())
+                .collect::<Vec<_>>(),
+            &kws,
+            0.4,
+            2,
+        );
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0]["summary"], "alpha beta gamma");
+        assert_eq!(filtered[1]["summary"], "alpha beta");
+        assert!((filtered[0]["relevance_score"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!((filtered[1]["relevance_score"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+
+        // Filtered list formatted into prompt (top_k = 1 keeps only top item)
+        let only_one = get_relevant_stm_summaries_from(
+            &backend
+                .stm_items
+                .lock()
+                .iter()
+                .filter_map(|v| v.as_object().cloned())
+                .collect::<Vec<_>>(),
+            &kws,
+            0.5,
+            1,
+        );
+        assert_eq!(only_one.len(), 1);
+        let fmt = format_stm_context(&only_one);
+        assert!(fmt.contains("Round 1"));
+        assert!(fmt.contains("[Relevance: 1.00]"));
+
+        // None pass threshold -> fallback to recent `summaries`.
+        let fallback_filtered = get_relevant_stm_summaries_from(
+            &backend
+                .stm_items
+                .lock()
+                .iter()
+                .filter_map(|v| v.as_object().cloned())
+                .collect::<Vec<_>>(),
+            &kws,
+            1.5, // impossible threshold
+            2,
+        );
+        assert!(fallback_filtered.is_empty());
+    }
+
+    #[tokio::test]
+    async fn graph_retrieval_independent_of_semantic_limit_and_toggle() {
+        let _env = crate::test_env_lock().lock().await;
+        let saved = std::env::var("AGENT_GRAPH_CONTEXT_TOP_K").ok();
+        std::env::set_var("AGENT_GRAPH_CONTEXT_TOP_K", "2");
+        struct Restore(Option<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("AGENT_GRAPH_CONTEXT_TOP_K", v),
+                    None => std::env::remove_var("AGENT_GRAPH_CONTEXT_TOP_K"),
+                }
+            }
+        }
+        let _r = Restore(saved);
+
+        let backend = RecordingBackend::default();
+        backend.graph_hits.lock().push(json!({
+            "snippet": "marts.finance_mrr -[depends_on]-> fact_orders",
+            "metadata": {"subject": "marts.finance_mrr", "relation": "depends_on", "obj": "fact_orders"},
+            "entry_id": "g1",
+        }));
+        let scope = MemoryContextScope {
+            include_semantic: false,
+            semantic_top_k: 0,
+            include_preferences: false,
+            stm_max_summaries: 0,
+            graph_top_k: 2,
+            ..base_scope()
+        };
+        let out =
+            build_enhanced_context(&backend, &scope, "finance_mrr", &[], "sys", &json!({})).await;
+        let txt = rendered(&out);
+        assert!(
+            txt.contains("## Knowledge Graph"),
+            "graph must render even with include_semantic=false: {txt}"
+        );
+        assert!(txt.contains("marts.finance_mrr -[depends_on]-> fact_orders"));
+        assert!(!txt.contains("## Relevant Semantic Facts"));
+        let graph_searches: Vec<_> = backend
+            .searches
+            .lock()
+            .iter()
+            .filter(|s| s.tiers.as_deref() == Some(["graph".to_string()].as_slice()))
+            .cloned()
+            .collect();
+        assert!(!graph_searches.is_empty());
+        assert!(
+            graph_searches.iter().all(|s| s.top_k == 7),
+            "search_k = max(2*2, 2+5) = 7, got {graph_searches:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn semantic_top_k_from_policy_and_explicit_zero_search_limits() {
+        let backend = RecordingBackend::default();
+        backend
+            .semantic_hits
+            .lock()
+            .push(json!({"snippet": "fact", "entry_id": "e1"}));
+        assert!(
+            get_relevant_semantic_facts(&backend, &base_scope(), "hello", 0)
+                .await
+                .is_empty()
+        );
+        assert!(
+            get_relevant_graph_facts(&backend, &base_scope(), "hello", 0)
+                .await
+                .is_empty()
+        );
+        assert!(!backend.has_call_prefix("memory_search"));
+
+        let scope = MemoryContextScope {
+            semantic_top_k: 3,
+            include_graph: false,
+            include_preferences: false,
+            stm_max_summaries: 0,
+            ..base_scope()
+        };
+        let out = build_enhanced_context(&backend, &scope, "hello", &[], "sys", &json!({})).await;
+        assert!(rendered(&out).contains("## Relevant Semantic Facts"));
+        // search_k = max(3*3, 3+10) = 13 (> 5, independent of stm_top_k)
+        assert_eq!(backend.searches.lock()[0].top_k, 13);
+        // semantic disabled via include_semantic=false -> skipped even when semantic_top_k > 0
+        let scope_off = MemoryContextScope {
+            semantic_top_k: 5,
+            include_semantic: false,
+            include_graph: false,
+            include_preferences: false,
+            stm_max_summaries: 0,
+            ..base_scope()
+        };
+        let before = backend.count_tier("memory_search");
+        build_enhanced_context(&backend, &scope_off, "hello", &[], "sys", &json!({})).await;
+        assert_eq!(backend.count_tier("memory_search"), before);
+    }
+
+    #[tokio::test]
+    async fn semantic_and_graph_fallback_queries_clean_snippets_and_safety() {
+        let backend = RecordingBackend::default();
+        backend.semantic_hits.lock().push(json!({"snippet": "<!-- am:entry {\"source\":\"demo_fixture_20260613\"} --> [Northstar] fact", "entry_id": "s1"}));
+        backend
+            .semantic_hits
+            .lock()
+            .push(json!({"snippet": "\"memory_kind\":\"semantic_fact\",\"tenant_id\":\"t\""}));
+        backend.graph_hits.lock().push(json!({
+            "snippet": "<!-- am:entry {\"source\":\"demo_fixture_20260613\"} --> [bad]",
+            "metadata": {"subject": "marts.finance_mrr", "relation": "depends_on", "obj": "fact_orders"},
+            "entry_id": "g1"
+        }));
+
+        let facts = get_relevant_semantic_facts(&backend, &base_scope(), "Northstar", 1).await;
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0], "Northstar fact");
+        assert!(!facts[0].contains("am:entry"));
+        let g = get_relevant_graph_facts(&backend, &base_scope(), "finance_mrr", 1).await;
+        assert_eq!(g[0], "marts.finance_mrr -[depends_on]-> fact_orders");
+        assert!(!g[0].contains("demo_fixture"));
+
+        // Fallback query order: original first, then identifier tokens sorted (underscore first).
+        let backend2 = RecordingBackend::default();
+        let queries = semantic_queries(
+            "我现在这个 Northstar DW Ops 里，finance_mrr 的 freshness SLA 是什么？",
+        );
+        assert_eq!(
+            queries[0],
+            "我现在这个 Northstar DW Ops 里，finance_mrr 的 freshness SLA 是什么？"
+        );
+        assert_eq!(queries[1], "finance_mrr");
+        let _ = backend2;
+    }
+
+    #[tokio::test]
+    async fn preference_selection_truncation_and_synthetic_filtering() {
+        let backend = RecordingBackend::default();
+        {
+            let mut pv = backend.pref_values.lock();
+            pv.insert("response_style".into(), json!("中文简洁"));
+            pv.insert(
+                "bulk_pref_013".into(),
+                json!("FAKE_MEMORY_BULK_ZBY_20260613: preference noise"),
+            );
+        }
+        let out = build_enhanced_context_with_plan(
+            &backend,
+            &base_scope(),
+            "hello",
+            &[],
+            "sys",
+            &json!({}),
+            &ChatContextPlan {
+                include_wm: false,
+                include_preferences: true,
+                preference_keys: vec![" response_style ".into(), "bulk_pref_013".into()],
+                stm_last_k: 0,
+                semantic_top_k: 0,
+                notes: String::new(),
+            },
+            false,
+        )
+        .await;
+        let txt = rendered(&out);
+        assert!(txt.contains("## User Preferences"));
+        assert!(txt.contains("response_style: 中文简洁"));
+        assert!(
+            !txt.contains("bulk_pref_013"),
+            "synthetic pref value filtered: {txt}"
+        );
+        assert!(backend.has_call_prefix("retrieve_ltm_preference:response_style"));
+        assert!(backend.has_call_prefix("retrieve_ltm_preference:bulk_pref_013"));
+        assert!(!backend.has_call_prefix("list_ltm_preferences"));
+    }
+
+    #[tokio::test]
+    async fn working_memory_context_only_active_and_non_synthetic() {
+        assert!(format_wm_lines(&json!({"status": "done", "goal": "g"})).is_none());
+        assert!(format_wm_lines(&json!({
+            "status": "active",
+            "goal": "FAKE_MEMORY_BULK_ZBY_20260613: fake active WM",
+            "steps": [{"id": "1", "text": "semantic_bulk_001", "status": "todo"}]
+        }))
+        .is_none());
+        let ok = format_wm_lines(&json!({
+            "status": "active", "goal": "g",
+            "steps": [{"id": "1", "text": "Do A", "status": "todo"}, {"id": "2", "text": "Do B", "status": "done"}]
+        }))
+        .unwrap();
+        assert!(ok.contains("## Working Memory\nGoal: g"));
+        assert!(ok.contains("- [ ] 1. Do A"));
+        assert!(ok.contains("- [x] 2. Do B"));
+    }
+
+    #[test]
+    fn wm_state_steering_prompt_exact_text() {
+        let wm = json!({
+            "mode": "step_mode", "status": "active", "goal": "Ship X",
+            "steps": [{"id": "1", "text": "One", "status": "done"}, {"id": "2", "text": "Two", "status": "todo"}]
+        });
+        assert!(crate::wm::has_active_step_mode_wm(Some(&wm)));
+        let next = crate::wm::next_wm_step(Some(&wm)).unwrap();
+        assert_eq!(next["id"], "2");
+        let s = crate::turn_support::build_step_mode_steering_prompt(true, Some(&wm)).unwrap();
+        assert!(s.contains("You are executing a long-running task step-by-step."));
+        assert!(s.contains("Goal: Ship X"));
+        assert!(s.contains("Next step (2): Two"));
+        assert!(s.contains(
+            "manage_working_memory(action=\"update_step\", step_id=\"2\", status=\"done\")"
+        ));
+
+        let completed = json!({"mode": "step_mode", "status": "active", "goal": "g", "steps": [{"id": "1", "text": "One", "status": "done"}]});
+        assert!(!crate::wm::has_active_step_mode_wm(Some(&completed)));
+        let cancelled = json!({"mode": "step_mode", "status": "cancelled", "goal": "g", "steps": [{"id": "1", "text": "One", "status": "todo"}]});
+        assert!(!crate::wm::has_active_step_mode_wm(Some(&cancelled)));
+        let non_step = json!({"status": "active", "goal": "g", "steps": [{"id": "1", "text": "One", "status": "todo"}]});
+        assert!(!crate::wm::has_active_step_mode_wm(Some(&non_step)));
+    }
 }

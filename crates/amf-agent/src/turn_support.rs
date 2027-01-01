@@ -42,12 +42,70 @@ async fn backend_prefs(
 
 use std::sync::Arc;
 
-use crate::context_builder::{self, MemoryContextScope};
+use crate::context_builder;
 use crate::llm::OpenAICompatLlmClient;
 use crate::models::{ChatMessage, ChatRequest, ChatResponse};
 use crate::runtime::{AgentRuntime, ChatCallContext, LlmClient};
 use crate::tools_bridge::{execute_core_memory_tool, ToolBinding};
 use crate::util::py_str;
+
+/// Exact steering message text from `demo_agent.py:393-407`.
+pub(crate) fn build_step_mode_steering_prompt(
+    has_active_step_mode: bool,
+    wm_state: Option<&Value>,
+) -> Option<String> {
+    if !has_active_step_mode {
+        return None;
+    }
+    let state = wm_state?;
+    if !state
+        .get("mode")
+        .map(|v| py_str(Some(v)).trim().to_string())
+        .unwrap_or_default()
+        .eq("step_mode")
+    {
+        return None;
+    }
+    let next_step = crate::wm::next_wm_step(Some(state))?;
+    let goal = state
+        .get("goal")
+        .map(|v| py_str(Some(v)).trim().to_string())
+        .unwrap_or_default();
+    let sid_raw = next_step
+        .get("id")
+        .map(|v| py_str(Some(v)).trim().to_string())
+        .unwrap_or_default();
+    let sid = if sid_raw.is_empty() {
+        "?".to_string()
+    } else {
+        sid_raw
+    };
+    let step_text = next_step
+        .get("text")
+        .map(|v| py_str(Some(v)).trim().to_string())
+        .unwrap_or_default();
+    let goal_line = if goal.is_empty() {
+        "Goal: (unspecified)".to_string()
+    } else {
+        format!("Goal: {goal}")
+    };
+    let lines = vec![
+        "You are executing a long-running task step-by-step.".to_string(),
+        goal_line,
+        format!("Next step ({sid}): {step_text}"),
+        String::new(),
+        "Rules:".into(),
+        "- Do the next step now.".into(),
+        "- When the step is completed, you MUST call:".into(),
+        format!(
+            "  manage_working_memory(action=\"update_step\", step_id=\"{sid}\", status=\"done\")"
+        ),
+        "- After that update_step call succeeds, stop calling tools and answer the user.".into(),
+        "- If you are blocked, explain why and call update_step with status=doing once.".into(),
+        "- Do not re-plan the whole task unless the user explicitly asks.".into(),
+    ];
+    Some(lines.join("\n"))
+}
 
 pub(crate) fn estimate_optional_system_tokens(
     cfg: &Value,
@@ -395,31 +453,95 @@ impl AgentRuntime {
         conv_id: &str,
         last_user: &str,
         history_trimmed: &[Value],
-        system_prompt: &str,
+        persona_prompt: &str,
+        override_prompt: &str,
+        has_active_step_mode: bool,
+        wm_state_for_steer: Option<&Value>,
+        mcp_resources: &[Value],
     ) -> Vec<Value> {
-        let scope = MemoryContextScope {
-            tenant_id: ctx.tenant_id.clone(),
-            workspace_id: ctx.workspace_id.clone(),
-            user_id: user_id.to_string(),
-            actor_id: user_id.to_string(),
-            actor_role: actor_role.to_string(),
-            conversation_id: conv_id.to_string(),
-            stm_max_summaries: req.stm_max_summaries,
-            stm_top_k: req.stm_top_k,
-            stm_relevance_threshold: req.stm_relevance_threshold,
-            include_semantic: true,
-        };
+        let portal_cfg = self
+            .deps
+            .config_store
+            .load()
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let mut scope = context_builder::scope_from_request_and_policy(
+            &ctx.tenant_id,
+            &ctx.workspace_id,
+            user_id,
+            user_id,
+            actor_role,
+            conv_id,
+            &portal_cfg,
+            req,
+        );
         let _ = user_role;
-        let cfg = json!({"include_preferences": true});
-        let mut msgs = context_builder::build_enhanced_context(
+        // Ensure explicit request values also take precedence.
+        scope.stm_max_summaries = req.stm_max_summaries;
+        scope.stm_top_k = req.stm_top_k;
+        scope.stm_relevance_threshold = req.stm_relevance_threshold;
+
+        let policy = context_builder::MemoryPolicy::from_config(&json!({
+            "stm_max_summaries": req.stm_max_summaries,
+            "stm_top_k": req.stm_top_k,
+            "stm_relevance_threshold": req.stm_relevance_threshold,
+            "semantic_top_k": scope.semantic_top_k,
+            "wm_ttl_s": scope.wm_ttl_s,
+        }));
+        let planner = crate::context_planner::LlmContextPlanner::from_env();
+        let planner_enabled = planner.is_enabled();
+        let defaults = crate::context_planner::ChatContextPlan {
+            include_wm: scope.include_wm,
+            include_preferences: scope.include_preferences,
+            preference_keys: Vec::new(),
+            stm_last_k: policy.stm_max_summaries,
+            semantic_top_k: policy.semantic_top_k,
+            notes: String::new(),
+        };
+        let plan = planner.plan(last_user, &defaults).await;
+
+        let mut msgs = context_builder::build_enhanced_context_with_plan(
             self.deps.memory_backend.as_ref(),
             &scope,
             last_user,
             history_trimmed,
-            system_prompt,
-            &cfg,
+            persona_prompt,
+            &json!({}),
+            &plan,
+            planner_enabled,
         )
         .await;
+        // Python `ContextAssembler.build_with_mcp_resources` inserts `## MCP Resources`
+        // right after the first system message when resources are available.
+        let listing = context_builder::format_mcp_resources_for_context(mcp_resources, 20);
+        if !listing.is_empty() {
+            let pos = if msgs
+                .first()
+                .and_then(|m| m.get("role"))
+                .and_then(Value::as_str)
+                == Some("system")
+            {
+                1
+            } else {
+                0
+            };
+            msgs.insert(pos, json!({"role": "system", "content": listing}));
+        }
+
+        // Python `demo_agent.py:384-407`: active step-mode WM steering prompt
+        // is prepended in front of the built context...
+        if let Some(steer) =
+            build_step_mode_steering_prompt(has_active_step_mode, wm_state_for_steer)
+        {
+            msgs.insert(0, json!({"role": "system", "content": steer}));
+        }
+        // ...and workspace/request `config["system_prompt"]` override is then prepended first.
+        if !override_prompt.trim().is_empty() {
+            msgs.insert(
+                0,
+                json!({"role": "system", "content": override_prompt.trim()}),
+            );
+        }
         msgs.push(json!({"role": "user", "content": last_user}));
         msgs
     }

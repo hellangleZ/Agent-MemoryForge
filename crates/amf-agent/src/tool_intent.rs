@@ -91,13 +91,24 @@ pub fn query_mentions_tool_name(namespace: &str, raw_tool_name: &str, lowered_qu
         if token.len() < 3 || TOOL_NAME_STOPWORDS.contains(&token) {
             continue;
         }
-        let re = Regex::new(&format!(
-            r"(?<![a-z0-9]){}(?![a-z0-9])",
-            regex::escape(token)
-        ))
-        .ok();
-        if re.map(|r| r.is_match(lowered_query)).unwrap_or(false) {
-            return true;
+        // Python `(?<![a-z0-9])token(?![a-z0-9])` — equivalent manual boundary scan
+        // since Rust's `regex` crate intentionally omits look-around.
+        let bytes = lowered_query.as_bytes();
+        let tb = token.as_bytes();
+        let mut start = 0usize;
+        while let Some(rel) = lowered_query[start..].find(token) {
+            let pos = start + rel;
+            let left_ok = pos == 0 || {
+                let prev = bytes[pos - 1];
+                !(prev.is_ascii_lowercase() || prev.is_ascii_digit())
+            };
+            let end = pos + tb.len();
+            let right_ok = end >= bytes.len()
+                || !(bytes[end].is_ascii_lowercase() || bytes[end].is_ascii_digit());
+            if left_ok && right_ok {
+                return true;
+            }
+            start = pos + 1;
         }
     }
     false
@@ -202,4 +213,82 @@ pub fn should_expose_tool(tool: &Value, user_query: &str) -> bool {
         .unwrap_or("")
         .to_lowercase();
     query_matches_tool_description(raw_tool_name, &description, &lowered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn business_memory_question_does_not_discover_context7_or_database_tools() {
+        let query =
+            "我现在这个 Northstar DW Ops 里，finance_mrr 的 freshness SLA 是什么？它上游依赖什么？";
+        assert!(!should_discover_namespace("context7", query));
+        assert!(!should_discover_namespace("supabase", query));
+        let ns = vec!["context7".to_string(), "supabase".to_string()];
+        assert!(!should_discover_external_tools(query, Some(&ns)));
+        assert!(!should_expose_tool(
+            &json!({"name": "context7.resolve-library-id"}),
+            query
+        ));
+    }
+
+    #[test]
+    fn documentation_question_discovers_context7_only() {
+        let query = "查一下 React useEffect 的官方文档";
+        assert!(should_discover_namespace("context7", query));
+        assert!(!should_discover_namespace("supabase", query));
+        let ns = vec!["context7".to_string(), "supabase".to_string()];
+        assert!(should_discover_external_tools(query, Some(&ns)));
+        assert!(should_expose_tool(
+            &json!({"name": "context7.resolve-library-id"}),
+            query
+        ));
+    }
+
+    #[test]
+    fn database_question_discovers_database_tools_only() {
+        let query = "帮我查一下 Supabase 的表结构和 SQL";
+        assert!(!should_discover_namespace("context7", query));
+        assert!(should_discover_namespace("supabase", query));
+        let ns = vec!["context7".to_string(), "supabase".to_string()];
+        assert!(should_discover_external_tools(query, Some(&ns)));
+        assert!(should_expose_tool(
+            &json!({"name": "supabase.execute-sql"}),
+            query
+        ));
+    }
+
+    #[test]
+    fn unknown_tool_requires_explicit_namespace_or_description_match() {
+        let tool = json!({
+            "name": "warehouse.lookup-lineage",
+            "description": "Lookup data warehouse table lineage and upstream dependencies.",
+        });
+        assert!(!should_discover_namespace(
+            "warehouse",
+            "finance_mrr 上游依赖是什么？"
+        ));
+        assert!(should_discover_namespace(
+            "warehouse",
+            "用 warehouse 查 finance_mrr 上游依赖"
+        ));
+        assert!(!should_expose_tool(&tool, "finance_mrr 上游依赖是什么？"));
+        assert!(should_expose_tool(
+            &tool,
+            "用 warehouse 查 finance_mrr 上游依赖"
+        ));
+        // Word-boundary matching for non-stopword tool token (previously broken regex lookaround).
+        assert!(query_mentions_tool_name(
+            "foo",
+            "lookup-bar",
+            "please lookup this"
+        ));
+        assert!(!query_mentions_tool_name(
+            "foo",
+            "lookup-bar",
+            "mylookupxyz"
+        ));
+    }
 }

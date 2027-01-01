@@ -22,6 +22,9 @@ pub fn parse_numbered_steps(text: &str, max_steps: usize) -> Option<Vec<String>>
     if text.trim().is_empty() {
         return None;
     }
+    if max_steps == 0 {
+        return Some(Vec::new());
+    }
     let mut steps: Vec<(usize, String)> = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
@@ -141,4 +144,73 @@ pub fn build_wm_state_for_steps(
     .as_object()
     .cloned()
     .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_numbered_steps_accepts_contiguous_list() {
+        let text = "1- a\n2- b\n3- c\n";
+        assert_eq!(
+            parse_numbered_steps(text, 10),
+            Some(vec!["a".into(), "b".into(), "c".into()])
+        );
+    }
+
+    #[test]
+    fn parse_numbered_steps_rejects_non_contiguous() {
+        assert_eq!(parse_numbered_steps("1- a\n3- c\n", 10), None);
+    }
+
+    #[test]
+    fn parse_numbered_steps_rejects_non_matching_lines() {
+        assert_eq!(parse_numbered_steps("a\nb\n", 10), None);
+        assert_eq!(parse_numbered_steps("", 10), None);
+        assert_eq!(
+            parse_numbered_steps("2- b\n1- a\n", 10).unwrap(),
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn parse_numbered_steps_truncates_to_max() {
+        let mut text = String::new();
+        for i in 1..20 {
+            text.push_str(&format!("{i}- s{i}\n"));
+        }
+        let got = parse_numbered_steps(&text, 10).unwrap();
+        assert_eq!(got.len(), 10);
+        assert_eq!(got[0], "s1");
+        assert_eq!(got[9], "s10");
+    }
+
+    #[test]
+    fn yes_and_cancel_detection() {
+        assert!(is_yes("yes"));
+        assert!(is_yes(" YES "));
+        assert!(!is_yes("y"));
+        assert!(is_cancel("取消"));
+        assert!(is_cancel("cancel"));
+        assert!(is_cancel("终止"));
+        assert!(is_cancel("停止"));
+        assert!(!is_cancel("continue"));
+    }
+
+    #[test]
+    fn step_mode_decider_and_confirmation_message() {
+        let d = parse_step_mode_decider_json(r#"{"offer": true, "goal": "g", "steps": ["a"]}"#);
+        assert_eq!(d["offer"], true);
+        assert!(parse_step_mode_decider_json("bad").is_empty());
+        let steps = vec!["a".to_string(), "".to_string(), " b ".to_string()];
+        assert_eq!(normalize_steps(&steps, 10), vec!["a", "b"]);
+        let msg = build_confirmation_message("g", &["s1".into()], 10);
+        assert!(msg.contains("目标是：g"));
+        assert!(msg.contains("1- s1"));
+        let wm = build_wm_state_for_steps("c1", "u1", "goal", &["s1".into()], "step_mode");
+        assert_eq!(wm["mode"], "step_mode");
+        assert_eq!(wm["status"], "active");
+        assert_eq!(wm["steps"][0]["status"], "todo");
+    }
 }

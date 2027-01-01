@@ -54,13 +54,9 @@ impl ContextAssemblyHook for DefaultContextAssembler {
             stm_max_summaries: req.stm_max_summaries,
             stm_top_k: req.stm_top_k,
             stm_relevance_threshold: req.stm_relevance_threshold,
-            include_semantic: true,
+            ..Default::default()
         };
-        let scope = crate::context_builder::MemoryContextScope {
-            actor_role: actor_role.clone(),
-            ..scope
-        };
-        let cfg = serde_json::json!({"include_preferences": true});
+        let cfg = serde_json::json!({});
         let history_before_last: Vec<serde_json::Value> = Vec::new();
         let mut messages = crate::context_builder::build_enhanced_context(
             backend.as_ref(),
