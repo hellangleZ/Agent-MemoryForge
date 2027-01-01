@@ -940,6 +940,7 @@ pub async fn discover_client_tools(spec: &McpClientSpec) -> Result<Vec<Value>, S
         } => {
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs_f64(timeout_s.clamp(0.1, 30.0)))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| e.to_string())?;
             let raw = mcp_http_tools_list(&client, url, headers).await?;
@@ -1137,6 +1138,7 @@ pub async fn discover_operator_tools() -> BTreeMap<String, Vec<Value>> {
     for (ns, url, headers, timeout) in specs {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs_f64(timeout.clamp(0.1, 30.0)))
+            .redirect(reqwest::redirect::Policy::none())
             .build();
         if let Ok(client) = client {
             if let Ok(raw_tools) = mcp_http_tools_list(&client, &url, &headers).await {

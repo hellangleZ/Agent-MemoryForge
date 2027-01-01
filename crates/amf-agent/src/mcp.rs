@@ -238,15 +238,23 @@ impl StdioMcpClient {
         else {
             anyhow::bail!("StdioMcpClient requires stdio config");
         };
-        let mut cmd = Command::new(command);
-        cmd.args(args)
-            .envs(env)
+        // Resolve to an absolute canonical binary path with parent trusted PATH before applying
+        // any environment overrides so tenant env cannot hijack binary lookup.
+        let resolved_bin = resolve_stdio_binary(command)?;
+        let child_env = stdio_child_environment(env);
+        let mut cmd = Command::new(resolved_bin);
+        cmd.env_clear()
+            .args(args)
+            .envs(&child_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        if let Some(dir) = cwd.as_deref().filter(|s| !s.trim().is_empty()) {
-            cmd.current_dir(dir);
+        if let Some(dir) = cwd.as_deref() {
+            let cwd_path = validate_stdio_cwd(dir).map_err(|e| anyhow::anyhow!(e.detail))?;
+            if let Some(p) = cwd_path {
+                cmd.current_dir(p);
+            }
         }
         let mut child = cmd.spawn()?;
         let stdin = child
@@ -411,8 +419,9 @@ impl StreamableHttpMcpClient {
             McpServerConfig::streamable_http(url),
             reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+                .unwrap_or_else(|_| no_redirect_client()),
         )
     }
 
@@ -421,8 +430,9 @@ impl StreamableHttpMcpClient {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(dur)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .unwrap_or_else(|_| no_redirect_client());
         Self::with_http_client(namespace, config, http)
     }
 
@@ -583,6 +593,16 @@ impl StreamableHttpMcpClient {
         .await
         .map_err(|_| anyhow::anyhow!("MCP HTTP {method} timed out"))?
     }
+}
+
+fn no_redirect_client() -> reqwest::Client {
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Ok(c) = builder.build() {
+        return c;
+    }
+    // Last-resort fallback must also disable redirects.
+    builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    builder.build().unwrap_or_default()
 }
 
 async fn parse_http_rpc_response(
@@ -835,9 +855,15 @@ fn string_list(v: Option<&Value>) -> Vec<String> {
 }
 
 fn workspace_secrets(cfg: &Value, tenant_id: &str, workspace_id: &str) -> HashMap<String, String> {
-    let key = amf_store::secrets_key_from_env_pub(false)
-        .or_else(|_| amf_store::secrets_key_from_env_pub(true))
-        .unwrap_or_else(|_| amf_store::derive_secrets_key("dev-secret"));
+    let env_name = std::env::var("APP_ENV")
+        .or_else(|_| std::env::var("ENVIRONMENT"))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let is_prod = matches!(env_name.as_str(), "prod" | "production");
+    let Ok(key) = amf_store::secrets_key_from_env_pub(is_prod) else {
+        return HashMap::new();
+    };
     let mut out = HashMap::new();
     if let Some(raw) = cfg
         .get("tenant_workspace_mcp_secrets")
@@ -885,6 +911,84 @@ fn reject_secret_args(
 
 fn canonical_path_or(raw: &str) -> PathBuf {
     std::fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw))
+}
+
+fn unsafe_stdio_env_key(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    upper == "PATH"
+        || upper == "LD_PRELOAD"
+        || upper == "LD_LIBRARY_PATH"
+        || upper == "LD_AUDIT"
+        || upper.starts_with("DYLD_")
+}
+
+fn stdio_child_environment(env: &HashMap<String, String>) -> HashMap<String, String> {
+    // Match Python MCP SDK `get_default_environment()` safe defaults plus locale/tempdir keys.
+    // Never inherit AUTH_JWT_SECRET, MEMORY_SERVICE_API_KEY, OPENAI_API_KEY, or PORTAL_SECRETS_KEY.
+    let mut out = HashMap::new();
+    for key in ["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER", "LANG", "TMPDIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            out.insert(key.to_string(), value.to_string_lossy().into_owned());
+        }
+    }
+    for (k, v) in env {
+        let name = k.trim();
+        if !unsafe_stdio_env_key(name) {
+            out.insert(name.to_string(), v.clone());
+        }
+    }
+    out
+}
+
+fn resolve_stdio_binary(command: &str) -> Result<PathBuf, anyhow::Error> {
+    let cmd = command.trim();
+    if cmd.is_empty() || cmd.contains('\0') {
+        anyhow::bail!("Workspace stdio MCP command is required");
+    }
+    let found = if cmd.contains('/') || cmd.contains('\\') {
+        let p = PathBuf::from(cmd);
+        if p.is_file() {
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        which_in_path(cmd)
+    }
+    .ok_or_else(|| anyhow::anyhow!("Workspace stdio MCP command binary not found: {cmd}"))?;
+    std::fs::canonicalize(&found)
+        .map_err(|e| anyhow::anyhow!("Failed to canonicalize command {cmd}: {e}"))
+}
+
+fn validate_stdio_cwd(cwd: &str) -> Result<Option<PathBuf>, WorkspaceMcpConfigError> {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(WorkspaceMcpConfigError::bad_request(
+            "Invalid workspace stdio cwd",
+        ));
+    }
+    let canonical = std::fs::canonicalize(trimmed).map_err(|_| {
+        WorkspaceMcpConfigError::bad_request("Workspace stdio cwd does not exist")
+    })?;
+    if !canonical.is_dir() {
+        return Err(WorkspaceMcpConfigError::bad_request(
+            "Workspace stdio cwd must be a directory",
+        ));
+    }
+    if let Ok(allowed_root) = std::env::var("AGENT_WORKSPACE_MCP_STDIO_CWD_ROOT") {
+        let allowed = allowed_root.trim();
+        if !allowed.is_empty() {
+            let root = std::fs::canonicalize(allowed).map_err(|_| {
+                WorkspaceMcpConfigError::bad_request("Configured stdio cwd root is invalid")
+            })?;
+            if !canonical.starts_with(&root) {
+                return Err(WorkspaceMcpConfigError::bad_request(
+                    "Workspace stdio cwd escapes configured root",
+                ));
+            }
+        }
+    }
+    Ok(Some(canonical))
 }
 
 fn which_in_path(cmd: &str) -> Option<PathBuf> {
@@ -999,6 +1103,9 @@ fn is_private_mcp_host(host: &str) -> bool {
                     || v4.is_documentation()
             }
             IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    return is_private_mcp_host(&mapped.to_string());
+                }
                 v6.is_loopback()
                     || v6.is_multicast()
                     || v6.is_unspecified()

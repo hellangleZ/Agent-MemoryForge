@@ -2133,10 +2133,28 @@ async fn proxy_memory(
             },
         );
         payload.insert("actor_user_id".into(), json!(id.sub));
-        payload.insert("actor_role".into(), json!(id.role));
+        payload.insert("actor_role".into(), json!("user"));
     } else {
         payload.insert("tenant_id".into(), json!(id.tenant_id));
         payload.insert("workspace_id".into(), json!(ws));
+        for f in ["tier", "scope", "content", "target", "conversation_id", "task_id"] {
+            if let Some(v) = body_obj.get(f).filter(|v| !v.is_null()) {
+                payload.insert(f.to_string(), v.clone());
+            }
+        }
+        let mut metadata: Map<String, Value> = body_obj
+            .get("metadata")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for f in ["key", "value"] {
+            if let Some(v) = body_obj.get(f).filter(|v| !v.is_null()) {
+                metadata.entry(f.to_string()).or_insert_with(|| v.clone());
+            }
+        }
+        payload.insert("metadata".into(), Value::Object(metadata));
+        payload.insert("actor_user_id".into(), json!(id.sub));
+        payload.insert("actor_role".into(), json!("user"));
     }
     let Value::Object(payload) = Value::Object(payload) else {
         unreachable!()
@@ -2170,66 +2188,40 @@ async fn proxy_memory_http(
     host_header: &str,
 ) -> Response {
     let url = format!("{}{}", target_base.trim_end_matches('/'), path);
-    // Self-proxy loop guard: never HTTP-forward to this process's own `/v1/memory/*` route when that
-    // route's upstream also points back to this same bound address.
-    let self_hostport = if !host_header.is_empty() {
-        let h = host_header.trim().to_ascii_lowercase();
-        if h.starts_with("localhost:") {
-            h.replacen("localhost", "127.0.0.1", 1)
-        } else {
-            h
-        }
-    } else {
-        String::new()
-    };
-    let target_hp = url_host_port(&url).unwrap_or_default();
-    if !self_hostport.is_empty() && target_hp == self_hostport {
-        for upstream_env in ["AMF_GATEWAY_UPSTREAM", "MEMORY_SERVICE_URL"] {
-            if let Ok(u) = std::env::var(upstream_env) {
-                if !u.trim().is_empty() {
-                    if let Some(hp) = url_host_port(u.trim()) {
-                        if hp == self_hostport {
-                            // Self `/v1/memory/*` would forward right back to itself.
-                            return (
-                                StatusCode::BAD_GATEWAY,
-                                Json(json!({"detail": "memory service URL resolves to gateway itself; configure an external MEMORY_SERVICE_URL"})),
-                            )
-                                .into_response();
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // `/v1/memory/*` is a direct memory-service route, not `/portal/v1/memory/*`, and redirects are
+    // disabled below, so a self/default local target cannot loop through the portal proxy.
+    // Never trust the client-supplied Host header to make proxy security decisions.
+    let _ = (host_header, url_host_port(&url));
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_default();
     let mut r = client.post(&url).json(&body).header("x-workspace-id", ws);
 
-    // Forward caller JWT/cookie when in JWT mode; else service key with server-derived actor.
-    let auth_mode = std::env::var("AMF_AUTH_MODE")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let jwt_mode = !matches!(auth_mode.as_str(), "service" | "service_key");
-    let auth_hdr = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-    if jwt_mode {
-        if let Some(a) = auth_hdr {
-            r = r.header(header::AUTHORIZATION, a);
-        } else if let Some(cookie_tok) = cookie_value(headers, "portal_access_token") {
-            r = r.header(header::AUTHORIZATION, format!("Bearer {cookie_tok}"));
-            if let Some(c) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
-                r = r.header(header::COOKIE, c);
-            }
-        }
-    } else if let Some(key) = &state.service_api_key {
-        r = r.header("x-agent-memory-service-key", key.as_str());
-    } else if let Some(a) = auth_hdr {
-        r = r.header(header::AUTHORIZATION, a);
+    // Match Python `_scoped_memory_client` (`MemoryClient` configured with server `api_key`):
+    // send the server service key and never forward the caller's JWT or cookies.
+    let service_key = state
+        .service_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            ["MEMORY_SERVICE_API_KEY", "AGENT_MEMORY_SERVICE_API_KEY"]
+                .into_iter()
+                .find_map(|k| {
+                    std::env::var(k)
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                })
+        });
+    if let Some(key) = service_key {
+        r = r.header("x-agent-memory-service-key", key);
     }
+    let _ = headers;
 
     match r.send().await {
         Ok(resp) => {
