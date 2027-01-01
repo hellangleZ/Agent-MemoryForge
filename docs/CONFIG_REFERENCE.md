@@ -212,9 +212,40 @@ Note: the service only supports the File-First backend.
 - `AGENT_MEMORY_INDEX_AUTO_REBUILD_STALE_CHECK_INTERVAL_S` (default: `30`)
   - Minimum seconds between filesystem mtime scans to decide staleness.
 
-- `AGENT_MEMORY_GRAPH_ENABLED`
-  - `1`: enable best-effort Neo4j derived graph ingestion for `kg_relation`
-  - Markdown remains the source of truth regardless
+- ~~`AGENT_MEMORY_GRAPH_ENABLED`~~ — **removed / ignored.** It used to enable best-effort
+  Neo4j derived graph ingestion for `kg_relation` entries (the `graph` memory tier).
+  The `graph` memory tier was removed; entity relationships now live inside `semantic` /
+  `stm` records via the inline `relationship` field (`{subject, relation, object}`).
+  Setting this variable has no effect. (BY_RAG's document Neo4j knowledge graph is a
+  separate document-QA capability and is unaffected.)
+
+### Removed legacy configuration keys (3-tier refactor)
+
+These keys belonged to the removed `wm` (working memory) and `graph` (`kg_relations`)
+memory tiers. They are deprecated and **ignored**; keep them out of new deployments.
+
+| Key | Was | Now |
+| --- | --- | --- |
+| `AGENT_MEMORY_GRAPH_ENABLED` | Enable Neo4j derived graph ingestion for `kg_relation` (graph memory tier) | Ignored — `graph` memory tier removed; use `relationship` inside `semantic`/`stm` |
+| `AGENT_MEMORY_WM_TTL_S` / `wm_ttl_s` (request field) | TTL for working-memory entries | Not supported — `wm` tier removed (HTTP 422 `Unsupported tier: wm`) |
+| `MEMORY_DISTILL_GRAPH_MIN_CONFIDENCE` | Minimum confidence for distilled `kg_relations` triples | Removed — distill no longer emits `kg_relations`; relationships are extracted inside `semantic_facts[].relationship` / `stm_summary.relationship` |
+| `AGENT_MEMORY_GRAPH_TOP_K` / `graph_top_k` (request field) | Number of graph-tier hits to include in `/v1/memory/context` | Legacy accepted-and-ignored on `ContextRequest` |
+| `include_graph` / `include_wm` (request fields) | Include graph / working-memory lanes in `/v1/memory/context` | Legacy accepted-and-ignored — never fetch `wm`/`graph` lanes |
+| `task_id` (request field) | Route working-memory reads/writes | Legacy optional metadata tag only; never routed to a `wm` tier |
+
+### Canonical 3-tier memory configuration notes
+
+- Supported memory tiers are **exactly** `preferences`, `semantic`, `stm`
+  (`POST /v1/memory/write|read` with `tier: "wm"`/`"graph"`, or `/search` with explicit
+  `tiers` containing `"wm"`/`"graph"`, return HTTP 422 `Unsupported tier: ...`).
+- `stats` reports only `preferences`, `semantic`, `stm`, `ltm` (`preferences + semantic`),
+  `entries` (total canonical entries), and `file_first`; the keys `wm`,
+  `knowledge_graph`, and `graph_enabled` are gone.
+- Optional per-request lifecycle/bitemporal params (not env vars): `as_of`, `valid_at`,
+  `include_superseded`, `exclude_recent_turns`, `supersedes`, `auto_supersede`, `ttl_s`.
+- Format validator script: `scripts/validate_amf_memory_format.py`
+  (`AMF_BASE_URL` default `http://127.0.0.1:18080`; key from `MEMORY_SERVICE_API_KEY` /
+  `AGENT_MEMORY_SERVICE_API_KEY`).
 
 ### pgvector semantic index
 
@@ -394,7 +425,15 @@ Use these only for trusted operator-managed runtimes.
 
 ## Async Memory Distillation
 
-The gateway does not run automatic memory distillation inside `/v1/chat`. After a successful assistant turn it only enqueues a Redis job; `scripts/memory_distill_worker.py` consumes that job and writes durable STM, semantic facts, and graph relations. This keeps user-visible latency isolated from extraction, LLM validation, and memory-store failures.
+The gateway does not run automatic memory distillation inside `/v1/chat`. After a successful assistant turn it only enqueues a Redis job; the Rust `amf-distill-worker` binary (and, in the frozen Python original, `scripts/memory_distill_worker.py`) consumes that job and writes durable `stm` chunk summaries, `semantic` facts, and `preferences`. This keeps user-visible latency isolated from extraction, LLM validation, and memory-store failures.
+
+**Distill output schema (`DistillResult`)** — only three keys:
+
+- `stm_summary`: `{summary, final_answer (= summary), covers_from_turn?, covers_to_turn?, key_points, occurred_from?, occurred_to?, relationship}` — written as one **immutable, append-only, non-overlapping chunk summary** over the current delta turn range (`[1..5]`, `[6..10]`, `[11..15]`), never an overlapping rolling summary.
+- `semantic_facts[]`: `{text, category, tags, importance, occurred_at, valid_from, valid_until, relationship}` — written with `source: "distill"` and `auto_supersede: true` (single-valued relations only: `hosted_in`, `deployed_in`, `reports_to`, `belongs_to`).
+- `preferences[]`: `{key, value (native JSON), confidence, valid_from?, valid_until?}` — written as `preferences` upserts.
+- There is **NO** `kg_relations` list and **NO** `wm` output list. Relationships are captured inside `semantic_facts[]` / `stm_summary` via the optional nullable `relationship` field (preferring `null` over guessing).
+- The job store summary's `written` and `candidate_counts` contain only `"stm"`, `"semantic"`, `"preferences"` (no `"graph"` key).
 
 Environment variables:
 - `MEMORY_DISTILL_ENABLED` (`1`/`0`) — enables gateway enqueueing and the worker. Docker compose defaults this to `1`; set it to `0` only when you intentionally want no automatic distillation.
@@ -403,8 +442,17 @@ Environment variables:
 - `MEMORY_DISTILL_MODEL` — optional worker model/deployment override; falls back to `OPENAI_MODEL` or `AZURE_OPENAI_DEPLOYMENT`.
 - `MEMORY_DISTILL_OPENAI_API_STYLE` (`auto`/`responses`/`chat`) — optional worker override; falls back to `OPENAI_API_STYLE`/`LLM_API_STYLE`.
 - `MEMORY_DISTILL_TIMEOUT_S` (seconds) — per-provider-call timeout for the background worker. Defaults to `45`.
+- `MEMORY_DISTILL_SEMANTIC_MIN_IMPORTANCE` — minimum `importance` for a distilled semantic fact to be written (default `0.6`).
 - `MEMORY_DISTILL_STORE_PREFERENCES` (`1`/`0`) — defaults to `1`. Preference writes are still evidence-gated and must be grounded in the user's own message.
 - `MEMORY_DISTILL_PREFERENCE_REQUIRE_CONFIRMATION` (`1`/`0`) — defaults to `0`. Set to `1` only when the deployment wants a manual confirmation step for preference writes.
+- `MEMORY_DISTILL_PREFERENCE_MIN_CONFIDENCE` (default `0.8`) — minimum confidence for distilled preferences.
+- ~~`MEMORY_DISTILL_GRAPH_MIN_CONFIDENCE`~~ — **removed** (no `kg_relations` output anymore).
+
+## Built-in Agent memory lifecycle and Prefix Cache
+
+- `AGENT_GATEWAY_HISTORY_ROUNDS` (default `10`) — sliding-window size (rounds) of verbatim conversation history kept by the built-in Agent runtime (`crates/amf-agent`). When history trimming drops older turns, the runtime enters the `compact` phase and recalls `preferences` + `semantic` + `stm` with `exclude_recent_turns = AGENT_GATEWAY_HISTORY_ROUNDS`, so STM summaries replace trimmed turns without duplicating the retained verbatim turns.
+- Three-phase lifecycle (inside AMF's own Agent runtime, not public `/v1/memory/context`): `initial` (first turn: recall `preferences` + query-relevant `semantic`) → `steady` ×N (re-emit only deterministic sorted `preferences`; no per-turn `semantic` search / `stm` read; STM is still distilled asynchronously in the background) → `compact` (window trim / rebuild: `preferences` + `semantic` + `stm` with `exclude_recent_turns`) → `steady` …
+- `/v1/memory/context` returns `stable_prefix` (preferences only, sorted by key), `dynamic_context` (semantic + STM), `content`, `messages`, `prefix_stable`, `prompt_chars`, `backend_calls`, `degraded`, `state`. `prefix_stable` is `true` only when `!degraded && !truncated && !include_sources` and `content` contains no semantic and no STM lane.
 
 ## Preference Persistence
 

@@ -154,7 +154,6 @@ function WorkspaceContent() {
   const enabledTools = toolsStatus?.tools?.filter(t => t.enabled)?.length ?? null;
   const totalMemoryItems = memoryStats
     ? (memoryStats.stm?.count || 0) +
-      (memoryStats.wm?.count || 0) +
       (memoryStats.ltm?.count || 0)
     : null;
   const indexStatus = memoryStats?.file_first?.index

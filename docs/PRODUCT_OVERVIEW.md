@@ -8,8 +8,9 @@ agent runtime.
 ## What The Product Does
 
 - Stores scoped agent memory across `tenant_id + workspace_id`.
-- Retrieves relevant preferences, recent context, semantic facts, working
-  state, and graph relations before an LLM call.
+- Retrieves relevant `preferences`, `semantic` facts (with optional inline
+  entity relationships), and `stm` conversation summary chunks before an LLM call —
+  **three memory tiers only**.
 - Writes durable memory after useful work through explicit APIs or async
   distillation.
 - Provides portal administration for users, quotas, workspaces, MCP secrets,
@@ -33,9 +34,9 @@ Good fits:
   business decision memory.
 - Support or success copilots that need tenant-specific procedures and customer
   preferences.
-- Coding or operations agents that need project decisions and current task
-  state across sessions.
-- Multi-agent workflows that need shared working memory and auditable artifacts.
+- Coding or operations agents that need project decisions across sessions (task
+  progress belongs to the agent runtime's own session state, not to a memory tier).
+- Multi-agent workflows that need shared workspace knowledge (`semantic`) and auditable artifacts (persisted by the agent runtime, e.g. `amf-task-graph` task-run JSON files).
 
 Poor fits:
 
@@ -73,7 +74,7 @@ There are three primary isolation levels:
 
 1. **Tenant**: the enterprise/customer account boundary.
 2. **Workspace**: the operational boundary inside a tenant.
-3. **Actor/user**: the private memory boundary for preferences, STM, and WM.
+3. **Actor/user**: the private memory boundary for `preferences` and `stm`.
 
 RBAC, workspace membership, quota enforcement, usage accounting, encrypted MCP
 secrets, and tool policy are governance controls layered on top of those data
@@ -88,8 +89,8 @@ The expected enterprise integration is:
 1. Customer agent receives a user request.
 2. Agent calls the official Python SDK or Gateway memory APIs to build context.
 3. Agent sends memory context plus the user request to its chosen LLM stack.
-4. Agent writes task state, facts, preferences, or graph relations after useful
-   work.
+4. Agent writes facts (optionally with a `relationship`), preferences, or STM
+   summary chunks after useful work. Task state stays in the agent's own runtime.
 
 ### Portal Reference Agent
 
@@ -112,29 +113,51 @@ feature in hosted multi-tenant deployments.
 
 ## Memory Tiers
 
-| Tier | Purpose | Example |
-| --- | --- | --- |
-| `stm` | Conversation checkpoints | "In this thread, the user is planning the DW migration." |
-| `wm` | Active task state | Current plan, accepted steps, task artifacts |
-| `preferences` | Durable user preferences | "Reply in Chinese for this user." |
-| `semantic` | Long-term facts and decisions | "finance_mrr refresh SLA is T+1 by 09:00." |
-| `graph` | Relationship facts | `finance_mrr -> depends_on -> raw_invoices` |
+Agent-MemoryForge supports **exactly three memory tiers: `preferences`, `semantic`, `stm`**.
+
+| Tier | Scope | Purpose | Example |
+| --- | --- | --- | --- |
+| `preferences` | Actor-private | Durable user preferences (upsert by `(user_id, key)`, native JSON value) | "Reply in Chinese for this user." (`output_language: "zh-CN"`) |
+| `semantic` | Workspace-shared | Long-term facts, decisions, constraints, contracts; optional inline `relationship` | "finance_mrr refresh SLA is T+1 by 09:00." |
+| `stm` | Actor-private | Conversation **summary chunks** over disjoint turn ranges (`covers_from_turn`..`covers_to_turn`) | "In this thread, the user is planning the DW migration." |
 
 Access model:
 
-- `preferences`, `stm`, and `wm` are private by actor unless the caller is an
-  admin/system/service actor.
-- `semantic` and `graph` are shared workspace knowledge.
+- `preferences` and `stm` are private by actor unless the caller is an
+  `admin`/`owner`/`system`/`service` actor.
+- `semantic` is shared workspace knowledge.
 - Automatic distillation is asynchronous. Chat requests enqueue extraction work;
-  the worker decides what should become STM, semantic facts, graph facts, or
-  preferences based on grounded evidence and the configured policy.
+  the worker decides what should become `stm` chunk summaries, `semantic` facts, or
+  `preferences` based on grounded evidence and the configured policy.
+
+> **Breaking change (removed tiers):** the old `wm` (working memory) and `graph`
+> (`kg_relations` text-triple) memory tiers were removed. Writes/reads with `tier: "wm"` or
+> `"graph"` (or `target: "wm"`/`"graph"`, or `/search` `tiers` containing them) return
+> HTTP 422 `Unsupported tier: ...`; they are never silently stored into `stm` or `semantic`.
+> - Task state / step-mode / plan progress now belongs to skills / agent runtime session
+>   state and checkpointers (in AMF: built-in Agent step-mode state in conversation session
+>   metadata; `amf-task-graph` persists task artifacts/snapshots to local task-run JSON
+>   files), not a memory tier.
+> - Entity relationships now live **inside** each `semantic` (or `stm`) record as the
+>   optional `relationship` field `{"subject", "relation", "object"}` and are queryable via
+>   the `entity` / `relation` search filters — there is no separate `graph` memory tier.
+> - BY_RAG's **document** Neo4j knowledge graph (used by `/api/retrieve` `graph_context`
+>   for document QA) is a separate capability and is NOT removed.
+> - `stats` now reports only `preferences`, `semantic`, `stm`, `ltm`
+>   (`preferences + semantic`), `entries`, and `file_first` — the keys `wm`,
+>   `knowledge_graph`, and `graph_enabled` are gone.
+>
+> See `docs/API_REFERENCE.md` for the canonical 11/15/15-key `data` schemas, bitemporal
+> fields (`occurred_at`, `recorded_at`, `valid_from`, `valid_until`), point-in-time
+> queries (`as_of`, `valid_at`), `supersedes`/`auto_supersede`, `exclude_recent_turns`,
+> and `/context` `stable_prefix` / `dynamic_context`.
 
 ## Storage Roles
 
-- Markdown workspace: authoritative memory truth.
+- Markdown workspace: authoritative memory truth (3 canonical tiers; legacy `wm/` and `graph/` files are ignored).
 - SQLite FTS: local derived text index.
 - Postgres/pgvector: production semantic vector index.
-- Neo4j: optional derived relation index.
+- Neo4j: BY_RAG's document knowledge graph backend (document-QA capability; not an AMF memory tier).
 - Redis: runtime queue, conversation window, observability, and cache.
 
 ## Deployment Posture

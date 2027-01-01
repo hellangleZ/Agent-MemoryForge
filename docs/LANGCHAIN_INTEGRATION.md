@@ -14,7 +14,7 @@ The customer agent owns:
 Agent-MemoryForge owns:
 
 - Tenant/workspace/actor-scoped memory storage.
-- Preferences, STM, WM, semantic facts, and graph relations.
+- Exactly three memory tiers: `preferences`, `semantic` (facts, decisions, constraints, contracts; with optional inline `relationship`), and `stm` (non-overlapping conversation summary chunks).
 - Embedding, derived indexes, recall, async distillation, audit, and metrics.
 - Enterprise-level model credentials for memory internals, configured by admins.
 
@@ -50,9 +50,27 @@ memory.memory_write(
     tier="semantic",
     scope="project",
     content="finance_mrr SLA is 09:00 Asia/Shanghai and owner is Alice.",
-    metadata={"source": "customer_agent"},
+    metadata={
+        "source": "customer_agent",
+        # Entity relationships live inside the semantic record (there is no `graph` memory tier):
+        "relationship": {"subject": "finance_mrr", "relation": "owned_by", "object": "Alice"},
+    },
 )
 ```
+
+## Three tiers only, and how to place memory for Prefix Cache hits
+
+- `preferences` (actor-private, upsert by key), `semantic` (workspace-shared), `stm`
+  (actor-private conversation summary chunks). The old `wm` (working memory) and `graph`
+  (`kg_relations`) memory tiers were removed — writing `tier="wm"` or `tier="graph"`
+  returns HTTP 422 `"Unsupported tier: wm|graph"`.
+- Keep task progress / plans in your own LangGraph checkpointer or agent state, not in a
+  memory tier. Entity relations go into `semantic` records via `relationship`.
+- For LangChain chat models with Prompt Caching, put `stable_prefix` (preferences,
+  sorted by key) in the front `system` message and append `dynamic_context` (semantic
+  facts + STM summaries) after the conversation history, right before the latest user
+  turn. Pass `exclude_recent_turns` equal to the number of recent turns you keep verbatim.
+  See `docs/API_REFERENCE.md` → "Prefix Cache best practice for external Agent clients".
 
 ## Gateway-as-Tool Mode
 
@@ -73,7 +91,7 @@ A passing run proves:
 
 - The SDK can authenticate through the gateway.
 - `/v1/memory/write` stores private and workspace memories with server-side scope.
-- `build_context()` recalls preferences, STM, semantic facts, and graph facts.
+- `build_context()` recalls preferences, STM summary chunks, and semantic facts (each fact may carry an inline `relationship`).
 - LangChain can own the agent step and use Agent-MemoryForge context.
 - STM write-back works after the answer.
 - Concurrent recall returns expected facts and reports p50/p95 latency.

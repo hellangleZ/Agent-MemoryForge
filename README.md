@@ -13,11 +13,11 @@ the memory plane that serious agent systems usually end up needing after the
 first demo works:
 
 - tenant/workspace/actor isolation
-- short-term conversation checkpoints
-- active working memory for tasks
-- durable user preferences
-- semantic facts and business decisions
-- graph-style relationships
+- three memory tiers only: `preferences`, `semantic`, `stm`
+- short-term conversation summary chunks (`stm`)
+- durable user preferences (`preferences`, key → native JSON value)
+- semantic facts and business decisions (`semantic`) with inline entity relationships (`relationship: {subject, relation, object}`)
+- canonical JSON records with bitemporal fields (event time vs record time), TTL, `supersedes` / `superseded_by`, and `as_of` / `valid_at` point-in-time queries
 - async memory distillation
 - authenticated REST API and official Python SDK integration
 - admin/operator portal
@@ -83,8 +83,8 @@ The preferred enterprise mode is the **Memory Layer** mode:
 2. Customer agent calls the official Python SDK or Gateway memory APIs.
 3. Agent-MemoryForge returns scoped memory context.
 4. Customer agent sends memory context plus the request to its own LLM stack.
-5. Customer agent writes useful facts, preferences, task state, or graph
-   relations back to Agent-MemoryForge.
+5. Customer agent writes useful facts, preferences, or relationship-bearing
+   semantic facts back to Agent-MemoryForge.
 
 ---
 
@@ -115,8 +115,8 @@ Every memory operation is scoped by:
 - `workspace_id`
 - actor identity for private tiers
 
-`semantic` and `graph` memories are workspace-shared knowledge.
-`preferences`, `stm`, and `wm` are actor-private unless accessed by an admin,
+`semantic` memories are workspace-shared knowledge.
+`preferences` and `stm` are actor-private unless accessed by an admin, owner,
 system, or service actor.
 
 That gives the product three primary isolation levels:
@@ -126,8 +126,8 @@ That gives the product three primary isolation levels:
 2. **Workspace**: the operational boundary inside a tenant. Gateway calls require
    `x-workspace-id`; memory, MCP config, tool policy, secrets, prompts, quotas,
    and traces are attached to explicit workspaces.
-3. **Actor/user**: the private memory boundary inside a workspace. Preferences,
-   STM, and WM are filtered by `actor_user_id`/`user_id` for normal users.
+3. **Actor/user**: the private memory boundary inside a workspace. Preferences
+   and STM are filtered by `actor_user_id`/`user_id` for normal users.
 
 RBAC, quotas, token usage accounting, encrypted workspace secrets, and MCP tool
 policy are governance controls layered on top of those isolation boundaries.
@@ -149,7 +149,7 @@ Agent-MemoryForge can use multiple derived stores:
 
 - SQLite FTS for local keyword/BM25 search
 - Postgres/pgvector for production semantic vector search
-- Neo4j for optional graph indexing
+- Neo4j for BY_RAG's document knowledge graph (a separate document-QA capability; it is **not** an AMF memory tier)
 - Redis for queues, conversation windows, metrics, runtime cache, and audit
 
 The derived stores accelerate recall. They do not replace the Markdown truth.
@@ -157,8 +157,8 @@ The derived stores accelerate recall. They do not replace the Markdown truth.
 ### Async Distillation
 
 Chat requests do not run heavy memory extraction inline. The Gateway enqueues a
-distillation job. The worker decides what should become STM, semantic facts,
-graph facts, or preferences.
+distillation job. The worker decides what should become STM summary chunks,
+semantic facts (optionally carrying an inline `relationship`), or preferences.
 
 That keeps user-visible latency isolated from:
 
@@ -169,14 +169,12 @@ That keeps user-visible latency isolated from:
 
 ### Context Selection
 
-The official Python SDK and reference runtime assemble memory context from
-multiple tiers:
+`/v1/memory/context` (and the official Python SDK / reference runtime) assemble
+memory context from the three canonical tiers:
 
-- user preferences
-- recent STM
-- active WM
-- semantic facts
-- graph facts
+- `preferences` — deterministic, sorted-by-key `## User Preferences` block, returned separately as `stable_prefix` so it can be placed in a cache-stable prefix
+- `semantic` — query-ranked `## Relevant Semantic Facts` (each fact may carry an inline `relationship`)
+- `stm` — non-overlapping conversation summary chunks, oldest → newest, in `## Recent Conversation Memory`
 
 An optional context planner can use a cheaper LLM to decide which memory tiers
 to include for a specific query. The default deterministic path remains usable
@@ -296,7 +294,7 @@ flowchart TB
     Backends --> Entries["file_first/entries.py"]
     Backends --> SQLite["file_first/index_sqlite.py"]
     Backends --> Pgvector["file_first/index_pgvector.py"]
-    MemoryService --> Graph["derived/graph_neo4j.py"]
+    MemoryService -. legacy Python only .-> Graph["derived/graph_neo4j.py (kg_relation, removed memory tier)"]
 
     Root --> Product["agent_runtime/product"]
     Product --> Gateway["gateway/core_routes.py"]
@@ -335,39 +333,60 @@ sequenceDiagram
     Agent->>SDK: build_context(query, user_id, conversation_id)
     SDK->>GW: Authenticated memory search/read
     GW->>MS: Scoped memory proxy
-    MS->>Store: Retrieve preferences, STM, WM, semantic, graph
-    Store-->>MS: Hits and citations
+    MS->>Store: Retrieve preferences, semantic, STM summaries
+    Store-->>MS: Hits with canonical data
     MS-->>GW: Scoped memory response
-    GW-->>SDK: Memory context messages
+    GW-->>SDK: Memory context (stable_prefix + dynamic_context)
     SDK-->>Agent: System/context messages
     Agent->>LLM: User request + memory context
     LLM-->>Agent: Answer and actions
     Agent->>SDK: write useful memory
     SDK->>GW: /v1/memory/write
     GW->>MS: Persist scoped memory
-    MS->>Store: Write Markdown and update indexes
+    MS->>Store: Write canonical JSON record and update indexes
     GW->>Worker: Enqueue async distillation after reference chat turns
-    Worker->>MS: Write distilled STM, semantic, graph, preferences
+    Worker->>MS: Write distilled STM chunk summary, semantic facts, preferences
 ```
 
 ---
 
 ## Memory Tiers
 
+Agent-MemoryForge supports **exactly three memory tiers: `preferences`, `semantic`, `stm`**.
+
 | Tier | Scope | Purpose | Example |
 | --- | --- | --- | --- |
-| `stm` | Actor-private | Short-term conversation checkpoints | "In this thread, the user is planning a DW migration." |
-| `wm` | Actor-private | Active task state | Current plan, selected steps, temporary task artifacts |
-| `preferences` | Actor-private | Durable user preferences | "Reply in Chinese for this user." |
-| `semantic` | Workspace-shared | Long-term facts and decisions | "finance_mrr refresh SLA is T+1 by 09:00." |
-| `graph` | Workspace-shared | Relationship facts | `finance_mrr -> depends_on -> raw_invoices` |
+| `preferences` | Actor-private | Durable user preferences (upsert by `(user_id, key)`, native JSON value) | `output_language` → `"zh-CN"` |
+| `semantic` | Workspace-shared | Long-term facts, decisions, constraints, contracts; optional inline `relationship` | "finance_mrr refresh SLA is T+1 by 09:00." |
+| `stm` | Actor-private | Non-overlapping conversation summary chunks (`covers_from_turn`..`covers_to_turn`) | "今晚只对灰度集群发布 Helios-Release-V9，不动主生产库。" |
+
+Entity-to-entity relationships are **not** a separate tier: they live inside each
+`semantic` (or `stm`) record as an optional `relationship` JSON field
+`{"subject": "billing-service", "relation": "depends_on", "object": "auth-gateway"}`
+and are queryable with the `entity` / `relation` search filters.
+
+> **Breaking change (3-tier refactor):** the old `wm` (working memory) and `graph`
+> (`kg_relations` text-triple) memory tiers were **removed**. `POST /v1/memory/write`
+> or `/read` with `tier: "wm"` / `"graph"`, or `/search` with explicit `tiers`
+> containing `"wm"` / `"graph"`, now return **HTTP 422 `Unsupported tier: ...`**.
+> Task state belongs to the agent runtime / skills, not to memory. BY_RAG's
+> *document* Neo4j knowledge graph (used by `graph_context` on `/api/retrieve`)
+> is a separate document-QA capability and is not affected.
+
+Every tier returns a strict fixed-key canonical JSON `data` object (11 keys for
+`preferences`, 15 for `semantic`, 15 for `stm`) with bitemporal fields
+(`occurred_at` / `recorded_at` / `valid_from` / `valid_until` / `created_at` /
+`expires_at`) and lifecycle controls (`as_of`, `valid_at`, `exclude_recent_turns`,
+`supersedes` / `superseded_by`, `auto_supersede`, `ttl_s`). See
+[API Reference](docs/API_REFERENCE.md#memory-tiers-and-canonical-data-schemas) for the
+exact schemas.
 
 ```mermaid
 flowchart LR
     Query["Incoming Query"]
     Policy["Recall Policy"]
-    Private["Private Tiers: preferences, stm, wm"]
-    Shared["Shared Tiers: semantic, graph"]
+    Private["Private Tiers: preferences, stm"]
+    Shared["Shared Tier: semantic"]
     Rank["Rank, dedupe, budget"]
     Context["LLM Context"]
 
@@ -476,7 +495,11 @@ memory.memory_write(
     tier="semantic",
     scope="project",
     content="finance_mrr freshness SLA is T+1 by 09:00 Asia/Shanghai.",
-    metadata={"source": "customer_agent", "kind": "decision"},
+    metadata={
+        "source": "customer_agent",
+        # Optional inline relationship (replaces the removed `graph` memory tier):
+        "relationship": {"subject": "finance_mrr", "relation": "owned_by", "object": "Alice"},
+    },
 )
 ```
 
@@ -536,9 +559,52 @@ curl -X POST https://gateway.example.com/v1/memory/write \
     "tier": "semantic",
     "scope": "project",
     "content": "finance_mrr owner is Alice and refresh SLA is 09:00.",
-    "metadata": {"source": "customer_agent"}
+    "data": {
+      "text": "finance_mrr owner is Alice and refresh SLA is 09:00.",
+      "category": "fact",
+      "tags": ["dw", "sla"],
+      "source": "customer_agent",
+      "relationship": {"subject": "finance_mrr", "relation": "owned_by", "object": "Alice"}
+    }
   }'
 ```
+
+The response `data` carries the canonical tier JSON object under `data` plus
+`superseded` (entry ids that this write replaced):
+
+```json
+{
+  "status": "success",
+  "data": {
+    "entry_id": "a41e...",
+    "path": "memory/2027-01-02.md",
+    "created_at": "2027-01-02T10:00:00Z",
+    "line_start": 1,
+    "superseded": [],
+    "data": {
+      "text": "finance_mrr owner is Alice and refresh SLA is 09:00.",
+      "category": "fact",
+      "tags": ["dw", "sla"],
+      "importance": 0.7,
+      "source": "customer_agent",
+      "user_id": null,
+      "occurred_at": null,
+      "valid_from": null,
+      "valid_until": null,
+      "recorded_at": "2027-01-02T10:00:00Z",
+      "created_at": "2027-01-02T10:00:00Z",
+      "expires_at": null,
+      "supersedes": [],
+      "relationship": {"subject": "finance_mrr", "relation": "owned_by", "object": "Alice"},
+      "entry_id": "a41e..."
+    }
+  }
+}
+```
+
+> Writing `"tier": "wm"`, `"tier": "graph"`, `"target": "wm"` or `"target": "graph"`
+> returns **HTTP 422** (`"Unsupported tier: wm"` / `"Unsupported tier: graph"`); these
+> values are never silently stored into `stm` or `semantic`.
 
 ---
 
@@ -1001,12 +1067,14 @@ All product APIs should be scoped to an explicit tenant and workspace.
 
 Private tiers require actor checks:
 
-- ordinary users can access their own `preferences`, `stm`, and `wm`
-- admin/system/service actors can access private tiers for operational flows
-- `semantic` and `graph` are shared workspace knowledge
+- ordinary users can access their own `preferences` and `stm`
+- `admin`, `owner`, `system`, and `service` actors can access private tiers for operational flows
+- `semantic` is shared workspace knowledge
 - callers that omit `actor_role` are treated as least-privilege `user`, never `system`
-- gateway chat history and STM/WM paths are scoped per `user_id`; legacy unscoped
+- gateway chat history and STM paths are scoped per `user_id`; legacy unscoped
   records are only readable when their `user_id` metadata matches the caller
+- superseding another user's private `preferences`/`stm` entry as a non-privileged
+  caller is rejected atomically with HTTP 403 before any write happens
 - workspace configuration, secrets, MCP apply, tool policy, agents, and index
   rebuild writes require workspace owner/admin or platform admin, including on
   `ws_default`
@@ -1114,6 +1182,14 @@ Provider smoke checks:
 python scripts/check_providers.py
 ```
 
+Canonical 3-tier memory format validator (stdlib only; writes to a random
+`fmtcheck_<hex>` tenant and cleans up in `finally`):
+
+```bash
+AMF_BASE_URL=http://127.0.0.1:18080 MEMORY_SERVICE_API_KEY="$MEMORY_SERVICE_API_KEY" \
+  python3 scripts/validate_amf_memory_format.py
+```
+
 LangChain memory-layer E2E:
 
 ```bash
@@ -1163,7 +1239,8 @@ Do not commit:
 | `portal-ui/` | Next.js admin/operator portal |
 | `examples/` | Integration examples and smoke tests |
 | `docs/` | Detailed architecture, API, config, deployment, and integration docs |
-| `tests/` | Unit and integration tests |
+| `scripts/validate_amf_memory_format.py` | Standalone stdlib validator for the 3-tier canonical JSON / bitemporal format |
+| `tests/` | Unit and integration tests (Python original code is frozen; Rust parity lives in `parity-tests/`) |
 
 ---
 
@@ -1196,12 +1273,12 @@ the Gateway memory API plus the official Python SDK.
 
 ## Multi-Tenant Isolation & BY_RAG Field Interoperability
 
-- **Isolation model**: AMF scopes memory by `(tenant_id, workspace_id)` and isolates private tiers (`preferences`, `stm`, `wm`) per `actor_user_id` (with `metadata.user_id` as the stored owner). JWT callers always derive `tenant_id`, `workspace_id` (`x-workspace-id` header or claim), `actor_user_id` (`sub`), and `actor_role` (DB role: `admin` or `user`) server-side — client body fields cannot spoof them. Tenant/workspace/group boundaries are `tenant_id` (workspaces are sub-spaces); `group_id` is not a separate storage key.
+- **Isolation model**: AMF scopes memory by `(tenant_id, workspace_id)` and isolates private tiers (`preferences`, `stm`) per `actor_user_id` (with `metadata.user_id` as the stored owner). JWT callers always derive `tenant_id`, `workspace_id` (`x-workspace-id` header or claim), `actor_user_id` (`sub`), and `actor_role` (DB role: `admin` or `user`) server-side — client body fields cannot spoof them. Tenant/workspace/group boundaries are `tenant_id` (workspaces are sub-spaces); `group_id` is not a separate storage key.
 - **Service-key callers** (internal trusted services, e.g. `amf-distill-worker`): `actor_user_id` and `actor_role` are passed explicitly in the body; omitting `actor_user_id` stays fail-closed (`actor_role` defaults to `"user"`), and `byrag` profile forwards explicit tenant allow-list `403` responses without fail-open fallback.
 - **BY_RAG `byrag-mem` backend (`profile=byrag`)**:
   - Sends `x-agent-memory-service-key` header only (never end-user JWTs) and `actor_user_id`/`actor_role` in JSON bodies to `/v1/memory/{write,search,read,get,delete,stats,retrieve,index/rebuild}` plus `/v1/memory/status`. Document RAG (`byrag-rag` `/api/query` or `/api/retrieve`) is **not** called by the memory backend.
   - Caller-supplied `metadata.id` is never forwarded as upstream `entry_id` (preventing cross-user row overwrite and cross-tenant Qdrant vector point ID collisions); a fresh UUID is assigned upstream and the original value is preserved in `metadata.client_id`.
-  - Responses are normalized for cross-profile compatibility: `stats` includes `stm`/`wm`/`ltm`/`knowledge_graph`, `delete` returns boolean `deleted` (plus `deleted_count`), `retrieve` reports `backend_calls: 1` for the single batch HTTP call, and upstream `message` error envelopes surface as readable `detail` strings. Private `read` by `key` with no match returns `null` (unkeyed returns `{}`).
+  - Responses are normalized for cross-profile compatibility so both profiles (`simple` and `byrag`) emit byte-identical canonical `data` (11/15/15 fixed keys). `stats` reports normalized `preferences` / `semantic` / `stm` / `ltm` / `entries` / `file_first` only (the legacy `wm`, `knowledge_graph`, and `graph_enabled` keys are gone), `delete` returns boolean `deleted` (plus `deleted_count`), `retrieve` reports `backend_calls: 1` for the single batch HTTP call, and upstream `message` error envelopes surface as readable `detail` strings. Private `read` by `key` with no match returns `null` (unkeyed returns `{}`). Legacy `wm`/`graph` rows in an older upstream `byrag-mem` are never returned or counted.
   - Current `byrag-mem` (`validate_path_part`) rejects `.` in `actor_user_id` / `tenant_id` / `workspace_id` (e.g. email IDs) with `422 Invalid actor_user_id`; AMF surfaces this cleanly (`422`) rather than silently dropping data.
 
 ### BY_RAG Integration: Memory Backend, Document Fanout & Enterprise Account Sync

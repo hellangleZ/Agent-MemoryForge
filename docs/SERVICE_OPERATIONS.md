@@ -26,7 +26,7 @@ The local stack starts these services through Docker Compose:
 | `distill_worker` | Async memory distillation worker | none |
 | `postgres` | Metadata, auth, pgvector-ready storage | `15432` |
 | `redis` | Queues, conversation state, metrics/audit cache | `16379` |
-| `neo4j` | Knowledge graph backend | `17474`, `17687` |
+| `neo4j` | BY_RAG document knowledge-graph backend (not an AMF memory tier) | `17474`, `17687` |
 
 The Memory Service is intentionally private in the compose network. Customer
 integrations should call the Gateway or the Python SDK, not the internal memory

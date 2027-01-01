@@ -18,7 +18,9 @@ name: amf-rust-parity
 #   and `/api/*` to `http://gateway:8080` via Next.js rewrites (same-origin cookies).
 # - embedding: optional local ONNX embedding service (profile `vector`) or external OpenAI-compatible
 #   endpoint via `EMBEDDING_SERVICE_URL` (e.g., A102). `memory`/`gateway` do not hard-depend on it.
-# - postgres / neo4j: optional profile `infra` (pgvector + graph backends). Not required by default `simple`.
+# - postgres / neo4j: optional profile `infra` (pgvector vectors + dependency probes). Not required by default `simple`.
+#   Neo4j is NOT an AMF memory tier: the legacy `graph` memory tier (`kg_relations`, AGENT_MEMORY_GRAPH_ENABLED) and the
+#   `wm` working-memory tier were removed. Memory tiers are exactly `preferences`, `semantic`, `stm`.
 
 x-amf-build: &amf-build
   context: .

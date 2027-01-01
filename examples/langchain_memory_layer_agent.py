@@ -80,21 +80,27 @@ def _seed_memory(memory: MemoryClient, *, user_id: str, conversation_id: str, ru
             metadata={"source": "langchain_memory_layer_e2e", "run_id": run_id, "tags": ["dw", "sla"]},
         )
     )
+    # Entity relationships live inside `semantic` records via the inline
+    # `relationship` field ({subject, relation, object}); the legacy `graph`
+    # memory tier (kg_relations text triples) was removed.
     for subject, relation, obj in [
         ("finance_mrr", "depends_on", "raw_invoices"),
         ("finance_mrr", "depends_on", "raw_payments"),
     ]:
         writes.append(
             memory.memory_write(
-                tier="graph",
+                tier="semantic",
                 scope="project",
-                content="",
+                content=f"{subject} {relation} {obj}",
                 metadata={
-                    "subject": subject,
-                    "relation": relation,
-                    "obj": obj,
                     "source": "langchain_memory_layer_e2e",
                     "run_id": run_id,
+                    "tags": ["dw", "relationship"],
+                    "relationship": {
+                        "subject": subject,
+                        "relation": relation,
+                        "object": obj,
+                    },
                 },
             )
         )

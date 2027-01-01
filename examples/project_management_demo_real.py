@@ -30,6 +30,7 @@ except ModuleNotFoundError:
         FilterResult,
     )
 from examples.task_todo_manager import TaskTodoManager
+from pathlib import Path
 from config.agent_config import get_config
 from agent_memory_lib.client import MemoryClient
 from agent_memory_framework.memory_runtime.memory_manager import MemoryManager
@@ -296,6 +297,242 @@ def log_memory_usage(query: str, memories_used: Dict[str, Any], token_count: int
     _cli_print(f"{'=' * 70}\n")
 
 
+# --- 3-tier canonical memory helpers (preferences / semantic / stm) ---
+# The legacy `wm` (working memory) and `graph` (kg_relation) memory tiers were removed.
+# - Task progress is agent runtime state: it is persisted to a local task-run JSON file
+#   (`task_state` below), never to a memory tier.
+# - Entity relationships live inline in `semantic` records via `data.relationship`
+#   ({subject, relation, object}) and are searchable with `entity` / `relation` filters.
+DEFAULT_TENANT_ID = os.getenv("AGENT_MEMORY_TENANT_ID", "default")
+DEFAULT_WORKSPACE_ID = os.getenv("AGENT_MEMORY_WORKSPACE_ID", "ws_default")
+TASK_STATE_ROOT = Path(
+    os.getenv("AMF_TASK_ARTIFACT_DIR")
+    or os.path.join(os.path.dirname(os.path.abspath(__file__)), "task_state")
+)
+
+
+def _memory_scope() -> Dict[str, str]:
+    return {"tenant_id": DEFAULT_TENANT_ID, "workspace_id": DEFAULT_WORKSPACE_ID}
+
+
+def _post_memory(endpoint: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    """POST a canonical /v1/memory/<endpoint> request to the memory service."""
+    url = f"{MEMORY_SERVICE_URL}/v1/memory/{endpoint}"
+    headers = {}
+    service_key = os.getenv("MEMORY_SERVICE_API_KEY") or os.getenv(
+        "AGENT_MEMORY_SERVICE_API_KEY"
+    )
+    if service_key:
+        headers["x-agent-memory-service-key"] = service_key
+    try:
+        response = requests.post(url, json=body, headers=headers, timeout=15)
+        response.raise_for_status()
+        return response.json()
+    except requests.exceptions.RequestException as e:
+        logger.error(f"调用记忆服务失败: {e}")
+        return {"status": "error", "detail": f"调用记忆服务失败: {e}"}
+
+
+def search_semantic_memory(
+    tenant_id: str,
+    workspace_id: str,
+    *,
+    query: str,
+    user_id: str | None = None,
+    top_k: int = 5,
+    entity: str | None = None,
+    relation: str | None = None,
+    as_of: str | None = None,
+    valid_at: str | None = None,
+) -> Dict[str, Any]:
+    """Search the workspace-shared `semantic` tier (optionally filtered by relationship)."""
+    body: Dict[str, Any] = {
+        "tenant_id": tenant_id,
+        "workspace_id": workspace_id,
+        "query": query,
+        "top_k": top_k,
+        "tiers": ["semantic"],
+    }
+    if entity:
+        body["entity"] = entity
+    if relation:
+        body["relation"] = relation
+    if as_of:
+        body["as_of"] = as_of
+    if valid_at:
+        body["valid_at"] = valid_at
+    if user_id:
+        body["actor_user_id"] = user_id
+        body["actor_role"] = "user"
+    return _post_memory("search", body)
+
+
+def write_semantic_memory(
+    tenant_id: str,
+    workspace_id: str,
+    *,
+    data: Dict[str, Any],
+    user_id: str | None = None,
+    scope: str = "project",
+    auto_supersede: bool = False,
+) -> Dict[str, Any]:
+    """Write one canonical `semantic` record (data: text/category/tags/importance/source/...)."""
+    body: Dict[str, Any] = {
+        "tenant_id": tenant_id,
+        "workspace_id": workspace_id,
+        "tier": "semantic",
+        "scope": scope,
+        "data": data,
+    }
+    if user_id:
+        body["actor_user_id"] = user_id
+        body["actor_role"] = "user"
+    if auto_supersede:
+        body["auto_supersede"] = True
+    return _post_memory("write", body)
+
+
+def write_stm_summary(
+    tenant_id: str,
+    workspace_id: str,
+    *,
+    conversation_id: str,
+    summary: str,
+    user_id: str | None = None,
+    covers_from_turn: int | None = None,
+    covers_to_turn: int | None = None,
+    round_id: str | None = None,
+    key_points: List[str] | None = None,
+) -> Dict[str, Any]:
+    """Write one canonical `stm` summary chunk (data: summary/covers_*_turn/round_id/key_points)."""
+    data: Dict[str, Any] = {
+        "summary": summary,
+        "conversation_id": conversation_id,
+        "key_points": list(key_points or []),
+    }
+    if covers_from_turn is not None:
+        data["covers_from_turn"] = covers_from_turn
+    if covers_to_turn is not None:
+        data["covers_to_turn"] = covers_to_turn
+    if round_id is not None:
+        data["round_id"] = str(round_id)
+    body: Dict[str, Any] = {
+        "tenant_id": tenant_id,
+        "workspace_id": workspace_id,
+        "tier": "stm",
+        "scope": "conversation",
+        "conversation_id": conversation_id,
+        "data": data,
+    }
+    if user_id:
+        body["actor_user_id"] = user_id
+        body["actor_role"] = "user"
+    return _post_memory("write", body)
+
+
+def read_stm_summaries(
+    tenant_id: str,
+    workspace_id: str,
+    *,
+    conversation_id: str,
+    user_id: str | None = None,
+    limit: int = 15,
+    exclude_recent_turns: int | None = None,
+) -> Dict[str, Any]:
+    """Read canonical `stm` summary chunks (chronological oldest -> newest)."""
+    body: Dict[str, Any] = {
+        "tenant_id": tenant_id,
+        "workspace_id": workspace_id,
+        "tier": "stm",
+        "conversation_id": conversation_id,
+        "limit": limit,
+    }
+    if exclude_recent_turns is not None:
+        body["exclude_recent_turns"] = exclude_recent_turns
+    if user_id:
+        body["actor_user_id"] = user_id
+        body["actor_role"] = "user"
+    return _post_memory("read", body)
+
+
+def write_preference(
+    tenant_id: str,
+    workspace_id: str,
+    *,
+    user_id: str,
+    key: str,
+    value: Any,
+) -> Dict[str, Any]:
+    """Upsert one `preferences` record (native JSON value, upserted by (user_id, key))."""
+    body: Dict[str, Any] = {
+        "tenant_id": tenant_id,
+        "workspace_id": workspace_id,
+        "tier": "preferences",
+        "scope": "user",
+        "user_id": user_id,
+        "actor_user_id": user_id,
+        "actor_role": "user",
+        "data": {"key": key, "value": value},
+    }
+    return _post_memory("write", body)
+
+
+def read_preferences(
+    tenant_id: str,
+    workspace_id: str,
+    *,
+    user_id: str,
+    key: str | None = None,
+) -> Dict[str, Any]:
+    """Read a single preference (native value) or the whole preference map."""
+    body: Dict[str, Any] = {
+        "tenant_id": tenant_id,
+        "workspace_id": workspace_id,
+        "tier": "preferences",
+        "user_id": user_id,
+        "actor_user_id": user_id,
+        "actor_role": "user",
+    }
+    if key:
+        body["key"] = key
+    return _post_memory("read", body)
+
+
+# --- Agent runtime task state (local JSON file; NOT a memory tier) ---
+def task_state_path(run_id: str, task_id: str) -> Path:
+    safe = "".join(c if (c.isalnum() or c in "-_") else "_" for c in task_id)
+    return TASK_STATE_ROOT / run_id / "artifact" / f"{safe}.json"
+
+
+def save_task_state(run_id: str, task_id: str, state: Dict[str, Any]) -> str:
+    path = task_state_path(run_id, task_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"run_id": run_id, "task_id": task_id, "state": state}
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return str(path)
+
+
+def load_task_state(run_id: str, task_id: str) -> Dict[str, Any] | None:
+    path = task_state_path(run_id, task_id)
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8")).get("state")
+    except (OSError, ValueError):
+        return None
+
+
+def clear_task_state(run_id: str, task_id: str) -> bool:
+    path = task_state_path(run_id, task_id)
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def _get_azure_client_and_model():
     """Late-bind Azure OpenAI client.
 
@@ -439,18 +676,25 @@ class ProjectManagementAgent:
             },
             {
                 "type": "function",
-                "name": "query_knowledge_graph",
-                "description": "查询【知识图谱】，探索实体之间的关系。例如查询Bob的技能和职责或查询团队协作关系。",
+                "name": "query_relationships",
+                "description": "按实体关系检索【语义记忆】：语义记忆记录内嵌可选的 relationship 字段 {subject, relation, object}（旧的 graph 记忆层已移除）。例如传入 entity='Bob Chen' 或 relation='reports_to'。",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "subject": {"type": "string", "description": "关系的主体"},
+                        "query_text": {
+                            "type": "string",
+                            "description": "检索关键词（例如实体名或关系描述）",
+                        },
+                        "entity": {
+                            "type": "string",
+                            "description": "实体名（匹配 relationship.subject / relationship.object）",
+                        },
                         "relation": {
                             "type": "string",
-                            "description": "要查询的关系类型",
+                            "description": "关系谓词，例如 depends_on / reports_to / owned_by",
                         },
                     },
-                    "required": ["subject", "relation"],
+                    "required": ["query_text"],
                 },
             },
             {
@@ -474,8 +718,8 @@ class ProjectManagementAgent:
             },
             {
                 "type": "function",
-                "name": "manage_working_memory",
-                "description": "管理【工作记忆】，用于跟踪一个需要多步骤完成的复杂任务。可以创建(create)、更新(update)、检索(retrieve)或清除(clear)一个任务。",
+                "name": "manage_task_state",
+                "description": "管理【任务状态】（Agent 运行时会话状态，不是记忆层；旧的 wm 工作记忆层已移除），用于跟踪一个需要多步骤完成的复杂任务。可以创建(create)、更新(update)、检索(retrieve)或清除(clear)一个任务，状态保存在本地 task-run JSON 文件中。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -576,9 +820,9 @@ class ProjectManagementAgent:
         tools_definitions.extend(meta_tools_def)
         tool_functions["query_ltm_preference"] = self._query_ltm_preference
         tool_functions["query_semantic_memory"] = self._query_semantic_memory
-        tool_functions["query_knowledge_graph"] = self._query_knowledge_graph
+        tool_functions["query_relationships"] = self._query_relationships
         tool_functions["query_stm"] = self._query_stm
-        tool_functions["manage_working_memory"] = self._manage_working_memory
+        tool_functions["manage_task_state"] = self._manage_task_state
         tool_functions["consolidate_memory"] = self._consolidate_memory
         tool_functions["generate_gantt_chart"] = self._generate_gantt_chart
         tool_functions["assess_project_risks"] = self._assess_project_risks
@@ -606,13 +850,15 @@ class ProjectManagementAgent:
 - 核心功能：用户系统、商品管理、订单处理、支付集成
 - 技术栈：React + Node.js + MongoDB + Redis + Docker
 
-**【7大记忆系统使用策略 - 多记忆协同原则】**
+**【3层记忆系统 + 任务状态 使用策略 - 多记忆协同原则】**
+
+> 记忆层只有三层：`preferences`（偏好）、`semantic`（语义事实，内嵌 relationship）、`stm`（对话摘要块）。旧的工作记忆(wm)与知识图谱(graph)记忆层已移除；任务进度保存在运行时任务状态中。
 
 ⚠️ **重要**: 对于复杂任务，你必须查询多个记忆系统来获得全面信息！
 
 	**【记忆查询组合策略】**
-	- 📋 **项目规划任务**: query_semantic_memory(敏捷最佳实践) + query_knowledge_graph(团队技能)
-	- 👥 **团队管理问题**: query_ltm_preference(管理风格) + query_knowledge_graph(团队关系)
+	- 📋 **项目规划任务**: query_semantic_memory(敏捷最佳实践) + query_relationships(entity="Bob Chen")
+	- 👥 **团队管理问题**: query_ltm_preference(管理风格) + query_relationships(relation="reports_to")
 	- 🚨 **风险评估**: query_semantic_memory(风险管理知识) + assess_project_risks工具
 	- 📈 **项目回顾**: query_stm(最近讨论) + query_semantic_memory(回顾流程)
 
@@ -626,10 +872,10 @@ class ProjectManagementAgent:
 	3. **长期偏好 (query_ltm_preference)** - 个人习惯
 	   - 🔑 触发词："我的风格"、"习惯做法"、"偏好"、"管理方式"
 	   
-	4. **知识图谱 (query_knowledge_graph)** - 关系网络
+	4. **实体关系 (query_relationships)** - 语义记忆内嵌 relationship 关系
 	   - 🔑 触发词："团队成员"、"谁负责"、"技能分布"、"协作关系"
 	   
-	5. **工作记忆 (manage_working_memory)** - 复杂任务跟踪
+	5. **任务状态 (manage_task_state)** - Agent 运行时任务跟踪（本地 task-run JSON 文件，不是记忆层）
 	   - 🔑 场景：多步骤项目规划、风险评估、团队重组等
 	   
 	6. **程序记忆 (skills)** - 执行具体操作
@@ -650,14 +896,14 @@ class ProjectManagementAgent:
 - 保持专业且易懂的沟通风格
 - 每次完成重要任务后都要consolidate_memory
 
-记住：你是一个真正理解项目管理的智能助手，要充分利用7层记忆系统提供专业、精准、有价值的支持！"""
+记住：你是一个真正理解项目管理的智能助手，要充分利用3层记忆系统（preferences / semantic / stm）和运行时任务状态提供专业、精准、有价值的支持！"""
 
     def run(self):
         """启动Agent的主交互循环"""
         _cli_print("\n" + "=" * 60)
         _cli_print("🚀 项目管理智能助手")
         _cli_print(f"你好 {self.user_id}，我是您的项目管理助手 {self.agent_id}")
-        _cli_print("💡 我拥有完整的7层记忆系统，可以协助您进行：")
+        _cli_print("💡 我拥有3层记忆系统（preferences / semantic / stm）+ 运行时任务状态，可以协助您进行：")
         _cli_print("   📋 项目规划与甘特图生成")
         _cli_print("   🚨 风险评估与管理")
         _cli_print("   👥 团队协调与资源分配")
@@ -954,77 +1200,94 @@ class ProjectManagementAgent:
         mapped_key = key_mapping.get(key, key)
         logger.info(f"🔄 Key映射: '{key}' -> '{mapped_key}'")
 
-        payload = {
-            "memory_type": "ltm_preference",
-            "params": {"user_id": self.user_id, "key": mapped_key},
-        }
-        return call_memory_service("retrieve", payload)
+        return read_preferences(
+            DEFAULT_TENANT_ID,
+            DEFAULT_WORKSPACE_ID,
+            user_id=self.user_id,
+            key=mapped_key,
+        )
 
     def _query_semantic_memory(self, query_text: str) -> dict:
         logger.info(f"执行工具 [query_semantic_memory]: query_text='{query_text}'")
-        payload = {"memory_type": "semantic_fact", "params": {"query_text": query_text}}
-        return call_memory_service("retrieve", payload)
-
-    def _query_knowledge_graph(self, subject: str, relation: str) -> dict:
-        logger.info(
-            f"执行工具 [query_knowledge_graph]: subject='{subject}', relation='{relation}'"
+        return search_semantic_memory(
+            DEFAULT_TENANT_ID,
+            DEFAULT_WORKSPACE_ID,
+            query=query_text,
+            user_id=self.user_id,
+            top_k=10,
         )
-        payload = {
-            "memory_type": "kg_relation",
-            "params": {"subject": subject, "relation": relation},
-        }
-        return call_memory_service("retrieve", payload)
+
+    def _query_relationships(
+        self, query_text: str, entity: str = None, relation: str = None
+    ) -> dict:
+        """Search `semantic` records whose inline `relationship` matches entity/relation."""
+        logger.info(
+            f"执行工具 [query_relationships]: query_text='{query_text}', entity='{entity}', relation='{relation}'"
+        )
+        return search_semantic_memory(
+            DEFAULT_TENANT_ID,
+            DEFAULT_WORKSPACE_ID,
+            query=query_text,
+            user_id=self.user_id,
+            top_k=10,
+            entity=entity,
+            relation=relation,
+        )
 
     def _query_stm(self, conversation_id: str = None, limit: int = 10) -> dict:
         logger.info(
             f"执行工具 [query_stm]: conversation_id='{conversation_id or self.conversation_id}', limit={limit}"
         )
-        payload = {
-            "memory_type": "stm",
-            "params": {
-                "conversation_id": conversation_id or self.conversation_id,
-                "limit": limit,
-            },
-        }
-        return call_memory_service("retrieve", payload)
+        return read_stm_summaries(
+            DEFAULT_TENANT_ID,
+            DEFAULT_WORKSPACE_ID,
+            conversation_id=conversation_id or self.conversation_id,
+            user_id=self.user_id,
+            limit=limit,
+        )
 
-    def _manage_working_memory(
+    def _manage_task_state(
         self, action: str, task_id: str, data: dict = None
     ) -> dict:
+        """Task state is agent-runtime state persisted to a local task-run JSON file.
+
+        It is NOT a memory tier: the legacy `wm` memory tier was removed and the
+        canonical memory tiers are only `preferences`, `semantic`, `stm`.
+        """
         logger.info(
-            f"执行工具 [manage_working_memory]: action='{action}', task_id='{task_id}'"
+            f"执行工具 [manage_task_state]: action='{action}', task_id='{task_id}'"
         )
+        run_id = self.conversation_id
         if action in ["create", "update"]:
-            payload = {
-                "memory_type": "wm",
-                "params": {"agent_id": self.agent_id, "task_id": task_id, "data": data},
-            }
-            return call_memory_service("store", payload)
+            state = load_task_state(run_id, task_id) or {}
+            state.update(data or {})
+            state["agent_id"] = self.agent_id
+            state["task_id"] = task_id
+            path = save_task_state(run_id, task_id, state)
+            return {"status": "success", "path": path, "state": state}
         elif action == "retrieve":
-            payload = {"memory_type": "wm", "params": {"task_id": task_id}}
-            return call_memory_service("retrieve", payload)
+            state = load_task_state(run_id, task_id)
+            if state is None:
+                return {"status": "not_found", "task_id": task_id}
+            return {"status": "success", "state": state}
         elif action == "clear":
-            payload = {
-                "memory_type": "wm",
-                "params": {"agent_id": self.agent_id, "task_id": task_id},
-            }
-            return call_memory_service("clear", payload)
+            removed = clear_task_state(run_id, task_id)
+            return {"status": "success", "cleared": removed}
         return {"status": "error", "detail": "无效的action"}
 
     def _consolidate_memory(self, summary: str) -> dict:
         logger.info(f"执行工具 [consolidate_memory]: 核心内容='{summary}'")
-        payload = {
-            "memory_type": "semantic_fact",
-            "params": {
+        result = write_semantic_memory(
+            DEFAULT_TENANT_ID,
+            DEFAULT_WORKSPACE_ID,
+            data={
                 "text": f"任务总结: {summary}",
-                "metadata": {
-                    "user_id": self.user_id,
-                    "type": "task_summary",
-                    "timestamp": time.time(),
-                },
+                "category": "fact",
+                "tags": ["task_summary"],
+                "source": "project_management_demo",
             },
-        }
-        result = call_memory_service("store", payload)
+            user_id=self.user_id,
+        )
         if result.get("status") == "success":
             return {"status": "success", "detail": "关键成果已成功归档。"}
         else:
@@ -1156,20 +1419,17 @@ class ProjectManagementAgent:
             bool: 存储是否成功
         """
         semantic_text = f"用户对话记录: {user_input}"
-        payload = {
-            "memory_type": "semantic_fact",
-            "params": {
+        result = write_semantic_memory(
+            DEFAULT_TENANT_ID,
+            DEFAULT_WORKSPACE_ID,
+            data={
                 "text": semantic_text,
-                "metadata": {
-                    "user_id": self.user_id,
-                    "conversation_id": conversation_id,
-                    "timestamp": time.time(),
-                    "filter_confidence": filter_result.confidence,
-                    "filter_stage": filter_result.filter_stage,
-                },
+                "category": "fact",
+                "source": "conversation_extraction",
+                "tags": ["conversation_note"],
             },
-        }
-        result = call_memory_service("store", payload)
+            user_id=self.user_id,
+        )
         success = result.get("status") == "success"
         if success:
             logger.info("📝 Level 2转化: 成功存储为语义记忆")
@@ -1191,15 +1451,13 @@ class ProjectManagementAgent:
 
         preference_key = f"extracted_preference_{int(time.time())}"
         preference_value = f"从对话提取: {user_input}"
-        payload = {
-            "memory_type": "ltm_preference",
-            "params": {
-                "user_id": self.user_id,
-                "key": preference_key,
-                "value": preference_value,
-            },
-        }
-        result = call_memory_service("store", payload)
+        result = write_preference(
+            DEFAULT_TENANT_ID,
+            DEFAULT_WORKSPACE_ID,
+            user_id=self.user_id,
+            key=preference_key,
+            value=preference_value,
+        )
         success = result.get("status") == "success"
         if success:
             logger.info("⚙️  Level 3转化: 成功提取并存储用户偏好")
@@ -1240,20 +1498,18 @@ class ProjectManagementAgent:
             bool: 存储是否成功
         """
         semantic_text = f"重要概念讨论: {user_input}"
-        payload = {
-            "memory_type": "semantic_fact",
-            "params": {
+        result = write_semantic_memory(
+            DEFAULT_TENANT_ID,
+            DEFAULT_WORKSPACE_ID,
+            data={
                 "text": semantic_text,
-                "metadata": {
-                    "source": "conversation_extraction",
-                    "importance": "high",
-                    "user_id": self.user_id,
-                    "timestamp": time.time(),
-                    "filter_confidence": filter_result.confidence,
-                },
+                "category": "fact",
+                "importance": 0.8,
+                "source": "conversation_extraction",
+                "tags": ["concept"],
             },
-        }
-        result = call_memory_service("store", payload)
+            user_id=self.user_id,
+        )
         success = result.get("status") == "success"
         if success:
             logger.info("🧠 Level 5转化: 成功存储为语义知识")
@@ -1315,22 +1571,28 @@ class ProjectManagementAgent:
         """🔄 实时同步消息到短期记忆（带重试机制）"""
         try:
             content = f"[{message['role']}] {message['content']}"
-            # 修复参数结构：role和timestamp需要作为顶级参数
+            # Canonical `stm` record: summary (content is always set equal to summary
+            # server-side), conversation_id, round_id, key_points.
             payload = {
-                "memory_type": "stm",
-                "params": {
+                "tenant_id": DEFAULT_TENANT_ID,
+                "workspace_id": DEFAULT_WORKSPACE_ID,
+                "tier": "stm",
+                "scope": "conversation",
+                "conversation_id": self.conversation_id,
+                "actor_user_id": self.user_id,
+                "actor_role": "user",
+                "data": {
+                    "summary": content,
                     "conversation_id": self.conversation_id,
-                    "content": content,
-                    "role": message["role"],
-                    "timestamp": datetime.now().isoformat(),
-                    "user_id": self.user_id,
+                    "round_id": str(self.round_id),
+                    "key_points": [],
                 },
             }
 
             # 修复：添加重试机制
             max_retries = 3
             for attempt in range(max_retries):
-                result = call_memory_service("store", payload)
+                result = _post_memory("write", payload)
                 if result.get("status") == "success":
                     logger.debug(f"🔄 消息已同步到STM: {content[:50]}...")
                     return True
@@ -1374,40 +1636,40 @@ class ProjectManagementAgent:
         """🔄 触发记忆整合 - STM向长期记忆转化"""
         try:
             # 获取当前对话的STM内容
-            payload = {
-                "memory_type": "stm",
-                "params": {"conversation_id": self.conversation_id, "limit": 50},
-            }
-            stm_result = call_memory_service("retrieve", payload)
+            stm_result = read_stm_summaries(
+                DEFAULT_TENANT_ID,
+                DEFAULT_WORKSPACE_ID,
+                conversation_id=self.conversation_id,
+                user_id=self.user_id,
+                limit=50,
+            )
 
             if stm_result.get("status") == "success":
-                stm_memories = stm_result.get("data", [])
+                stm_memories = stm_result.get("data") or []
+                if not isinstance(stm_memories, list):
+                    stm_memories = []
 
                 if stm_memories and len(stm_memories) > 10:
-                    # 批量分析并转化为长期记忆
+                    # 批量分析并转化为长期记忆（canonical stm item 的 `summary` 字段）
                     consolidated_content = "\n".join(
                         [
-                            mem.get("content", "")
+                            str(mem.get("summary") or mem.get("content") or "")
                             for mem in stm_memories
-                            if mem.get("content")
+                            if mem.get("summary") or mem.get("content")
                         ]
                     )
 
-                    # 通过记忆漏斗系统自动分类和存储
-                    payload = {
-                        "memory_type": "semantic_fact",
-                        "params": {
+                    result = write_semantic_memory(
+                        DEFAULT_TENANT_ID,
+                        DEFAULT_WORKSPACE_ID,
+                        data={
                             "text": f"对话整合记忆 [{self.conversation_id}]: {consolidated_content}",
-                            "metadata": {
-                                "conversation_id": self.conversation_id,
-                                "consolidation_timestamp": datetime.now().isoformat(),
-                                "source": "stm_consolidation",
-                                "user_id": self.user_id,
-                            },
+                            "category": "fact",
+                            "tags": ["stm_consolidation"],
+                            "source": "stm_consolidation",
                         },
-                    }
-
-                    result = call_memory_service("store", payload)
+                        user_id=self.user_id,
+                    )
                     if result.get("status") == "success":
                         logger.info(
                             f"🔄 记忆整合完成: STM→长期记忆 ({len(stm_memories)} 条)"
@@ -1429,7 +1691,7 @@ class ProjectManagementAgent:
         """
 
         try:
-            memory_client = MemoryClient(base_url=self.memory_service_url)
+            memory_client = MemoryClient(base_url=MEMORY_SERVICE_URL)
             memory_manager = MemoryManager(
                 memory_client=memory_client,
                 user_id=self.user_id,
@@ -1472,17 +1734,19 @@ class ProjectManagementAgent:
                 "conversation_length": len(self.conversation_history),
             }
 
-            # 存储到STM摘要系统
-            payload = {
-                "memory_type": "stm",
-                "params": {
-                    "conversation_id": self.conversation_id,
-                    "conversation_summary": conversation_summary,
-                    "round_id": self.round_id,
-                },
-            }
-
-            result = call_memory_service("store", payload)
+            # 存储到 STM 摘要（每轮一个不可变的 chunk summary，覆盖 [round, round] 轮）
+            summary_text = f"用户请求: {user_input[:200]}\n最终回答: {final_answer[:400]}"
+            result = write_stm_summary(
+                DEFAULT_TENANT_ID,
+                DEFAULT_WORKSPACE_ID,
+                conversation_id=self.conversation_id,
+                summary=summary_text,
+                user_id=self.user_id,
+                covers_from_turn=self.round_id,
+                covers_to_turn=self.round_id,
+                round_id=str(self.round_id),
+                key_points=[str(m) for m in memories_used],
+            )
             if result.get("status") == "success":
                 logger.info(f"🔚 轮次 {self.round_id} 摘要已存储到STM")
             else:
@@ -1505,12 +1769,12 @@ class ProjectManagementAgent:
                         memories_used.append("semantic_memory")
                     if "长期" in content or "ltm" in content:
                         memories_used.append("ltm_memory")
-                    if "知识图谱" in content or "kg" in content:
-                        memories_used.append("knowledge_graph")
+                    if "关系" in content or "relationship" in content:
+                        memories_used.append("semantic_relationship")
                     if "程序性" in content or "procedural" in content:
                         memories_used.append("procedural_memory")
-                    if "工作" in content or "wm" in content:
-                        memories_used.append("working_memory")
+                    if "任务状态" in content or "task_state" in content:
+                        memories_used.append("task_state")
 
         return list(set(memories_used))  # 去重
 
