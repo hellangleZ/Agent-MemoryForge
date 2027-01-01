@@ -347,10 +347,7 @@ pub fn parse_timestamp_value(v: &Value) -> Option<(String, i64)> {
                     return None;
                 }
                 let dt = chrono::DateTime::from_timestamp(secs as i64, 0)?;
-                Some((
-                    dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                    secs as i64,
-                ))
+                Some((dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(), secs as i64))
             } else {
                 let f = n.as_f64()?;
                 if !f.is_finite() || f <= 0.0 || f > 253_402_300_799.0 {
@@ -358,10 +355,7 @@ pub fn parse_timestamp_value(v: &Value) -> Option<(String, i64)> {
                 }
                 let secs = f.floor() as i64;
                 let dt = chrono::DateTime::from_timestamp(secs, 0)?;
-                Some((
-                    dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                    secs,
-                ))
+                Some((dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(), secs))
             }
         }
         _ => None,
@@ -1360,10 +1354,12 @@ mod tests {
             assert!(!tier_visible(private, &null_meta, Some(None)));
             assert!(!tier_visible(private, &empty_meta, Some(None)));
         }
-        for shared in ["semantic"] {
-            assert!(tier_visible(shared, &owner_meta, Some(None)));
-            assert!(tier_visible(shared, &missing_meta, Some(None)));
-            assert!(tier_visible(shared, &null_meta, Some(None)));
+        for (meta, expected) in [
+            (&owner_meta, true),
+            (&missing_meta, true),
+            (&null_meta, true),
+        ] {
+            assert_eq!(tier_visible("semantic", meta, Some(None)), expected);
         }
         for removed in ["wm", "graph", "unknown", ""] {
             assert!(!tier_visible(removed, &owner_meta, Some(None)));

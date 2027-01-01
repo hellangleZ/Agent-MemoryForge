@@ -119,7 +119,10 @@ impl MemoryBackend for MockBackend {
         for q in &req.queries {
             let (ok, data) = match q.tier.as_deref() {
                 Some("preferences") => (true, r.prefs.clone()),
-                Some("stm") => (true, apply_mock_exclude(r.stm.clone(), q.exclude_recent_turns)),
+                Some("stm") => (
+                    true,
+                    apply_mock_exclude(r.stm.clone(), q.exclude_recent_turns),
+                ),
                 Some("semantic") => (true, r.sem.clone()),
                 _ => (false, Value::Null),
             };
@@ -267,7 +270,10 @@ fn assert_no_wm_or_graph_calls(backend: &MockBackend) {
                 !matches!(q.tier.as_deref(), Some("wm") | Some("graph")),
                 "legacy batch lane: {q:?}"
             );
-            assert!(matches!(q.name.as_str(), "preferences" | "stm" | "semantic"));
+            assert!(matches!(
+                q.name.as_str(),
+                "preferences" | "stm" | "semantic"
+            ));
         }
     }
 }
@@ -310,8 +316,16 @@ async fn legacy_wm_and_graph_flags_never_issue_backend_calls_or_sections() {
             ("search", "semantic"),
         ]
     );
-    for needle in ["Working Memory", "Knowledge Graph", "Knowledge graph", "## WM"] {
-        assert!(!out.content.contains(needle), "content must not contain {needle}");
+    for needle in [
+        "Working Memory",
+        "Knowledge Graph",
+        "Knowledge graph",
+        "## WM",
+    ] {
+        assert!(
+            !out.content.contains(needle),
+            "content must not contain {needle}"
+        );
     }
     assert!(!out.content.to_lowercase().contains("working memory"));
     assert!(out.content.contains("## User Preferences"));
@@ -395,8 +409,14 @@ async fn dynamic_context_orders_semantic_before_stm_and_stm_chronologically() {
         )]}),
     });
     let out = build_context_for(&backend, req()).await.unwrap();
-    let pos_sem = out.dynamic_context.find("## Relevant Semantic Facts").unwrap();
-    let pos_stm = out.dynamic_context.find("## Recent Conversation Memory").unwrap();
+    let pos_sem = out
+        .dynamic_context
+        .find("## Relevant Semantic Facts")
+        .unwrap();
+    let pos_stm = out
+        .dynamic_context
+        .find("## Recent Conversation Memory")
+        .unwrap();
     assert!(pos_sem < pos_stm, "semantic first: {}", out.dynamic_context);
     let i1 = out.dynamic_context.find("第一轮摘要").unwrap();
     let i2 = out.dynamic_context.find("第二轮摘要").unwrap();
@@ -482,7 +502,9 @@ async fn prefix_stable_is_true_only_when_content_has_no_volatile_lanes() {
     let mut pref_only_no_conv = req();
     pref_only_no_conv.conversation_id = None;
     pref_only_no_conv.include_semantic = false;
-    let out = build_context_for(&backend, pref_only_no_conv).await.unwrap();
+    let out = build_context_for(&backend, pref_only_no_conv)
+        .await
+        .unwrap();
     assert!(out.prefix_stable);
     assert!(out.dynamic_context.is_empty());
 
@@ -492,10 +514,7 @@ async fn prefix_stable_is_true_only_when_content_has_no_volatile_lanes() {
     with_sem.include_stm = false;
     let out = build_context_for(&backend, with_sem).await.unwrap();
     assert!(!out.prefix_stable);
-    assert_eq!(
-        out.stable_prefix,
-        "## User Preferences\n- theme: dark"
-    );
+    assert_eq!(out.stable_prefix, "## User Preferences\n- theme: dark");
     assert!(out.dynamic_context.contains("volatile semantic"));
 
     // STM included -> not prefix_stable.
@@ -552,7 +571,11 @@ async fn exclude_recent_turns_plans_stm_lane_and_forwards_limit_on_fanout_path()
         .find(|c| c.kind == "read" && c.tier.as_deref() == Some("stm"))
         .expect("stm read issued");
     assert_eq!(stm_read.exclude_recent_turns, Some(5));
-    assert!(stm_read.limit.unwrap() >= 50, "limit was {:?}", stm_read.limit);
+    assert!(
+        stm_read.limit.unwrap() >= 50,
+        "limit was {:?}",
+        stm_read.limit
+    );
     assert_eq!(stm_read.limit, Some(50));
     // Backend already filtered out the recent item; context renders only old.
     assert!(out.content.contains("旧摘要"));
@@ -674,7 +697,11 @@ async fn bitemporal_filters_forwarded_to_all_three_lanes_fanout_and_batch() {
     for q in &sent[0].queries {
         assert_eq!(q.as_of.as_ref(), Some(&as_of), "as_of on {q:?}");
         assert_eq!(q.valid_at.as_ref(), Some(&valid_at), "valid_at on {q:?}");
-        assert_eq!(q.include_superseded, Some(true), "include_superseded on {q:?}");
+        assert_eq!(
+            q.include_superseded,
+            Some(true),
+            "include_superseded on {q:?}"
+        );
     }
 }
 
@@ -741,8 +768,14 @@ async fn rendering_includes_concise_hints_only_when_present_and_no_raw_json() {
         .lines()
         .find(|l| l.contains("billing-service 依赖 auth-gateway"))
         .expect("semantic line");
-    assert!(sem_line.contains("（发生于 2027-01-01 08:15 UTC）"), "{sem_line}");
-    assert!(sem_line.contains("[有效自 2027-01-01 至 2027-02-01]"), "{sem_line}");
+    assert!(
+        sem_line.contains("（发生于 2027-01-01 08:15 UTC）"),
+        "{sem_line}"
+    );
+    assert!(
+        sem_line.contains("[有效自 2027-01-01 至 2027-02-01]"),
+        "{sem_line}"
+    );
     assert!(
         sem_line.contains("(关系: billing-service depends_on auth-gateway)"),
         "{sem_line}"
@@ -751,9 +784,7 @@ async fn rendering_includes_concise_hints_only_when_present_and_no_raw_json() {
 
     // Semantic line with all null hints: no suffixes at all.
     assert!(
-        out.dynamic_context
-            .lines()
-            .any(|l| l == "- plain fact"),
+        out.dynamic_context.lines().any(|l| l == "- plain fact"),
         "plain fact must render bare: {}",
         out.dynamic_context
     );
@@ -764,7 +795,10 @@ async fn rendering_includes_concise_hints_only_when_present_and_no_raw_json() {
         .lines()
         .find(|l| l.contains("已确定发布窗口"))
         .expect("stm line");
-    assert!(stm_line.contains("（发生于 2027-01-01 06:30 UTC）"), "{stm_line}");
+    assert!(
+        stm_line.contains("（发生于 2027-01-01 06:30 UTC）"),
+        "{stm_line}"
+    );
     assert!(
         stm_line.contains("(关系: 发布窗口 hosted_in 灰度集群)"),
         "{stm_line}"
@@ -786,7 +820,10 @@ async fn preferences_map_with_status_key_is_not_mistaken_for_envelope() {
     r.include_semantic = false;
     r.include_stm = false;
     let out = build_context_for(&backend, r).await.unwrap();
-    assert_eq!(out.stable_prefix, "## User Preferences\n- language: zh\n- status: active");
+    assert_eq!(
+        out.stable_prefix,
+        "## User Preferences\n- language: zh\n- status: active"
+    );
 }
 
 #[tokio::test]
@@ -932,7 +969,10 @@ async fn preferences_accept_canonical_item_and_array_shapes_sorted() {
         sem: json!({"hits": []}),
     });
     let out = build_context_for(&backend, r).await.unwrap();
-    assert_eq!(out.stable_prefix, "## User Preferences\n- output_language: zh-CN");
+    assert_eq!(
+        out.stable_prefix,
+        "## User Preferences\n- output_language: zh-CN"
+    );
 }
 
 #[tokio::test]

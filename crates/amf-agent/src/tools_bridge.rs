@@ -752,7 +752,8 @@ pub async fn execute_core_memory_tool(
                     scopes: None,
                     actor_user_id: Some(actor_user_id.into()),
                     actor_role: Some(actor_role.into()),
-            ..Default::default()})
+                    ..Default::default()
+                })
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e.detail))?;
             Ok(json!({"status": "success", "data": res}))
@@ -783,7 +784,8 @@ pub async fn execute_core_memory_tool(
                     scopes: None,
                     actor_user_id: Some(actor_user_id.into()),
                     actor_role: Some(actor_role.into()),
-            ..Default::default()})
+                    ..Default::default()
+                })
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e.detail))?;
             if let Some(k) = key {
@@ -861,7 +863,8 @@ pub async fn execute_core_memory_tool(
                     ttl_s: None,
                     actor_user_id: Some(actor_user_id.into()),
                     actor_role: Some(actor_role.into()),
-            ..Default::default()})
+                    ..Default::default()
+                })
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e.detail))?;
             Ok(json!({"status": "success", "data": res}))

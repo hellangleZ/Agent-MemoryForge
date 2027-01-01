@@ -277,10 +277,10 @@ use crate::job::{DistillJob, DistillResult};
 use crate::safety::{
     allows_durable_distill_from_user_messages, is_safe_preference, should_persist_distilled_memory,
 };
+use amf_memory_core::canonical::parse_timestamp_value;
 use amf_memory_core::canonical::{
     category_lenient, importance_lenient, salvage_relationship, tags_lenient,
 };
-use amf_memory_core::canonical::parse_timestamp_value;
 
 fn env_bool(name: &str, default: bool) -> bool {
     std::env::var(name)
@@ -482,9 +482,10 @@ fn extract_read_items(data: &Value) -> Vec<Value> {
         Value::Object(obj) => {
             if let Some(Value::Array(arr)) = obj.get("items").or_else(|| obj.get("results")) {
                 arr.clone()
-            } else if let Some(Value::Array(arr)) = obj.get("data").and_then(|d| {
-                d.get("items").or_else(|| d.get("results")).or(Some(d))
-            }) {
+            } else if let Some(Value::Array(arr)) = obj
+                .get("data")
+                .and_then(|d| d.get("items").or_else(|| d.get("results")).or(Some(d)))
+            {
                 arr.clone()
             } else {
                 Vec::new()
@@ -542,7 +543,11 @@ fn prior_stm_state(existing: &[Value]) -> PriorStmState {
 /// - `covers_from_turn = (prev_max + 1).min(covers_to).max(1)` (1 for the first chunk)
 /// - `covers_to_turn = job.round_id` when `> 0`, else `prev_max + chunk_rounds`
 /// - `covers_from_turn <= covers_to_turn` is always guaranteed (never inverted).
-fn compute_stm_turn_range(prior: &PriorStmState, round_id: i64, chunk_rounds: Option<i64>) -> (i64, i64) {
+fn compute_stm_turn_range(
+    prior: &PriorStmState,
+    round_id: i64,
+    chunk_rounds: Option<i64>,
+) -> (i64, i64) {
     let prev_max = prior.max_covers_to.unwrap_or(0);
     let chunk = chunk_rounds.unwrap_or(1).max(1);
     let covers_to = if round_id > 0 {
@@ -714,13 +719,22 @@ pub async fn store_distilled_memories(
                 let (covers_from, covers_to) =
                     compute_stm_turn_range(&prior, job.round_id, job.chunk_rounds);
 
-                if stm_already_covered(&existing_items, &content, Some(covers_from), Some(covers_to))
-                {
+                if stm_already_covered(
+                    &existing_items,
+                    &content,
+                    Some(covers_from),
+                    Some(covers_to),
+                ) {
                     add_skip("stm.already_written", 1);
                 } else {
                     // Relationship for stm_summary (optional nullable object) — sanitized.
-                    let stm_relationship =
-                        salvage_relationship(result.stm_summary.get("relationship").unwrap_or(&Value::Null)).0;
+                    let stm_relationship = salvage_relationship(
+                        result
+                            .stm_summary
+                            .get("relationship")
+                            .unwrap_or(&Value::Null),
+                    )
+                    .0;
                     // occurred_from / occurred_to: LLM values if valid & ordered, else message timestamps.
                     let mut occ_from = z_or_null(result.stm_summary.get("occurred_from"));
                     let mut occ_to = z_or_null(result.stm_summary.get("occurred_to"));
@@ -1065,11 +1079,11 @@ fn to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job::new_job;
     use amf_contract::{
         BackendError, DeleteRequest, GetRequest, MemoryBackend, ReadRequest, RetrieveData,
         SearchRequest, WriteRequest,
     };
-    use crate::job::new_job;
     use std::sync::Mutex;
 
     /// Mock backend: records writes, serves canned STM `/read` items, and canned semantic search.
@@ -1138,7 +1152,10 @@ mod tests {
         async fn rebuild_index(&self, _: &str, _: &str) -> Result<Value, BackendError> {
             Ok(json!({}))
         }
-        async fn retrieve(&self, _: amf_contract::RetrieveRequest) -> Result<RetrieveData, BackendError> {
+        async fn retrieve(
+            &self,
+            _: amf_contract::RetrieveRequest,
+        ) -> Result<RetrieveData, BackendError> {
             Ok(RetrieveData {
                 results: vec![],
                 backend_calls: 0,
@@ -1188,12 +1205,21 @@ mod tests {
             ],
         );
         let mut stm = Map::new();
-        stm.insert("summary".into(), json!("项目预算500万元，回答使用中文简洁风格。"));
-        stm.insert("final_answer".into(), json!("项目预算500万元，回答使用中文简洁风格。"));
+        stm.insert(
+            "summary".into(),
+            json!("项目预算500万元，回答使用中文简洁风格。"),
+        );
+        stm.insert(
+            "final_answer".into(),
+            json!("项目预算500万元，回答使用中文简洁风格。"),
+        );
         stm.insert("covers_to_turn".into(), json!(5));
         // A custom provider might stuff removed-tier fields into stm_summary; they must be ignored.
         stm.insert("wm".into(), json!([{"task_id": "t", "state": {"x": 1}}]));
-        stm.insert("kg_relations".into(), json!([{"subject": "a", "relation": "b", "obj": "c"}]));
+        stm.insert(
+            "kg_relations".into(),
+            json!([{"subject": "a", "relation": "b", "obj": "c"}]),
+        );
         let result = DistillResult {
             stm_summary: stm,
             semantic_facts: vec![json!({
@@ -1250,7 +1276,10 @@ mod tests {
         let job = base_job(
             7,
             vec![
-                umap("user", "请记住：灰度发布高峰期流量上限为 15%，billing-service 依赖 auth-gateway。"),
+                umap(
+                    "user",
+                    "请记住：灰度发布高峰期流量上限为 15%，billing-service 依赖 auth-gateway。",
+                ),
                 umap("user", "昨晚的发布记录在 release_notes。"),
             ],
         );
@@ -1300,7 +1329,11 @@ mod tests {
             .unwrap();
         let writes = backend.writes_snapshot();
         let sem = writes_of(&writes, "semantic");
-        assert_eq!(sem.len(), 3, "all 3 semantic facts must pass threshold & grounding");
+        assert_eq!(
+            sem.len(),
+            3,
+            "all 3 semantic facts must pass threshold & grounding"
+        );
 
         let d0 = sem[0].data.as_ref().unwrap();
         assert_eq!(d0["text"], json!("灰度发布高峰期流量上限为 15%"));
@@ -1353,7 +1386,10 @@ mod tests {
         let backend = MockBackend::new();
         let job = base_job(
             2,
-            vec![umap("user", "Please remember retry_limit 15 and output_language zh-CN")],
+            vec![umap(
+                "user",
+                "Please remember retry_limit 15 and output_language zh-CN",
+            )],
         );
         let result = DistillResult {
             stm_summary: Map::new(),
@@ -1398,14 +1434,26 @@ mod tests {
         let job = base_job(
             15,
             vec![
-                umap("user", "今晚只对灰度集群发布 Helios-Release-V9，不动主生产库。"),
+                umap(
+                    "user",
+                    "今晚只对灰度集群发布 Helios-Release-V9，不动主生产库。",
+                ),
                 umap("assistant", "收到"),
             ],
         );
         let mut stm = Map::new();
-        stm.insert("summary".into(), json!("今晚只对灰度集群发布 Helios-Release-V9，不动主生产库。"));
-        stm.insert("final_answer".into(), json!("今晚只对灰度集群发布 Helios-Release-V9，不动主生产库。"));
-        stm.insert("key_points".into(), json!(["只发布灰度集群", "不动主生产库"]));
+        stm.insert(
+            "summary".into(),
+            json!("今晚只对灰度集群发布 Helios-Release-V9，不动主生产库。"),
+        );
+        stm.insert(
+            "final_answer".into(),
+            json!("今晚只对灰度集群发布 Helios-Release-V9，不动主生产库。"),
+        );
+        stm.insert(
+            "key_points".into(),
+            json!(["只发布灰度集群", "不动主生产库"]),
+        );
         stm.insert("relationship".into(), json!({"subject": "Helios-Release-V9", "relation": "deployed_in", "object": "gray cluster"}));
         let result = DistillResult {
             stm_summary: stm,
@@ -1466,7 +1514,10 @@ mod tests {
             vec![umap("user", "今晚只对灰度集群发布 Helios-Release-V9。")],
         );
         let mut stm = Map::new();
-        stm.insert("summary".into(), json!("今晚只对灰度集群发布 Helios-Release-V9。"));
+        stm.insert(
+            "summary".into(),
+            json!("今晚只对灰度集群发布 Helios-Release-V9。"),
+        );
         let result = DistillResult {
             stm_summary: stm,
             semantic_facts: vec![],
@@ -1498,7 +1549,10 @@ mod tests {
         let backend = MockBackend::with_stm(existing);
         let job = base_job(5, vec![umap("user", "alpha chunk")]);
         let mut stm = Map::new();
-        stm.insert("final_answer".into(), json!("different summary text for round 5"));
+        stm.insert(
+            "final_answer".into(),
+            json!("different summary text for round 5"),
+        );
         let result = DistillResult {
             stm_summary: stm,
             semantic_facts: vec![],
@@ -1532,7 +1586,8 @@ mod tests {
         assert!(writes_of(&backend_replay.writes_snapshot(), "stm").is_empty());
 
         // Same summary text as existing (different range) is also skipped.
-        let existing2 = vec![json!({"summary": "same text", "covers_from_turn": 1, "covers_to_turn": 5})];
+        let existing2 =
+            vec![json!({"summary": "same text", "covers_from_turn": 1, "covers_to_turn": 5})];
         let backend2 = MockBackend::with_stm(existing2);
         let job2 = base_job(15, vec![umap("user", "same text")]);
         let mut stm2 = Map::new();
@@ -1575,10 +1630,12 @@ mod tests {
         let backend = MockBackend::new();
         let job = base_job(
             10,
-            vec![json!({"role": "user", "content": "hi", "timestamp": "2027-01-01T23:00:00Z"})
-                .as_object()
-                .unwrap()
-                .clone()],
+            vec![
+                json!({"role": "user", "content": "hi", "timestamp": "2027-01-01T23:00:00Z"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ],
         );
         let mut stm = Map::new();
         stm.insert("summary".into(), json!("chunk with llm span"));

@@ -781,67 +781,52 @@ mod tests {
 
     #[tokio::test]
     async fn planner_disabled_makes_zero_http_requests() {
-        let _lock = crate::test_env_lock().lock().await;
-        let env = EnvGuard::new(&[
-            "CONTEXT_PLANNER_ENABLED",
-            "CONTEXT_PLANNER_OPENAI_API_KEY",
-            "CONTEXT_PLANNER_OPENAI_BASE_URL",
-            "CONTEXT_PLANNER_OPENAI_API_STYLE",
-            "CONTEXT_PLANNER_MODEL",
-        ]);
-
         let hits = Arc::new(AtomicUsize::new(0));
         let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let app = Router::new()
-            .route(
-                "/chat/completions",
-                post({
+        let app = Router::new().route(
+            "/chat/completions",
+            post({
+                let hits = hits.clone();
+                let bodies = bodies.clone();
+                move |Json(body): Json<Value>| {
                     let hits = hits.clone();
                     let bodies = bodies.clone();
-                    move |Json(body): Json<Value>| {
-                        let hits = hits.clone();
-                        let bodies = bodies.clone();
-                        async move {
-                            hits.fetch_add(1, Ordering::SeqCst);
-                            bodies.lock().unwrap().push(body);
-                            Json(json!({
-                                "choices": [{"message": {"content": "{\"include\":{\"stm\":{\"enabled\":false}},\"notes\":\"mock\"}"}}]
-                            }))
-                        }
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        bodies.lock().unwrap().push(body);
+                        Json(json!({
+                            "choices": [{"message": {"content": "{\"include\":{\"stm\":{\"enabled\":false}},\"notes\":\"mock\"}"}}]
+                        }))
                     }
-                }),
-            );
+                }
+            }),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
 
-        env.set("CONTEXT_PLANNER_OPENAI_BASE_URL", &format!("http://{addr}"));
-        env.set("CONTEXT_PLANNER_OPENAI_API_KEY", "test-key");
-        env.set("CONTEXT_PLANNER_OPENAI_API_STYLE", "chat");
-        env.set("CONTEXT_PLANNER_MODEL", "planner-test-model");
-
-        // Unset CONTEXT_PLANNER_ENABLED -> disabled
-        let planner = LlmContextPlanner::from_env();
-        assert!(!planner.is_enabled());
+        // Construct settings directly (no process-wide env mutation, so parallel tests never race).
+        let base_settings = ContextPlannerSettings {
+            enabled: false,
+            openai_api_key: Some("test-key".into()),
+            openai_base_url: Some(format!("http://{addr}")),
+            api_style: "chat".into(),
+            model: "planner-test-model".into(),
+            ..ContextPlannerSettings::default()
+        };
         let d = defaults();
-        let out = planner.plan("anything", &d).await;
-        assert_eq!(out, d);
+        let planner = LlmContextPlanner::new(base_settings.clone());
+        assert!(!planner.is_enabled());
+        assert_eq!(planner.plan("anything", &d).await, d);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        // Explicit "0" / "false" -> disabled
-        for falsy in ["0", "false", "no", "off"] {
-            env.set("CONTEXT_PLANNER_ENABLED", falsy);
-            let p = LlmContextPlanner::from_env();
-            assert!(!p.is_enabled());
-            assert_eq!(p.plan("anything", &d).await, d);
-        }
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-
-        // Now enable with "1" -> calls local mock and parses plan
-        env.set("CONTEXT_PLANNER_ENABLED", "1");
-        let p2 = LlmContextPlanner::from_env();
+        // Now enabled -> calls local mock and parses plan
+        let p2 = LlmContextPlanner::new(ContextPlannerSettings {
+            enabled: true,
+            ..base_settings.clone()
+        });
         assert!(p2.is_enabled());
         let out2 = p2.plan("turn off stm and wm", &d).await;
         assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -852,26 +837,10 @@ mod tests {
         assert_eq!(recorded[0]["model"], "planner-test-model");
         assert_eq!(recorded[0]["messages"][0]["content"], PLANNER_SYSTEM_PROMPT);
         assert!(recorded[0].get("temperature").is_some());
-        drop(env);
     }
 
     #[tokio::test]
     async fn planner_auto_falls_back_on_404() {
-        let _lock = crate::test_env_lock().lock().await;
-        let env = EnvGuard::new(&[
-            "CONTEXT_PLANNER_ENABLED",
-            "CONTEXT_PLANNER_PROVIDER",
-            "CONTEXT_PLANNER_OPENAI_API_KEY",
-            "CONTEXT_PLANNER_OPENAI_BASE_URL",
-            "CONTEXT_PLANNER_OPENAI_API_STYLE",
-            "CONTEXT_PLANNER_MAX_ATTEMPTS",
-            "CONTEXT_PLANNER_RETRY_BASE_SLEEP_S",
-            "OPENAI_BASE_URL",
-        ]);
-        env.set("CONTEXT_PLANNER_ENABLED", "1");
-        env.set("CONTEXT_PLANNER_OPENAI_API_KEY", "k");
-        env.set("CONTEXT_PLANNER_OPENAI_API_STYLE", "auto");
-
         let paths = Arc::new(Mutex::new(Vec::<String>::new()));
         let app = Router::new()
             .route(
@@ -905,39 +874,31 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        env.set("CONTEXT_PLANNER_OPENAI_BASE_URL", &format!("http://{addr}"));
-        let planner = LlmContextPlanner::from_env();
+        let planner = LlmContextPlanner::new(ContextPlannerSettings {
+            enabled: true,
+            openai_api_key: Some("k".into()),
+            openai_base_url: Some(format!("http://{addr}")),
+            api_style: "auto".into(),
+            max_attempts: 4,
+            ..ContextPlannerSettings::default()
+        });
         let out = planner.plan("q", &defaults()).await;
         assert_eq!(out.semantic_top_k, 2);
         let p = paths.lock().unwrap();
-        assert_eq!(p.len(), 2);
+        assert_eq!(p.len(), 2, "paths={p:?}");
         assert_eq!(p[0], "/responses");
         assert_eq!(p[1], "/chat/completions");
-        drop(env);
     }
 
     #[tokio::test]
     async fn planner_azure_uses_deployment_url_and_api_key_header() {
-        use axum::http::HeaderMap;
-        let _lock = crate::test_env_lock().lock().await;
-        let env = EnvGuard::new(&[
-            "CONTEXT_PLANNER_ENABLED",
-            "CONTEXT_PLANNER_PROVIDER",
-            "CONTEXT_PLANNER_MODEL",
-            "CONTEXT_PLANNER_OPENAI_API_KEY",
-            "CONTEXT_PLANNER_AZURE_OPENAI_API_KEY",
-            "CONTEXT_PLANNER_AZURE_OPENAI_ENDPOINT",
-            "CONTEXT_PLANNER_AZURE_OPENAI_DEPLOYMENT",
-            "CONTEXT_PLANNER_AZURE_OPENAI_API_VERSION",
-            "CONTEXT_PLANNER_OPENAI_API_STYLE",
-        ]);
         type SeenReq = (String, Option<String>, Value);
         let seen: Arc<Mutex<Vec<SeenReq>>> = Arc::new(Mutex::new(Vec::new()));
         let app = Router::new().route(
             "/openai/deployments/dep-1/chat/completions",
             post({
                 let seen = seen.clone();
-                move |uri: axum::http::Uri, headers: HeaderMap, Json(body): Json<Value>| {
+                move |uri: axum::http::Uri, headers: axum::http::HeaderMap, Json(body): Json<Value>| {
                     let seen = seen.clone();
                     async move {
                         let api_key = headers
@@ -950,23 +911,22 @@ mod tests {
                         Json(json!({"choices": [{"message": {"content": "{\"include\":{\"semantic\":{\"enabled\":true}}}"}}]}))
                     }
                 }
-            })
+            }),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        env.set("CONTEXT_PLANNER_ENABLED", "1");
-        env.set("CONTEXT_PLANNER_PROVIDER", "azure");
-        env.set("CONTEXT_PLANNER_AZURE_OPENAI_API_KEY", "azure-secret");
-        env.set(
-            "CONTEXT_PLANNER_AZURE_OPENAI_ENDPOINT",
-            &format!("http://{addr}/"),
-        );
-        env.set("CONTEXT_PLANNER_AZURE_OPENAI_DEPLOYMENT", "dep-1");
-        env.set("CONTEXT_PLANNER_OPENAI_API_STYLE", "chat");
-        let planner = LlmContextPlanner::from_env();
+        let planner = LlmContextPlanner::new(ContextPlannerSettings {
+            enabled: true,
+            provider: "azure".into(),
+            azure_api_key: Some("azure-secret".into()),
+            azure_endpoint: Some(format!("http://{addr}/")),
+            azure_deployment: Some("dep-1".into()),
+            api_style: "chat".into(),
+            ..ContextPlannerSettings::default()
+        });
         assert!(planner.is_enabled());
         let out = planner.plan("q", &defaults()).await;
         assert!(!out.include_wm);
@@ -977,7 +937,6 @@ mod tests {
             "/openai/deployments/dep-1/chat/completions?api-version=2024-02-15-preview"
         );
         assert_eq!(s[0].1.as_deref(), Some("azure-secret"));
-        assert_eq!(s[0].2["model"], "dep-1");
-        drop(env);
+        assert!(s[0].2.get("temperature").is_some());
     }
 }

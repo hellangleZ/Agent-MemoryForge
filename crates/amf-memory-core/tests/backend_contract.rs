@@ -77,7 +77,8 @@ fn read_pref_req(key: &str, actor: &str, role: &str) -> ReadRequest {
         scopes: None,
         actor_user_id: Some(actor.into()),
         actor_role: Some(role.into()),
-            ..Default::default()}
+        ..Default::default()
+    }
 }
 
 fn delete_req(path: &str, entry_id: Option<&str>, actor: &str, role: &str) -> DeleteRequest {
@@ -364,7 +365,8 @@ async fn preference_upsert_no_stale_hits() {
             limit: None,
             top_k: None,
             scopes: None,
-            ..Default::default()})
+            ..Default::default()
+        })
         .await
         .unwrap();
     assert_eq!(one, json!("zed"));
@@ -384,7 +386,8 @@ async fn preference_upsert_no_stale_hits() {
             limit: Some(10),
             top_k: None,
             scopes: None,
-            ..Default::default()})
+            ..Default::default()
+        })
         .await
         .unwrap();
     assert_eq!(list["editor"], json!("zed"));
@@ -461,7 +464,10 @@ async fn chinese_semantic_search_and_removed_graph_tier_rejected() {
         .await
         .unwrap_err();
     assert_eq!(graph_write.status, 422);
-    assert!(graph_write.detail.contains("Unsupported tier"), "{graph_write:?}");
+    assert!(
+        graph_write.detail.contains("Unsupported tier"),
+        "{graph_write:?}"
+    );
 
     let hits = b
         .search(SearchRequest {
@@ -484,9 +490,17 @@ async fn chinese_semantic_search_and_removed_graph_tier_rejected() {
     assert_eq!(arr[0]["tier"], "semantic");
     assert!(arr[0]["snippet"].as_str().unwrap().contains("报销"));
     assert!(arr[0].get("memory_kind").is_some());
-    let data_keys: Vec<&str> = arr[0]["data"].as_object().unwrap().keys().map(String::as_str).collect();
+    let data_keys: Vec<&str> = arr[0]["data"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     for k in SEMANTIC_DATA_KEYS {
-        assert!(data_keys.contains(&k), "missing semantic data key {k}: {data_keys:?}");
+        assert!(
+            data_keys.contains(&k),
+            "missing semantic data key {k}: {data_keys:?}"
+        );
     }
     assert_eq!(data_keys.len(), SEMANTIC_DATA_KEYS.len());
     assert!(arr[0]["data"]["text"].as_str().unwrap().contains("报销"));
@@ -573,7 +587,8 @@ async fn tenant_workspace_and_actor_isolation_enforced() {
             limit: None,
             top_k: None,
             scopes: None,
-            ..Default::default()})
+            ..Default::default()
+        })
         .await;
     assert_eq!(bob_read.unwrap_err().status, 403);
 
@@ -631,7 +646,8 @@ async fn tenant_workspace_and_actor_isolation_enforced() {
             limit: None,
             top_k: None,
             scopes: None,
-            ..Default::default()})
+            ..Default::default()
+        })
         .await;
     assert_eq!(no_actor.unwrap_err().status, 403);
 
@@ -651,7 +667,8 @@ async fn tenant_workspace_and_actor_isolation_enforced() {
             limit: None,
             top_k: None,
             scopes: None,
-            ..Default::default()})
+            ..Default::default()
+        })
         .await
         .unwrap();
     assert_eq!(admin_read, json!("secret_alice"));
@@ -702,7 +719,12 @@ async fn stm_canonical_read_task_id_legacy_and_removed_wm_rejected() {
     assert_eq!(items[0]["summary"], "第二轮回答");
     assert_eq!(items[0]["content"], "第二轮回答");
     assert_eq!(items[0]["conversation_id"], "c1");
-    let keys: Vec<&str> = items[0].as_object().unwrap().keys().map(String::as_str).collect();
+    let keys: Vec<&str> = items[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     for k in STM_DATA_KEYS {
         assert!(keys.contains(&k), "missing stm key {k} in {keys:?}");
     }
@@ -780,7 +802,8 @@ async fn delete_and_expiry_remove_stale_index_entries() {
             path_prefixes: None,
             actor_user_id: Some("svc".into()),
             actor_role: Some("service".into()),
-            ..Default::default()})
+            ..Default::default()
+        })
         .await
         .unwrap();
     assert_eq!(before["hits"].as_array().unwrap().len(), 1);
@@ -808,7 +831,8 @@ async fn delete_and_expiry_remove_stale_index_entries() {
             path_prefixes: None,
             actor_user_id: Some("svc".into()),
             actor_role: Some("service".into()),
-            ..Default::default()})
+            ..Default::default()
+        })
         .await
         .unwrap();
     assert_eq!(after["hits"].as_array().unwrap().len(), 0);
@@ -925,7 +949,10 @@ async fn build_context_formats_sections_and_bounds_chars() {
     )
     .await
     .unwrap();
-    assert_eq!(ctx.backend_calls, 3, "only 3 canonical lanes planned: {ctx:?}");
+    assert_eq!(
+        ctx.backend_calls, 3,
+        "only 3 canonical lanes planned: {ctx:?}"
+    );
     assert_eq!(ctx.messages.len(), 1);
     assert_eq!(ctx.messages[0]["role"], "system");
     let content = &ctx.content;
@@ -938,8 +965,14 @@ async fn build_context_formats_sections_and_bounds_chars() {
     assert!(content.contains("dark"));
     assert!(content.contains("## Recent Conversation Memory"));
     assert!(content.contains("## Relevant Semantic Facts"));
-    assert!(!content.contains("Knowledge Graph"), "graph lane must be removed: {content}");
-    assert!(!content.contains("Working Memory"), "wm lane must be removed: {content}");
+    assert!(
+        !content.contains("Knowledge Graph"),
+        "graph lane must be removed: {content}"
+    );
+    assert!(
+        !content.contains("Working Memory"),
+        "wm lane must be removed: {content}"
+    );
     assert!(ctx.stable_prefix.contains("## User Preferences"));
     assert!(!ctx.stable_prefix.contains("Relevant Semantic Facts"));
     assert!(!ctx.stable_prefix.contains("Recent Conversation Memory"));

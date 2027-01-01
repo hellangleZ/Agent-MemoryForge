@@ -2315,10 +2315,11 @@ async fn proxy_memory(
             .get("exclude_recent_turns")
             .filter(|v| !v.is_null())
         {
-            if let Some(n) =
-                coerce_optional_int_field(&body_obj, "exclude_recent_turns", &mut Vec::new())
-            {
-                payload.insert("exclude_recent_turns".into(), json!(n));
+            match v.as_i64() {
+                Some(n) => {
+                    payload.insert("exclude_recent_turns".into(), json!(n));
+                }
+                None => return unprocessable("exclude_recent_turns must be an integer"),
             }
         }
         for f in ["as_of", "valid_at"] {
@@ -2326,11 +2327,7 @@ async fn proxy_memory(
                 payload.insert(f.into(), v);
             }
         }
-        if body_obj
-            .get("include_superseded")
-            .and_then(|v| v.as_bool())
-            == Some(true)
-        {
+        if body_obj.get("include_superseded").and_then(|v| v.as_bool()) == Some(true) {
             payload.insert("include_superseded".into(), json!(true));
         }
     } else {

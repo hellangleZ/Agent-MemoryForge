@@ -33,7 +33,8 @@ async fn backend_prefs(
             scopes: None,
             actor_user_id: Some(actor_id.to_string()),
             actor_role: Some(actor_role.to_string()),
-            ..Default::default()})
+            ..Default::default()
+        })
         .await
         .ok()
         .and_then(|v| v.as_object().cloned())
@@ -46,9 +47,7 @@ use crate::context_builder;
 use crate::llm::OpenAICompatLlmClient;
 use crate::models::{ChatMessage, ChatRequest, ChatResponse};
 use crate::runtime::{AgentRuntime, ChatCallContext, LlmClient};
-use crate::tools_bridge::{
-    execute_core_memory_tool, execute_working_memory_tool, ToolBinding,
-};
+use crate::tools_bridge::{execute_core_memory_tool, execute_working_memory_tool, ToolBinding};
 use crate::util::py_str;
 
 /// Conversation-scoped active step-mode state (session metadata), shared
@@ -197,8 +196,7 @@ pub(crate) async fn run_tool_by_ref(
 ) -> anyhow::Result<Value> {
     if name == crate::tools_bridge::WORKING_MEMORY_TOOL_NAME {
         let mut guard = step_mode_state.lock();
-        let transition =
-            execute_working_memory_tool(conv_id, user_id, guard.as_ref(), args);
+        let transition = execute_working_memory_tool(conv_id, user_id, guard.as_ref(), args);
         if transition.result.get("status").and_then(Value::as_str) == Some("success") {
             if let Some(updated) = transition.updated {
                 *guard = Some(updated);
@@ -343,7 +341,8 @@ impl AgentRuntime {
                 ttl_s: None,
                 actor_user_id: Some(user_id.into()),
                 actor_role: Some(role.into()),
-            ..Default::default()})
+                ..Default::default()
+            })
             .await
             .map_err(|e| anyhow::anyhow!("{}", e.detail))?;
         self.emit_audit(
@@ -640,7 +639,8 @@ impl AgentRuntime {
                 scopes: None,
                 actor_user_id: Some(uid_c.clone()),
                 actor_role: Some("user".into()),
-            ..Default::default()});
+                ..Default::default()
+            });
             if let Ok(Ok(Value::Array(arr))) =
                 tokio::time::timeout(std::time::Duration::from_millis(50), stm_read).await
             {

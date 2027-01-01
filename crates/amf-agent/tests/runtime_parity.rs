@@ -134,10 +134,18 @@ fn clean_runtime_env() -> EnvGuard {
     ])
 }
 
-async fn seed_active_step_mode(rt: &AgentRuntime, conv_id: &str, user_id: &str, state: &serde_json::Map<String, Value>) {
+async fn seed_active_step_mode(
+    rt: &AgentRuntime,
+    conv_id: &str,
+    user_id: &str,
+    state: &serde_json::Map<String, Value>,
+) {
     let store_conv_id = format!("t1:ws1:{user_id}:{conv_id}");
     let mut meta = serde_json::Map::new();
-    meta.insert(amf_agent::wm::ACTIVE_STEP_MODE_META_KEY.into(), Value::Object(state.clone()));
+    meta.insert(
+        amf_agent::wm::ACTIVE_STEP_MODE_META_KEY.into(),
+        Value::Object(state.clone()),
+    );
     let msgs = vec![
         serde_json::json!({"role": "user", "content": "start plan"}),
         serde_json::json!({"role": "assistant", "content": "plan ready"}),
@@ -288,7 +296,7 @@ async fn c10_active_step_mode_injects_steering_exposes_tool_without_wm_tier() {
     let _env = clean_runtime_env();
     let dir = tempfile_dir();
     let llm = Arc::new(CapturingLlm::new());
-    let (rt, backend) = build_runtime(&dir, llm.clone(), json!({}));
+    let (rt, _backend) = build_runtime(&dir, llm.clone(), json!({}));
 
     // Seed active step-mode WM via put_wm (same as step-mode confirmation write).
     let wm_state = amf_agent::step_mode::build_wm_state_for_steps(
@@ -345,7 +353,7 @@ async fn c10_active_step_mode_injects_steering_exposes_tool_without_wm_tier() {
             "t1": {"ws1": {"denylist": ["manage_working_memory"], "allowlist": [], "overrides": {}}}
         }
     });
-    let (rt2, b2) = build_runtime(&dir2, llm2.clone(), cfg2);
+    let (rt2, _b2) = build_runtime(&dir2, llm2.clone(), cfg2);
     seed_active_step_mode(&rt2, "conv_step2", "alice", &wm_state).await;
     let mut req2 = req_for("pm-minimal", "alice", "Continue");
     req2.conversation_id = Some("conv_step2".into());
@@ -363,7 +371,10 @@ async fn c10_active_step_mode_injects_steering_exposes_tool_without_wm_tier() {
         .into_iter()
         .filter(|p| p.to_string_lossy().contains("/wm/") || p.to_string_lossy().contains("wm/"))
         .collect();
-    assert!(wm_files.is_empty(), "wm memory tier files must never be written: {wm_files:?}");
+    assert!(
+        wm_files.is_empty(),
+        "wm memory tier files must never be written: {wm_files:?}"
+    );
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&dir2).ok();
 }
@@ -820,7 +831,8 @@ async fn c11_context_planner_enabled_applies_plan_to_chat_context() {
             ttl_s: None,
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
-            ..Default::default()})
+            ..Default::default()
+        })
         .await
         .unwrap();
 

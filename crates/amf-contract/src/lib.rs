@@ -399,7 +399,6 @@ pub struct ContextRequest {
     pub extra: Map<String, Value>,
 }
 
-
 impl Default for SearchRequest {
     fn default() -> Self {
         Self {
@@ -714,9 +713,7 @@ impl IndexHit {
 }
 
 pub fn now_iso() -> String {
-    chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string()
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 pub fn utc_date() -> String {
     chrono::Utc::now().format("%Y-%m-%d").to_string()

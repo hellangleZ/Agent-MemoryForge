@@ -125,7 +125,6 @@ async fn startup_reconciles_missing_and_stale_index_from_markdown_files() {
         .await
         .unwrap();
 
-
     // Simulate restart with a deleted derived index.
     let ws_root = dir.path().join(format!("t_{}__ws_{}", "t", "w"));
     let _ = ws_root;
@@ -198,10 +197,31 @@ async fn startup_reconciles_missing_and_stale_index_from_markdown_files() {
     )
     .unwrap();
     stale.reconcile_all_workspaces().unwrap();
-    assert!(stale.search(search_req("reconcile_wm_secret")).await.unwrap()["hits"].as_array().unwrap().is_empty(), "legacy wm file must not be searchable");
-    assert!(stale.search(search_req("reconcile_graph_secret")).await.unwrap()["hits"].as_array().unwrap().is_empty(), "legacy graph file must not be searchable");
+    assert!(
+        stale
+            .search(search_req("reconcile_wm_secret"))
+            .await
+            .unwrap()["hits"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "legacy wm file must not be searchable"
+    );
+    assert!(
+        stale
+            .search(search_req("reconcile_graph_secret"))
+            .await
+            .unwrap()["hits"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "legacy graph file must not be searchable"
+    );
     let st = stale.stats("t", "w").await.unwrap();
-    assert!(st.get("wm").is_none() && st.get("knowledge_graph").is_none(), "stats must not expose wm or knowledge_graph: {st}");
+    assert!(
+        st.get("wm").is_none() && st.get("knowledge_graph").is_none(),
+        "stats must not expose wm or knowledge_graph: {st}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -300,7 +320,11 @@ async fn ttl_expires_on_all_three_canonical_tiers() {
         })
         .await
         .unwrap();
-    assert_eq!(pref_expired, Value::Null, "expired preference must not be readable");
+    assert_eq!(
+        pref_expired,
+        Value::Null,
+        "expired preference must not be readable"
+    );
     let pref_fresh = backend
         .read(ReadRequest {
             tenant_id: "t".into(),
@@ -329,7 +353,10 @@ async fn ttl_expires_on_all_three_canonical_tiers() {
         })
         .await
         .unwrap();
-    assert!(stm_exp.as_array().map(Vec::is_empty).unwrap_or(false), "expired stm must be excluded: {stm_exp}");
+    assert!(
+        stm_exp.as_array().map(Vec::is_empty).unwrap_or(false),
+        "expired stm must be excluded: {stm_exp}"
+    );
     let stm_fresh = backend
         .read(ReadRequest {
             tenant_id: "t".into(),
@@ -352,7 +379,9 @@ async fn ttl_expires_on_all_three_canonical_tiers() {
     ctx_exp.query = "ttl_semantic_expired".into();
     let ctx_exp = build_context_for(&backend, ctx_exp).await.unwrap();
     assert!(
-        !ctx_exp.content.contains("ttl_semantic_expired unique_token_s1"),
+        !ctx_exp
+            .content
+            .contains("ttl_semantic_expired unique_token_s1"),
         "expired semantic must not appear in context: {}",
         ctx_exp.content
     );
@@ -382,7 +411,10 @@ async fn ttl_expires_on_all_three_canonical_tiers() {
         })
         .await
         .unwrap();
-    assert!(stm_after.as_array().map(Vec::is_empty).unwrap_or(false), "ttl_s=1 stm must expire after 1.15s: {stm_after}");
+    assert!(
+        stm_after.as_array().map(Vec::is_empty).unwrap_or(false),
+        "ttl_s=1 stm must expire after 1.15s: {stm_after}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -427,7 +459,13 @@ async fn wm_and_graph_rejected_and_legacy_context_flags_ignored() {
     assert_eq!(wm_read_err.status, 422);
     // target: "wm" / "graph" on write also rejected.
     for bad_target in ["wm", "graph"] {
-        let mut r = write_req("stm", "hello", json!({"conversation_id": "c_t", "user_id": "alice"}), "alice", "user");
+        let mut r = write_req(
+            "stm",
+            "hello",
+            json!({"conversation_id": "c_t", "user_id": "alice"}),
+            "alice",
+            "user",
+        );
         r.target = Some(bad_target.into());
         assert_eq!(backend.write(r).await.unwrap_err().status, 422);
     }
@@ -452,7 +490,9 @@ async fn wm_and_graph_rejected_and_legacy_context_flags_ignored() {
     legacy_flags.include_wm = true;
     legacy_flags.include_graph = true;
     legacy_flags.task_id = Some("task_42".into());
-    let ctx = build_context_for(&backend, legacy_flags.clone()).await.unwrap();
+    let ctx = build_context_for(&backend, legacy_flags.clone())
+        .await
+        .unwrap();
     assert!(!ctx.content.contains("Working Memory"), "{ctx:?}");
     assert!(!ctx.content.contains("Knowledge Graph"), "{ctx:?}");
     assert!(ctx.content.contains("## User Preferences"));
@@ -463,7 +503,10 @@ async fn wm_and_graph_rejected_and_legacy_context_flags_ignored() {
     stable_only.include_stm = false;
     stable_only.include_semantic = false;
     let st_ctx = build_context_for(&backend, stable_only).await.unwrap();
-    assert!(st_ctx.prefix_stable, "preferences-only content must be cache-stable: {st_ctx:?}");
+    assert!(
+        st_ctx.prefix_stable,
+        "preferences-only content must be cache-stable: {st_ctx:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -630,10 +673,7 @@ async fn byrag_http_filters_expired_entries_in_search_and_retrieve() {
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
             timeout_ms: None,
-            queries: vec![
-                pref_q,
-                RetrieveQuery::new("semantic", "search"),
-            ],
+            queries: vec![pref_q, RetrieveQuery::new("semantic", "search")],
         })
         .await
         .expect("batch retrieve should succeed");
@@ -812,7 +852,8 @@ fn read_tier(
         scopes: None,
         actor_user_id: Some(user.to_string()),
         actor_role: Some(role.to_string()),
-            ..Default::default()}
+        ..Default::default()
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -881,7 +922,11 @@ async fn legacy_stm_paths_read_back_canonical_and_removed_wm_graph_hidden() {
         .await
         .unwrap();
     let items = stm.as_array().unwrap();
-    assert_eq!(items.len(), 1, "mallory private STM must be filtered out: {stm}");
+    assert_eq!(
+        items.len(),
+        1,
+        "mallory private STM must be filtered out: {stm}"
+    );
     assert_eq!(items[0]["summary"], "legacy alice summary", "{items:?}");
     assert_eq!(items[0]["content"], "legacy alice summary");
     assert_eq!(items[0].as_object().unwrap().len(), STM_DATA_KEYS.len());
@@ -890,19 +935,32 @@ async fn legacy_stm_paths_read_back_canonical_and_removed_wm_graph_hidden() {
     // Removed wm/ and graph/ files are NEVER surfaced via /read, /get or /search.
     for tier in ["wm", "graph"] {
         assert_eq!(
-            backend.read(read_tier(tier, None, Some("task_legacy"), "alice", "user", "alice")).await.unwrap_err().status,
+            backend
+                .read(read_tier(
+                    tier,
+                    None,
+                    Some("task_legacy"),
+                    "alice",
+                    "user",
+                    "alice"
+                ))
+                .await
+                .unwrap_err()
+                .status,
             422
         );
     }
-    let get_wm = backend.get(amf_contract::GetRequest {
-        tenant_id: "t".into(),
-        workspace_id: "w".into(),
-        path: "wm/task_legacy.md".into(),
-        start_line: None,
-        max_lines: None,
-        actor_user_id: Some("alice".into()),
-        actor_role: Some("user".into()),
-    }).await;
+    let get_wm = backend
+        .get(amf_contract::GetRequest {
+            tenant_id: "t".into(),
+            workspace_id: "w".into(),
+            path: "wm/task_legacy.md".into(),
+            start_line: None,
+            max_lines: None,
+            actor_user_id: Some("alice".into()),
+            actor_role: Some("user".into()),
+        })
+        .await;
     assert!(get_wm.is_err(), "get on legacy wm path must be rejected");
 
     // Bob (non-privileged) cannot request Alice's legacy STM (403).

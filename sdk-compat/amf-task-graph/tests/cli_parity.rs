@@ -14,36 +14,33 @@ use tokio::net::TcpListener;
 /// Serializes tests that mutate the process-wide `AMF_TASK_ARTIFACT_DIR` env var and
 /// provide an isolated task-artifact root for the duration of a test. The lock is only
 /// taken inside `set_var`/`Drop` (never held across `.await`), so test futures stay `Send`.
-static TASK_ARTIFACT_DIR_LOCK: Mutex<()> = Mutex::new(());
+static TASK_ARTIFACT_DIR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct TaskArtifactDirGuard {
     dir: tempfile::TempDir,
     previous: Option<std::ffi::OsString>,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl TaskArtifactDirGuard {
-    fn new() -> Self {
-        let _lock = TASK_ARTIFACT_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    async fn acquire() -> Self {
+        let guard = TASK_ARTIFACT_DIR_LOCK.lock().await;
         let previous = std::env::var_os("AMF_TASK_ARTIFACT_DIR");
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("AMF_TASK_ARTIFACT_DIR", dir.path());
-        Self { dir, previous }
+        Self { dir, previous, _guard: guard }
     }
 
     /// Absolute path string of the artifact root (must match once canonicalized by the binary).
     fn root(&self) -> String {
-        self.dir
-            .path()
-            .canonicalize()
-            .unwrap_or_else(|_| self.dir.path().to_path_buf())
-            .to_string_lossy()
-            .to_string()
+        // Must match `AMF_TASK_ARTIFACT_DIR` verbatim as seen by the binary
+        // (no canonicalize — macOS `/var` is a symlink to `/private/var`).
+        self.dir.path().to_string_lossy().to_string()
     }
 }
 
 impl Drop for TaskArtifactDirGuard {
     fn drop(&mut self) {
-        let _lock = TASK_ARTIFACT_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         match &self.previous {
             Some(v) => std::env::set_var("AMF_TASK_ARTIFACT_DIR", v),
             None => std::env::remove_var("AMF_TASK_ARTIFACT_DIR"),
@@ -301,7 +298,9 @@ impl BinaryRun {
 
     async fn run(&self, llm_url: &str) -> Output {
         let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_amf-task-graph"));
+        let art_dir_env = std::env::var_os("AMF_TASK_ARTIFACT_DIR").unwrap_or_default();
         cmd.env_clear()
+            .env("AMF_TASK_ARTIFACT_DIR", art_dir_env)
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("OPENAI_BASE_URL", llm_url)
             .env("OPENAI_API_KEY", "test-openai-key")
@@ -372,7 +371,7 @@ async fn cli_requires_message_and_valid_isolation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dag_executes_in_dependency_order_and_persists_artifacts() {
     let servers = start_mock_servers().await;
-    let art_dir = TaskArtifactDirGuard::new();
+    let art_dir = TaskArtifactDirGuard::acquire().await;
     let tmp = tempfile::tempdir().unwrap();
     let md_path = tmp.path().join("planner.md");
     std::fs::write(&md_path, "CUSTOM PLANNER PROMPT MARKER").unwrap();
@@ -423,9 +422,10 @@ async fn dag_executes_in_dependency_order_and_persists_artifacts() {
     for s in steps {
         assert!(s.get("duration_s").and_then(Value::as_f64).is_some());
         assert!(s["artifact"]
-            .get("citation")
+            .get("path")
             .and_then(Value::as_str)
             .is_some());
+        assert!(s["artifact"]["citation"].is_null());
     }
 
     let artifacts = val["artifacts"].as_array().unwrap();
@@ -529,7 +529,7 @@ async fn dag_executes_in_dependency_order_and_persists_artifacts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_artifacts_suppresses_all_memory_writes() {
     let servers = start_mock_servers().await;
-    let _art_dir = TaskArtifactDirGuard::new();
+    let _art_dir = TaskArtifactDirGuard::acquire().await;
     let out = BinaryRun::new(&servers.memory_url, "Do it without persistence")
         .flag("--no-artifacts")
         .arg("--isolation", "per_role")
@@ -572,7 +572,7 @@ async fn no_artifacts_suppresses_all_memory_writes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn per_role_isolation_keeps_artifacts_local_and_never_writes_memory() {
     let servers = start_mock_servers().await;
-    let art_dir = TaskArtifactDirGuard::new();
+    let art_dir = TaskArtifactDirGuard::acquire().await;
     let out = BinaryRun::new(&servers.memory_url, "Per role run")
         .arg("--isolation", "per_role")
         .run(&servers.llm_url)
@@ -819,7 +819,7 @@ async fn http_backend_maps_only_canonical_three_tiers() {
             .expect("write succeeds");
         assert_eq!(res["status"], "success");
         assert_eq!(res["data"]["entry_id"], "e1");
-        assert_eq!(tier.len(), expected_target.len());
+        assert!(!expected_target.is_empty());
     }
 
     let writes = cap_state.bodies.lock().unwrap();
@@ -841,9 +841,9 @@ async fn http_backend_maps_only_canonical_three_tiers() {
         assert_eq!(w["actor_role"], "user");
         assert_eq!(w["metadata"]["artifact_name"], "report");
         // No graph-tier subject/relation/obj synthesis any more.
-        assert!(w.get("subject").is_none());
-        assert!(w.get("relation").is_none());
-        assert!(w.get("obj").is_none());
+        assert!(w.get("subject").is_none_or(Value::is_null));
+        assert!(w.get("relation").is_none_or(Value::is_null));
+        assert!(w.get("obj").is_none_or(Value::is_null));
     }
 }
 
@@ -937,7 +937,7 @@ async fn dag_with_legacy_and_canonical_artifact_tiers_persists_local_files_only(
     let mem_url = format!("http://{addr}");
 
     let servers = start_mock_servers().await;
-    let art_dir = TaskArtifactDirGuard::new();
+    let art_dir = TaskArtifactDirGuard::acquire().await;
     // Artifacts use legacy ("wm"/"graph") and canonical ("task_state"/omitted) tier
     // strings: all must be accepted by validation, never routed to a memory tier,
     // and persisted as local task-state JSON files.

@@ -649,15 +649,24 @@ async fn model_layer_pydantic_422_and_metadata_semantics() {
         )
         .await;
         assert_eq!(s, 422, "target={removed}: {body}");
-        assert_eq!(body["detail"], json!(format!("Unsupported tier: {removed}")));
+        assert_eq!(
+            body["detail"],
+            json!(format!("Unsupported tier: {removed}"))
+        );
     }
 
     // 3-tier canonical `data` payload (and its `json` alias) is preserved for semantic writes.
     // `content` is still sent so the foundation local backend (pre-normalize_write) indexes text;
     // `data`-only canonical writes are covered against the gateway passthrough in three_tier_http.rs.
     for (field, data) in [
-        ("data", json!({"text": "canonical constraint fact", "category": "constraint", "tags": ["ops"], "importance": 0.9})),
-        ("json", json!({"text": "canonical constraint fact via alias", "category": "constraint"})),
+        (
+            "data",
+            json!({"text": "canonical constraint fact", "category": "constraint", "tags": ["ops"], "importance": 0.9}),
+        ),
+        (
+            "json",
+            json!({"text": "canonical constraint fact via alias", "category": "constraint"}),
+        ),
     ] {
         let (s, body) = post_json(
             &c,
@@ -685,7 +694,10 @@ async fn model_layer_pydantic_422_and_metadata_semantics() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|h| h["snippet"].as_str().unwrap_or("").contains("canonical constraint fact")),
+            .any(|h| h["snippet"]
+                .as_str()
+                .unwrap_or("")
+                .contains("canonical constraint fact")),
         "data text must be indexed: {body}"
     );
 

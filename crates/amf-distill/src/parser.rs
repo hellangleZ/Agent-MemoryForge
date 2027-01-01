@@ -285,11 +285,7 @@ pub fn parse_distill_output(raw_text: &str) -> DistillResult {
             };
             if obj.contains_key("key") && obj.contains_key("value") {
                 out.preferences.push(obj.clone());
-            } else if obj
-                .get("text")
-                .map(|v| !v.is_null())
-                .unwrap_or(false)
-            {
+            } else if obj.get("text").map(|v| !v.is_null()).unwrap_or(false) {
                 out.semantic_facts.push(obj.clone());
             } else if obj.contains_key("summary") {
                 // Array-form `{summary: ...}` item → STM summary candidate.

@@ -60,7 +60,10 @@ fn assert_canonical_stm_item(item: &Value) {
     keys.sort_unstable();
     let mut expected: Vec<&str> = STM_DATA_KEYS.to_vec();
     expected.sort_unstable();
-    assert_eq!(keys, expected, "stm item must have EXACTLY 15 canonical keys: {item}");
+    assert_eq!(
+        keys, expected,
+        "stm item must have EXACTLY 15 canonical keys: {item}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -91,11 +94,17 @@ async fn plain_content_stm_reads_back_text_and_renders_in_context() {
     assert_eq!(items.len(), 2, "{items:?}");
     for it in items {
         assert_canonical_stm_item(it);
-        assert_eq!(it["summary"], it["content"], "content always equals summary");
+        assert_eq!(
+            it["summary"], it["content"],
+            "content always equals summary"
+        );
     }
     assert_eq!(items[0]["summary"].as_str(), Some("今晚十点冻结变更"));
     assert_eq!(items[0]["content"].as_str(), Some("今晚十点冻结变更"));
-    assert_eq!(items[1]["summary"].as_str(), Some("第二轮融资额度确定为两千万"));
+    assert_eq!(
+        items[1]["summary"].as_str(),
+        Some("第二轮融资额度确定为两千万")
+    );
     assert_eq!(
         items[1]["content"].as_str(),
         Some("第二轮融资额度确定为两千万")
@@ -132,7 +141,10 @@ async fn plain_content_stm_reads_back_text_and_renders_in_context() {
     // last_k ordering is preserved and non-empty items fill last_k slots
     let last1 = b.read(stm_read("alice", "c_plain", Some(1))).await.unwrap();
     assert_eq!(last1.as_array().unwrap().len(), 1);
-    assert_eq!(last1[0]["summary"].as_str(), Some("第二轮融资额度确定为两千万"));
+    assert_eq!(
+        last1[0]["summary"].as_str(),
+        Some("第二轮融资额度确定为两千万")
+    );
     assert_canonical_stm_item(&last1[0]);
 }
 

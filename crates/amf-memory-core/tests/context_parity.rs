@@ -27,17 +27,6 @@ impl StubBackend {
     }
 }
 
-fn past_exp() -> f64 {
-    amf_store_now() - 3600.0
-}
-
-fn amf_store_now() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64()
-}
-
 #[async_trait]
 impl MemoryBackend for StubBackend {
     fn name(&self) -> &str {
@@ -101,14 +90,19 @@ impl MemoryBackend for StubBackend {
                     if q.user_id.as_deref() != Some("alice") {
                         (false, Value::Null)
                     } else {
-                        (true, json!([{"final_answer": "批量 STM 摘要", "content": "批量 STM 摘要"}]))
+                        (
+                            true,
+                            json!([{"final_answer": "批量 STM 摘要", "content": "批量 STM 摘要"}]),
+                        )
                     }
                 }
                 Some("semantic") => (
                     true,
                     json!([{"snippet": "sem hit", "path": "s.md", "line": 2}]),
                 ),
-                Some("wm") | Some("graph") => (true, json!([{"snippet": "legacy lane must be ignored"}])),
+                Some("wm") | Some("graph") => {
+                    (true, json!([{"snippet": "legacy lane must be ignored"}]))
+                }
                 _ => (true, Value::Null),
             };
             results.push(RetrieveItemResult {
@@ -221,7 +215,9 @@ async fn section_order_headings_sources_and_stm_owner_three_tier() {
     assert!(!data.content.contains("Working Memory"));
     let reads = backend.seen_reads.lock().unwrap();
     assert_eq!(reads.len(), 2, "preferences + stm reads only");
-    assert!(reads.iter().all(|r| r.tier == "preferences" || r.tier == "stm"));
+    assert!(reads
+        .iter()
+        .all(|r| r.tier == "preferences" || r.tier == "stm"));
     assert!(reads
         .iter()
         .filter(|r| r.tier == "stm")
@@ -292,7 +288,10 @@ async fn max_chars_truncation_matches_python_slice_rstrip_and_suffix() {
         assert_eq!(out.stable_prefix, full.stable_prefix);
         assert_eq!(out.dynamic_context, full.dynamic_context);
         if cap < full.content.chars().count() {
-            assert!(!out.prefix_stable, "truncated context cannot be prefix_stable");
+            assert!(
+                !out.prefix_stable,
+                "truncated context cannot be prefix_stable"
+            );
         }
     }
 }
@@ -307,14 +306,23 @@ async fn legacy_wm_and_graph_flags_never_fetch_lanes_but_other_tiers_render() {
     r.include_graph = true;
     r.graph_top_k = Some(5);
     let out = build_context_for(&backend, r).await.unwrap();
-    assert!(out.content.contains("- lang: zh"), "preferences render: {}", out.content);
+    assert!(
+        out.content.contains("- lang: zh"),
+        "preferences render: {}",
+        out.content
+    );
     assert!(out.content.contains("- theme: dark"));
     assert!(out.content.contains("第一轮结论"), "STM summary renders");
-    assert!(out.content.contains("semantic fact with score"), "semantic renders");
+    assert!(
+        out.content.contains("semantic fact with score"),
+        "semantic renders"
+    );
     assert!(!out.content.contains("## Working Memory"));
     assert!(!out.content.contains("## Knowledge Graph"));
     let reads = backend.seen_reads.lock().unwrap();
-    assert!(reads.iter().all(|r| r.tier == "preferences" || r.tier == "stm"));
+    assert!(reads
+        .iter()
+        .all(|r| r.tier == "preferences" || r.tier == "stm"));
     let searches = backend.seen_searches.lock().unwrap();
     assert!(searches
         .iter()
@@ -330,8 +338,20 @@ async fn stm_summary_renders_once_even_with_duplicate_text_fields() {
     r.include_semantic = false;
     r.include_sources = false;
     let out = build_context_for(&backend, r).await.unwrap();
-    assert_eq!(out.content.matches("第一轮结论").count(), 1, "{}", out.content);
-    assert_eq!(out.content.matches("第二轮结论").count(), 1, "{}", out.content);
+    assert_eq!(
+        out.content.matches("第一轮结论").count(),
+        1,
+        "{}",
+        out.content
+    );
+    assert_eq!(
+        out.content.matches("第二轮结论").count(),
+        1,
+        "{}",
+        out.content
+    );
     assert!(out.stable_prefix.is_empty());
-    assert!(out.dynamic_context.starts_with("## Recent Conversation Memory"));
+    assert!(out
+        .dynamic_context
+        .starts_with("## Recent Conversation Memory"));
 }

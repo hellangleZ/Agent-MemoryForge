@@ -578,9 +578,7 @@ impl AgentRuntime {
                         .await;
                 }
             } else {
-                let wm = metadata
-                    .get(crate::wm::ACTIVE_STEP_MODE_META_KEY)
-                    .cloned();
+                let wm = metadata.get(crate::wm::ACTIVE_STEP_MODE_META_KEY).cloned();
                 let wm_active = wm
                     .as_ref()
                     .and_then(|w| w.get("status"))
@@ -810,9 +808,7 @@ impl AgentRuntime {
 
         // Active step-mode state lives in conversation metadata (session state);
         // no memory-backend read is issued for it.
-        let current_wm = metadata
-            .get(crate::wm::ACTIVE_STEP_MODE_META_KEY)
-            .cloned();
+        let current_wm = metadata.get(crate::wm::ACTIVE_STEP_MODE_META_KEY).cloned();
         let active_step_mode_wm = crate::wm::has_active_step_mode_wm(current_wm.as_ref());
 
         let turn_tools = self
@@ -857,8 +853,7 @@ impl AgentRuntime {
             let mcp_resources =
                 collect_workspace_mcp_resources(self, &cfg, &ctx, active_step_mode_wm, &last_user)
                     .await;
-            let memory_phase =
-                context_builder::memory_phase_for_turn(&history_before, max_rounds);
+            let memory_phase = context_builder::memory_phase_for_turn(&history_before, max_rounds);
             let exclude_recent_turns = memory_phase.exclude_recent_turns(max_rounds);
             let prompt_messages = self
                 .build_prompt_messages(
@@ -1109,15 +1104,11 @@ impl AgentRuntime {
                 }
                 // Persist any step-mode state changes made by the
                 // `manage_working_memory` tool into conversation metadata.
-                let updated_step_state =
-                    crate::turn_support::snapshot_step_mode_state(&step_state);
+                let updated_step_state = crate::turn_support::snapshot_step_mode_state(&step_state);
                 if updated_step_state != current_wm {
                     match updated_step_state {
                         Some(st) => {
-                            metadata.insert(
-                                crate::wm::ACTIVE_STEP_MODE_META_KEY.into(),
-                                st,
-                            );
+                            metadata.insert(crate::wm::ACTIVE_STEP_MODE_META_KEY.into(), st);
                         }
                         None => {
                             metadata.remove(crate::wm::ACTIVE_STEP_MODE_META_KEY);

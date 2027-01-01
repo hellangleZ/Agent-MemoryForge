@@ -643,7 +643,9 @@ async fn legacy_stm_append_and_read_match_python() {
     r.actor_user_id = Some("alice".into());
     r.conversation_id = Some("c_legacy".into());
     let got = b.read(r).await.unwrap();
-    let items = got.as_array().expect("stm read returns canonical 15-key list");
+    let items = got
+        .as_array()
+        .expect("stm read returns canonical 15-key list");
     assert_eq!(items.len(), 2, "{got}");
     for it in items {
         assert_eq!(
@@ -705,10 +707,16 @@ async fn preference_metadata_canonical_keys_and_stm_summary_truthiness() {
         .unwrap();
     // Write response carries canonical preference data (11 keys).
     let wdata = out["data"].as_object().expect("write response data object");
-    assert_eq!(wdata.len(), amf_memory_core::canonical::PREFERENCES_DATA_KEYS.len());
+    assert_eq!(
+        wdata.len(),
+        amf_memory_core::canonical::PREFERENCES_DATA_KEYS.len()
+    );
     assert_eq!(out["superseded"], json!([]));
     for k in ["key", "value", "type", "user_id", "entry_id"] {
-        assert!(wdata.contains_key(k), "missing canonical key {k}: {wdata:?}");
+        assert!(
+            wdata.contains_key(k),
+            "missing canonical key {k}: {wdata:?}"
+        );
     }
     assert_eq!(wdata["value"], json!("v"));
     assert_eq!(wdata["type"], json!("string"));
@@ -733,8 +741,19 @@ async fn preference_metadata_canonical_keys_and_stm_summary_truthiness() {
         serde_json::from_str(&header["<!-- am:entry ".len()..header.len() - 4]).unwrap();
     // Canonical mirrored fields + caller's custom business metadata are all preserved.
     for k in [
-        "key", "value", "type", "user_id", "valid_from", "valid_until", "recorded_at",
-        "created_at", "updated_at", "expires_at", "id", "confidence", "source",
+        "key",
+        "value",
+        "type",
+        "user_id",
+        "valid_from",
+        "valid_until",
+        "recorded_at",
+        "created_at",
+        "updated_at",
+        "expires_at",
+        "id",
+        "confidence",
+        "source",
     ] {
         assert!(meta.contains_key(k), "missing metadata key {k}: {meta:?}");
     }
@@ -781,7 +800,11 @@ async fn preference_metadata_canonical_keys_and_stm_summary_truthiness() {
     }
     r.limit = Some(0);
     let got2 = b.read(r).await.unwrap();
-    assert_eq!(got2.as_array().unwrap().len(), 3, "limit=0 falls back to default");
+    assert_eq!(
+        got2.as_array().unwrap().len(),
+        3,
+        "limit=0 falls back to default"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -813,7 +836,10 @@ async fn removed_wm_graph_tiers_are_rejected_and_ttl_zero_salvaged() {
 
     // ttl_s <= 0 on supported tiers returns 422 (identical to BY_RAG positive_ttl parity).
     for (tier, meta) in [
-        ("preferences", json!({"key": "p_ttl0", "value": "v", "ttl_s": 0})),
+        (
+            "preferences",
+            json!({"key": "p_ttl0", "value": "v", "ttl_s": 0}),
+        ),
         ("semantic", json!({"ttl_s": -3})),
         (
             "stm",
@@ -821,7 +847,15 @@ async fn removed_wm_graph_tiers_are_rejected_and_ttl_zero_salvaged() {
         ),
     ] {
         let err = b
-            .write(write_req(tier, if tier == "preferences" { "" } else { "zero ttl fact" }, meta))
+            .write(write_req(
+                tier,
+                if tier == "preferences" {
+                    ""
+                } else {
+                    "zero ttl fact"
+                },
+                meta,
+            ))
             .await
             .expect_err("non-positive ttl_s must return 422");
         assert_eq!(err.status, 422, "{tier}: {err:?}");
@@ -847,7 +881,10 @@ async fn removed_wm_graph_tiers_are_rejected_and_ttl_zero_salvaged() {
         })
         .await
         .unwrap();
-    assert!(s_past["hits"].as_array().unwrap().is_empty(), "past expires_at must be filtered from search: {s_past}");
+    assert!(
+        s_past["hits"].as_array().unwrap().is_empty(),
+        "past expires_at must be filtered from search: {s_past}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -858,7 +895,11 @@ async fn ttl_metadata_salvage_on_canonical_tiers() {
     let b = new_backend(dir.path());
     // Positive integer ttl_s on each canonical tier derives canonical expires_at + expires_at_s.
     for (tier, content, meta) in [
-        ("preferences", "", json!({"key": "p_ttl", "value": "v", "ttl_s": 60})),
+        (
+            "preferences",
+            "",
+            json!({"key": "p_ttl", "value": "v", "ttl_s": 60}),
+        ),
         ("semantic", "ttl_semantic_token fact", json!({"ttl_s": 60})),
         (
             "stm",
@@ -895,7 +936,10 @@ async fn ttl_metadata_salvage_on_canonical_tiers() {
             serde_json::from_str(&line["<!-- am:entry ".len()..line.len() - 4]).unwrap();
         assert_eq!(meta["ttl_s"], json!(60), "{tier}: {meta}");
         assert!(meta["expires_at_s"].as_i64().unwrap() > 0, "{tier}: {meta}");
-        assert!(meta["expires_at"].as_str().unwrap().ends_with('Z'), "{tier}: {meta}");
+        assert!(
+            meta["expires_at"].as_str().unwrap().ends_with('Z'),
+            "{tier}: {meta}"
+        );
         assert_eq!(meta["format_repaired"], json!(false), "{tier}: {meta}");
     }
 
@@ -913,7 +957,7 @@ async fn ttl_metadata_salvage_on_canonical_tiers() {
     .into_iter()
     .enumerate()
     {
-            let _ = idx;
+        let _ = idx;
         if bad_ttl == Value::Null {
             let out = b
                 .write(write_req(
@@ -1375,9 +1419,13 @@ async fn legacy_wm_files_on_disk_are_never_served_or_counted_and_stats_are_canon
     let b = new_backend(dir.path());
 
     // Seed a canonical semantic entry so the workspace directory exists.
-    b.write(write_req("semantic", "canonical_semantic_marker fact", json!({})))
-        .await
-        .unwrap();
+    b.write(write_req(
+        "semantic",
+        "canonical_semantic_marker fact",
+        json!({}),
+    ))
+    .await
+    .unwrap();
     let ws = find_ws_dir(dir.path());
 
     // Pre-existing legacy WM + graph files written directly on disk.
@@ -1448,7 +1496,10 @@ async fn legacy_wm_files_on_disk_are_never_served_or_counted_and_stats_are_canon
     std::env::set_var("AGENT_MEMORY_INDEX_REBUILD_ENABLED", "1");
     let rb = b.rebuild_index("t", "w").await.unwrap();
     assert_eq!(rb["indexed_entries"], json!(1), "{rb}");
-    assert!(b.search(search_req("legacy_wm_secret_marker")).await.unwrap()["hits"]
+    assert!(b
+        .search(search_req("legacy_wm_secret_marker"))
+        .await
+        .unwrap()["hits"]
         .as_array()
         .unwrap()
         .is_empty());
@@ -1553,8 +1604,16 @@ async fn removed_graph_tier_makes_no_neo4j_or_disk_writes() {
     w.obj = Some("Acme".into());
     let err = b.write(w).await.unwrap_err();
     assert_eq!(err.status, 422);
-    assert!(err.detail.contains("Unsupported tier: graph"), "{}", err.detail);
-    assert_eq!(*received.lock().await, 0, "removed graph tier must never call Neo4j");
+    assert!(
+        err.detail.contains("Unsupported tier: graph"),
+        "{}",
+        err.detail
+    );
+    assert_eq!(
+        *received.lock().await,
+        0,
+        "removed graph tier must never call Neo4j"
+    );
     // Nothing was written to disk either (no workspace directory / files created).
     let st = b.stats("t", "w").await.unwrap();
     assert_eq!(st["entries"], json!(0));
@@ -1563,7 +1622,10 @@ async fn removed_graph_tier_makes_no_neo4j_or_disk_writes() {
         .unwrap()
         .flatten()
         .any(|e| e.path().join("graph").exists());
-    assert!(!any_graph_dir, "removed graph tier must not create graph/ files");
+    assert!(
+        !any_graph_dir,
+        "removed graph tier must not create graph/ files"
+    );
 }
 
 #[test]

@@ -886,10 +886,7 @@ pub fn format_stm_chunks_chronological(summaries: &[Map<String, Value>]) -> Stri
     if parts.is_empty() {
         return String::new();
     }
-    format!(
-        "## Conversation History Summary\n{}",
-        parts.join("\n\n")
-    )
+    format!("## Conversation History Summary\n{}", parts.join("\n\n"))
 }
 
 fn py_truthy(v: &Value) -> bool {
@@ -1351,6 +1348,7 @@ pub struct CacheFriendlyContext {
 /// - `TurnMemoryPhase::Compact`: `preferences` + query-ranked `semantic` + STM
 ///   summaries read with `exclude_recent_turns = Some(exclude_recent_turns)`
 ///   (chronological, deduped), placed before `conversation_history`.
+///
 /// Pure 3-phase lifecycle trigger used by the built-in agent `turn_loop`.
 ///
 /// - `Initial`: `history_before` is empty (first turn / no prior turns).
@@ -1395,7 +1393,10 @@ pub async fn build_enhanced_context_cache_friendly(
     let mut stm_block = String::new();
     if phase == TurnMemoryPhase::Compact && scope.stm_max_summaries > 0 {
         let est = plan.stm_last_k.max(1);
-        let limit = est.saturating_mul(3).max(est + 5).min(scope.stm_max_summaries.max(1));
+        let limit = est
+            .saturating_mul(3)
+            .max(est + 5)
+            .min(scope.stm_max_summaries.max(1));
         let summaries =
             read_stm_summaries_excluding_recent(backend, scope, exclude_recent_turns.max(1), limit)
                 .await;
@@ -1673,7 +1674,10 @@ mod tests {
         assert_eq!(p.wm_max_size, 99);
         assert_eq!(p.stm_ttl_s, 1800);
         assert_eq!(p.semantic_top_k, 5);
-        assert_eq!(p.wm_ttl_s, 0, "wm memory tier removed; legacy wm_ttl_s is 0/ignored");
+        assert_eq!(
+            p.wm_ttl_s, 0,
+            "wm memory tier removed; legacy wm_ttl_s is 0/ignored"
+        );
         assert!((p.stm_relevance_threshold - 0.3).abs() < 1e-9);
         assert_eq!(p.stm_top_k, 5);
 
@@ -1945,8 +1949,14 @@ mod tests {
         let out =
             build_enhanced_context(&backend, &scope, "finance_mrr", &[], "sys", &json!({})).await;
         let txt = rendered(&out);
-        assert!(!txt.contains("## Knowledge Graph"), "graph lane must never render: {txt}");
-        assert!(!txt.contains("## Working Memory"), "wm lane must never render: {txt}");
+        assert!(
+            !txt.contains("## Knowledge Graph"),
+            "graph lane must never render: {txt}"
+        );
+        assert!(
+            !txt.contains("## Working Memory"),
+            "wm lane must never render: {txt}"
+        );
         let graph_searches: Vec<_> = backend
             .searches
             .lock()
@@ -1954,8 +1964,14 @@ mod tests {
             .filter(|s| s.tiers.as_deref() == Some(["graph".to_string()].as_slice()))
             .cloned()
             .collect();
-        assert!(graph_searches.is_empty(), "graph tier must never be searched");
-        assert!(!backend.calls.lock().iter().any(|c| c == "retrieve_wm"), "wm tier must never be read");
+        assert!(
+            graph_searches.is_empty(),
+            "graph tier must never be searched"
+        );
+        assert!(
+            !backend.calls.lock().iter().any(|c| c == "retrieve_wm"),
+            "wm tier must never be read"
+        );
     }
 
     #[tokio::test]
@@ -1999,7 +2015,10 @@ mod tests {
     async fn semantic_fallback_queries_clean_snippets_and_safety() {
         let backend = RecordingBackend::default();
         backend.semantic_hits.lock().push(json!({"snippet": "<!-- am:entry {\"source\":\"demo_fixture_20260613\"} --> [Northstar] fact", "entry_id": "s1"}));
-        backend.semantic_hits.lock().push(json!({"snippet": "\"memory_kind\":\"semantic_fact\",\"tenant_id\":\"t\""}));
+        backend
+            .semantic_hits
+            .lock()
+            .push(json!({"snippet": "\"memory_kind\":\"semantic_fact\",\"tenant_id\":\"t\""}));
         let facts = get_relevant_semantic_facts(&backend, &base_scope(), "Northstar", 1).await;
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0], "Northstar fact");
@@ -2059,14 +2078,21 @@ mod tests {
     #[tokio::test]
     async fn working_memory_memory_tier_never_used_in_context() {
         let backend = RecordingBackend::default();
-        backend.wm_state.lock().replace(json!({"status": "active", "goal": "g"}));
+        backend
+            .wm_state
+            .lock()
+            .replace(json!({"status": "active", "goal": "g"}));
         let scope = MemoryContextScope {
             include_wm: true,
             include_graph: true,
             ..base_scope()
         };
-        let out = build_enhanced_context(&backend, &scope, "continue", &[], "sys", &json!({})).await;
-        assert!(!backend.has_call_prefix("retrieve_wm"), "wm memory tier must never be read");
+        let out =
+            build_enhanced_context(&backend, &scope, "continue", &[], "sys", &json!({})).await;
+        assert!(
+            !backend.has_call_prefix("retrieve_wm"),
+            "wm memory tier must never be read"
+        );
         assert!(!rendered(&out).contains("Working Memory"));
     }
 

@@ -1086,10 +1086,13 @@ def bucket_c() -> Checker:
         hits = sr.data.get("hits") or []
     elif sr.ok and isinstance(sr.data, list):
         hits = sr.data
+    # Note: hybrid vector backends return nearest-neighbor hits even for an unseen token;
+    # the invariant is that NONE of the rejected marker strings were persisted in any hit.
+    leaked = [h for h in hits if marker in json.dumps(h, ensure_ascii=False)]
     c.check(
-        "C9 rejected bodies left zero persisted hits for marker",
-        sr.ok and len(hits) == 0,
-        f"status={sr.status} hits={hits!r}",
+        "C9 rejected bodies left zero persisted entries containing marker",
+        sr.ok and len(leaked) == 0,
+        f"status={sr.status} leaked={len(leaked)}",
     )
 
     # Also verify blank-stm conversation has no items.

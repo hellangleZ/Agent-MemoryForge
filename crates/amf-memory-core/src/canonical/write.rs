@@ -62,7 +62,10 @@ fn iso_z_opt_to_val(v: &Option<String>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn parse_ttl_s(metadata: &Map<String, Value>, top_ttl: Option<i64>) -> Result<Option<i64>, BackendError> {
+fn parse_ttl_s(
+    metadata: &Map<String, Value>,
+    top_ttl: Option<i64>,
+) -> Result<Option<i64>, BackendError> {
     let raw = match top_ttl {
         Some(t) => Some(json!(t)),
         None => metadata.get("ttl_s").filter(|v| !v.is_null()).cloned(),
@@ -75,7 +78,9 @@ fn parse_ttl_s(metadata: &Map<String, Value>, top_ttl: Option<i64>) -> Result<Op
     };
     match parsed {
         Some(sec) if sec > 0 => Ok(Some(sec)),
-        _ => Err(BackendError::unprocessable("ttl_s must be a positive integer")),
+        _ => Err(BackendError::unprocessable(
+            "ttl_s must be a positive integer",
+        )),
     }
 }
 
@@ -168,7 +173,11 @@ fn resolve_expiry(
     }
 }
 
-fn compute_expiry_values(metadata: &Map<String, Value>, ttl_s: Option<i64>, now_epoch: i64) -> (Value, Option<i64>) {
+fn compute_expiry_values(
+    metadata: &Map<String, Value>,
+    ttl_s: Option<i64>,
+    now_epoch: i64,
+) -> (Value, Option<i64>) {
     if let Some((iso, ep)) = metadata.get("expires_at").and_then(parse_timestamp_value) {
         return (Value::String(iso), Some(ep));
     }
@@ -264,7 +273,10 @@ pub fn validate_opaque_id(value: &str, field: &str) -> Result<String, BackendErr
     if trimmed.is_empty() || trimmed.len() > 128 || trimmed.starts_with('.') {
         return Err(invalid());
     }
-    if trimmed.chars().any(|ch| ch == '/' || ch == '\\' || ch.is_control()) {
+    if trimmed
+        .chars()
+        .any(|ch| ch == '/' || ch == '\\' || ch.is_control())
+    {
         return Err(invalid());
     }
     Ok(trimmed.to_string())
@@ -356,7 +368,9 @@ pub fn validate_data_for_tier(tier: &str, data: &Value) -> Vec<String> {
             } else if let Some(declared) = obj.get("type").and_then(Value::as_str) {
                 let actual = value_type_name(&obj["value"]);
                 if declared.trim() != actual {
-                    issues.push(format!("preferences.type '{declared}' != actual '{actual}'"));
+                    issues.push(format!(
+                        "preferences.type '{declared}' != actual '{actual}'"
+                    ));
                 }
             }
             check_time("valid_from", &mut issues);
@@ -370,11 +384,13 @@ pub fn validate_data_for_tier(tier: &str, data: &Value) -> Vec<String> {
             }
             if let Some(cat) = obj.get("category") {
                 if !cat.is_null() {
-                    let ok = cat
-                        .as_str()
-                        .is_some_and(|s| matches!(s, "fact" | "decision" | "constraint" | "contract"));
+                    let ok = cat.as_str().is_some_and(|s| {
+                        matches!(s, "fact" | "decision" | "constraint" | "contract")
+                    });
                     if !ok {
-                        issues.push(format!("category {cat} not in enum [fact, decision, constraint, contract]"));
+                        issues.push(format!(
+                            "category {cat} not in enum [fact, decision, constraint, contract]"
+                        ));
                     }
                 }
             }
@@ -389,7 +405,9 @@ pub fn validate_data_for_tier(tier: &str, data: &Value) -> Vec<String> {
                             })
                     });
                     if !ok {
-                        issues.push("tags not an array of <=20 non-empty strings (<=64 chars)".to_string());
+                        issues.push(
+                            "tags not an array of <=20 non-empty strings (<=64 chars)".to_string(),
+                        );
                     }
                 }
             }
@@ -423,16 +441,26 @@ pub fn validate_data_for_tier(tier: &str, data: &Value) -> Vec<String> {
             if !has_summary {
                 issues.push("stm.summary missing or blank".to_string());
             }
-            let from_u = obj.get("covers_from_turn").filter(|v| !v.is_null()).and_then(Value::as_u64);
-            let to_u = obj.get("covers_to_turn").filter(|v| !v.is_null()).and_then(Value::as_u64);
+            let from_u = obj
+                .get("covers_from_turn")
+                .filter(|v| !v.is_null())
+                .and_then(Value::as_u64);
+            let to_u = obj
+                .get("covers_to_turn")
+                .filter(|v| !v.is_null())
+                .and_then(Value::as_u64);
             if let Some(f) = obj.get("covers_from_turn").filter(|v| !v.is_null()) {
                 if from_u.filter(|n| *n >= 1).is_none() {
-                    issues.push(format!("covers_from_turn {f} invalid (expected integer >= 1)"));
+                    issues.push(format!(
+                        "covers_from_turn {f} invalid (expected integer >= 1)"
+                    ));
                 }
             }
             if let Some(to) = obj.get("covers_to_turn").filter(|v| !v.is_null()) {
                 if to_u.filter(|n| *n >= 1).is_none() {
-                    issues.push(format!("covers_to_turn {to} invalid (expected integer >= 1)"));
+                    issues.push(format!(
+                        "covers_to_turn {to} invalid (expected integer >= 1)"
+                    ));
                 }
             }
             if let (Some(f), Some(to)) = (from_u, to_u) {
@@ -445,8 +473,12 @@ pub fn validate_data_for_tier(tier: &str, data: &Value) -> Vec<String> {
             check_time("occurred_to", &mut issues);
             check_time("expires_at", &mut issues);
             if let (Some(f), Some(to)) = (
-                obj.get("occurred_from").and_then(parse_timestamp_value).map(|x| x.0),
-                obj.get("occurred_to").and_then(parse_timestamp_value).map(|x| x.0),
+                obj.get("occurred_from")
+                    .and_then(parse_timestamp_value)
+                    .map(|x| x.0),
+                obj.get("occurred_to")
+                    .and_then(parse_timestamp_value)
+                    .map(|x| x.0),
             ) {
                 if f > to {
                     issues.push("occurred_from > occurred_to".to_string());
@@ -553,7 +585,10 @@ pub fn validate_write_input(
 }
 
 fn stamp_format_audit(metadata: &mut Map<String, Value>, notes: &[String]) {
-    metadata.insert("format_repaired".to_string(), Value::Bool(!notes.is_empty()));
+    metadata.insert(
+        "format_repaired".to_string(),
+        Value::Bool(!notes.is_empty()),
+    );
     if !notes.is_empty() {
         let capped: Vec<Value> = notes
             .iter()
@@ -566,7 +601,11 @@ fn stamp_format_audit(metadata: &mut Map<String, Value>, notes: &[String]) {
     }
 }
 
-fn semantic_audit_notes(req: &WriteRequest, folded: &Map<String, Value>, text: &str) -> Vec<String> {
+fn semantic_audit_notes(
+    req: &WriteRequest,
+    folded: &Map<String, Value>,
+    text: &str,
+) -> Vec<String> {
     let mut issues = match &req.data {
         Some(d) if !d.is_null() => validate_data_for_tier("semantic", d),
         _ => {
@@ -577,7 +616,10 @@ fn semantic_audit_notes(req: &WriteRequest, folded: &Map<String, Value>, text: &
     };
     if let Some(Value::String(s)) = &req.data {
         if s.trim().is_empty() && !text.is_empty() {
-            push_note_once(&mut issues, "data string was blank; fell back to content".to_string());
+            push_note_once(
+                &mut issues,
+                "data string was blank; fell back to content".to_string(),
+            );
         }
     }
     for (field, raw) in [
@@ -587,8 +629,14 @@ fn semantic_audit_notes(req: &WriteRequest, folded: &Map<String, Value>, text: &
         ("expires_at", &req.expires_at),
     ] {
         if let Some(v) = raw {
-            if !v.is_null() && !(v.as_str().is_some_and(|s| s.trim().is_empty())) && parse_timestamp_value(v).is_none() {
-                push_note_once(&mut issues, format!("{field} not valid ISO 8601 or unix epoch"));
+            if !v.is_null()
+                && !(v.as_str().is_some_and(|s| s.trim().is_empty()))
+                && parse_timestamp_value(v).is_none()
+            {
+                push_note_once(
+                    &mut issues,
+                    format!("{field} not valid ISO 8601 or unix epoch"),
+                );
             }
         }
     }
@@ -612,13 +660,57 @@ fn stm_audit_notes(req: &WriteRequest, folded: &Map<String, Value>, summary: &st
         ("expires_at", &req.expires_at),
     ] {
         if let Some(v) = raw {
-            if !v.is_null() && !(v.as_str().is_some_and(|s| s.trim().is_empty())) && parse_timestamp_value(v).is_none() {
-                push_note_once(&mut issues, format!("{field} not valid ISO 8601 or unix epoch"));
+            if !v.is_null()
+                && !(v.as_str().is_some_and(|s| s.trim().is_empty()))
+                && parse_timestamp_value(v).is_none()
+            {
+                push_note_once(
+                    &mut issues,
+                    format!("{field} not valid ISO 8601 or unix epoch"),
+                );
             }
         }
     }
     issues.truncate(MAX_FORMAT_NOTES);
     issues
+}
+
+fn legacy_rel_fallback(
+    req: &WriteRequest,
+    metadata: &Map<String, Value>,
+    data_obj: Option<&Map<String, Value>>,
+) -> Value {
+    let s = data_obj
+        .and_then(|o| o.get("subject"))
+        .and_then(Value::as_str)
+        .or(req.subject.as_deref())
+        .or_else(|| metadata.get("subject").and_then(Value::as_str))
+        .map(str::trim)
+        .unwrap_or("");
+    let r = data_obj
+        .and_then(|o| o.get("relation"))
+        .and_then(Value::as_str)
+        .or(req.relation.as_deref())
+        .or_else(|| metadata.get("relation").and_then(Value::as_str))
+        .map(str::trim)
+        .unwrap_or("");
+    let o = data_obj
+        .and_then(|o| o.get("object").or_else(|| o.get("obj")))
+        .and_then(Value::as_str)
+        .or(req.obj.as_deref())
+        .or_else(|| {
+            metadata
+                .get("object")
+                .or_else(|| metadata.get("obj"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .unwrap_or("");
+    if !s.is_empty() && !o.is_empty() {
+        json!({"subject": s, "relation": if r.is_empty() { "related_to" } else { r }, "object": o})
+    } else {
+        Value::Null
+    }
 }
 
 fn value_display(v: &Value) -> String {
@@ -637,12 +729,9 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
     // Parse ttl from folded metadata (top-level folded via or_insert above, data.ttl_s only if metadata absent).
     let ttl_s = parse_ttl_s(&req.metadata, req.ttl_s)?;
 
-    let scope = req
-        .scope
-        .trim()
-        .to_string();
+    let scope = req.scope.trim().to_string();
     let scope = if scope.is_empty() {
-"project".to_string()
+        "project".to_string()
     } else {
         // Scope is open string label (BY_RAG supports open scope labels); default mapping above when blank.
         scope
@@ -664,18 +753,39 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
                 .and_then(|o| o.get("key"))
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .or_else(|| metadata.get("key").and_then(Value::as_str).map(str::to_string))
+                .or_else(|| {
+                    metadata
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
                 .or_else(|| req.key.clone())
                 .or_else(|| data_pair.as_ref().map(|(k, _)| k.clone()))
                 .unwrap_or_default();
             let key = normalize_pref_key(&raw_key);
             if key.is_empty() {
-                return Err(BackendError::unprocessable("preferences write requires key"));
+                return Err(BackendError::unprocessable(
+                    "preferences write requires key",
+                ));
             }
-            let requested_user = metadata.get("user_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+            let requested_user = metadata
+                .get("user_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
                 .map(str::to_string)
-                .or_else(|| req.user_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
-            let owner = resolve_private_owner(&req.actor_user_id, req.actor_role.as_deref(), requested_user.as_deref(), true)?;
+                .or_else(|| {
+                    req.user_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            let owner = resolve_private_owner(
+                &req.actor_user_id,
+                req.actor_role.as_deref(),
+                requested_user.as_deref(),
+                true,
+            )?;
 
             let value = data_obj
                 .and_then(|o| o.get("value"))
@@ -693,17 +803,23 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
                 })
                 .or_else(|| {
                     let c = req.content.trim();
-                    if c.is_empty() { None } else { Some(Value::String(c.to_string())) }
+                    if c.is_empty() {
+                        None
+                    } else {
+                        Some(Value::String(c.to_string()))
+                    }
                 })
                 .unwrap_or(Value::Null);
 
             let valid_from = time_input(data_obj, &metadata, req.valid_from.as_ref(), "valid_from");
-            let valid_until = time_input(data_obj, &metadata, req.valid_until.as_ref(), "valid_until");
+            let valid_until =
+                time_input(data_obj, &metadata, req.valid_until.as_ref(), "valid_until");
             let (valid_from, valid_until) = match (&valid_from, &valid_until) {
                 (Some(f), Some(u)) if f >= u => (None, None),
                 _ => (valid_from, valid_until),
             };
-            let explicit_expiry = time_input(data_obj, &metadata, req.expires_at.as_ref(), "expires_at");
+            let explicit_expiry =
+                time_input(data_obj, &metadata, req.expires_at.as_ref(), "expires_at");
             resolve_expiry(&mut metadata, ttl_s, explicit_expiry.as_ref());
 
             metadata.insert("key".into(), Value::String(key.clone()));
@@ -714,12 +830,14 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
             insert_time_opt(&mut metadata, "valid_until", valid_until.clone());
             metadata.insert("recorded_at".into(), Value::String(now_iso.clone()));
             metadata.insert("updated_at".into(), Value::String(now_iso.clone()));
-            metadata.entry("created_at".to_string()).or_insert_with(|| Value::String(now_iso.clone()));
-            let notes = validate_write_input("preferences", req.data.as_ref(), &metadata, &req.content);
+            metadata
+                .entry("created_at".to_string())
+                .or_insert_with(|| Value::String(now_iso.clone()));
+            let notes =
+                validate_write_input("preferences", req.data.as_ref(), &metadata, &req.content);
             stamp_format_audit(&mut metadata, &notes);
             metadata.insert("memory_kind".into(), Value::String("preference".into()));
             metadata.insert("tier".into(), Value::String("preferences".into()));
-
             let val_text = value_display(&value);
             let content_trimmed = req.content.trim();
             let body = if content_trimmed.is_empty()
@@ -741,7 +859,13 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
             data_out.insert("valid_from".into(), iso_z_opt_to_val(&valid_from));
             data_out.insert("valid_until".into(), iso_z_opt_to_val(&valid_until));
             data_out.insert("recorded_at".into(), Value::String(now_iso.clone()));
-            data_out.insert("created_at".into(), metadata.get("created_at").cloned().unwrap_or_else(|| Value::String(now_iso.clone())));
+            data_out.insert(
+                "created_at".into(),
+                metadata
+                    .get("created_at")
+                    .cloned()
+                    .unwrap_or_else(|| Value::String(now_iso.clone())),
+            );
             data_out.insert("updated_at".into(), Value::String(now_iso.clone()));
             data_out.insert("expires_at".into(), expires_iso);
             data_out.insert("entry_id".into(), Value::Null);
@@ -767,10 +891,18 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
                 .and_then(|o| o.get("text"))
                 .and_then(Value::as_str)
                 .or_else(|| data_ref.and_then(Value::as_str))
-                .or_else(|| data_obj.and_then(|o| o.get("summary")).and_then(Value::as_str))
+                .or_else(|| {
+                    data_obj
+                        .and_then(|o| o.get("summary"))
+                        .and_then(Value::as_str)
+                })
                 .or_else(|| {
                     let c = req.content.trim();
-                    if c.is_empty() { None } else { Some(c) }
+                    if c.is_empty() {
+                        None
+                    } else {
+                        Some(c)
+                    }
                 })
                 .map(str::to_string)
                 .unwrap_or_else(|| match data_ref {
@@ -779,12 +911,26 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
                 });
             let text = raw_text.trim().to_string();
             if text.is_empty() {
-                return Err(BackendError::unprocessable("semantic write requires text/content"));
+                return Err(BackendError::unprocessable(
+                    "semantic write requires text/content",
+                ));
             }
 
-            let category = category_lenient(data_obj.and_then(|o| o.get("category")).or_else(|| metadata.get("category")));
-            let tags = tags_lenient(data_obj.and_then(|o| o.get("tags")).or_else(|| metadata.get("tags")));
-            let importance = importance_lenient(data_obj.and_then(|o| o.get("importance")).or_else(|| metadata.get("importance")));
+            let category = category_lenient(
+                data_obj
+                    .and_then(|o| o.get("category"))
+                    .or_else(|| metadata.get("category")),
+            );
+            let tags = tags_lenient(
+                data_obj
+                    .and_then(|o| o.get("tags"))
+                    .or_else(|| metadata.get("tags")),
+            );
+            let importance = importance_lenient(
+                data_obj
+                    .and_then(|o| o.get("importance"))
+                    .or_else(|| metadata.get("importance")),
+            );
             let source = data_obj
                 .and_then(|o| o.get("source"))
                 .or_else(|| metadata.get("source"))
@@ -800,27 +946,56 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .or_else(|| metadata.get("user_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-                .or_else(|| req.user_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-                .or_else(|| req.actor_user_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .or_else(|| {
+                    metadata
+                        .get("user_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    req.user_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    req.actor_user_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
                 .unwrap_or_default();
 
-            let occurred_at = time_input(data_obj, &metadata, req.occurred_at.as_ref(), "occurred_at");
+            let occurred_at =
+                time_input(data_obj, &metadata, req.occurred_at.as_ref(), "occurred_at");
             let valid_from = time_input(data_obj, &metadata, req.valid_from.as_ref(), "valid_from");
-            let valid_until = time_input(data_obj, &metadata, req.valid_until.as_ref(), "valid_until");
+            let valid_until =
+                time_input(data_obj, &metadata, req.valid_until.as_ref(), "valid_until");
             let (valid_from, valid_until) = match (&valid_from, &valid_until) {
                 (Some(f), Some(u)) if f >= u => (None, None),
                 _ => (valid_from, valid_until),
             };
-            let explicit_expiry = time_input(data_obj, &metadata, req.expires_at.as_ref(), "expires_at");
+            let explicit_expiry =
+                time_input(data_obj, &metadata, req.expires_at.as_ref(), "expires_at");
             resolve_expiry(&mut metadata, ttl_s, explicit_expiry.as_ref());
 
             let supersedes = salvage_supersedes_lenient(
-                data_obj.and_then(|o| o.get("supersedes")).or_else(|| metadata.get("supersedes")),
+                data_obj
+                    .and_then(|o| o.get("supersedes"))
+                    .or_else(|| metadata.get("supersedes")),
             );
-            let (relationship, relationship_text) = salvage_relationship(
-                data_obj.and_then(|o| o.get("relationship")).or_else(|| metadata.get("relationship")).unwrap_or(&Value::Null),
-            );
+            let rel_raw = match data_obj.and_then(|o| o.get("relationship")) {
+                Some(v) => v.clone(),
+                None => match metadata.get("relationship") {
+                    Some(v) => v.clone(),
+                    None => legacy_rel_fallback(req, &metadata, data_obj),
+                },
+            };
+            let (relationship, relationship_text) = salvage_relationship(&rel_raw);
             metadata.insert("relationship".into(), relationship.clone());
             if let Some(raw_rel) = relationship_text {
                 metadata.insert("relationship_text".into(), Value::String(raw_rel));
@@ -841,7 +1016,9 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
             insert_time_opt(&mut metadata, "valid_until", valid_until.clone());
             metadata.insert("recorded_at".into(), Value::String(now_iso.clone()));
             metadata.insert("supersedes".into(), json!(supersedes));
-            metadata.entry("created_at".to_string()).or_insert_with(|| Value::String(now_iso.clone()));
+            metadata
+                .entry("created_at".to_string())
+                .or_insert_with(|| Value::String(now_iso.clone()));
             let notes = semantic_audit_notes(req, &fold_write_metadata(req), &text);
             stamp_format_audit(&mut metadata, &notes);
             metadata.insert("memory_kind".into(), Value::String("semantic_fact".into()));
@@ -859,7 +1036,13 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
             data_out.insert("valid_from".into(), iso_z_opt_to_val(&valid_from));
             data_out.insert("valid_until".into(), iso_z_opt_to_val(&valid_until));
             data_out.insert("recorded_at".into(), Value::String(now_iso.clone()));
-            data_out.insert("created_at".into(), metadata.get("created_at").cloned().unwrap_or_else(|| Value::String(now_iso.clone())));
+            data_out.insert(
+                "created_at".into(),
+                metadata
+                    .get("created_at")
+                    .cloned()
+                    .unwrap_or_else(|| Value::String(now_iso.clone())),
+            );
             data_out.insert("expires_at".into(), expires_iso);
             data_out.insert("supersedes".into(), json!(supersedes));
             data_out.insert("relationship".into(), relationship);
@@ -883,7 +1066,10 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
         _ => {
             // stm
             let data_ref = req.data.as_ref().filter(|v| !v.is_null());
-            let nested_ref = metadata.get("stm_summary").and_then(Value::as_object).cloned();
+            let nested_ref = metadata
+                .get("stm_summary")
+                .and_then(Value::as_object)
+                .cloned();
             let nested = nested_ref.as_ref();
 
             let raw_conv = data_obj
@@ -896,10 +1082,24 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
             let conversation_id = validate_opaque_id(&raw_conv, "conversation_id")
                 .map_err(|_| BackendError::unprocessable("stm write requires conversation_id"))?;
 
-            let requested_user = metadata.get("user_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+            let requested_user = metadata
+                .get("user_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
                 .map(str::to_string)
-                .or_else(|| req.user_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
-            let owner = resolve_private_owner(&req.actor_user_id, req.actor_role.as_deref(), requested_user.as_deref(), true)?;
+                .or_else(|| {
+                    req.user_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            let owner = resolve_private_owner(
+                &req.actor_user_id,
+                req.actor_role.as_deref(),
+                requested_user.as_deref(),
+                true,
+            )?;
 
             let content_trimmed = req.content.trim();
             let raw_summary = data_obj
@@ -907,8 +1107,16 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
                 .and_then(Value::as_str)
                 .or_else(|| data_ref.and_then(Value::as_str))
                 .or_else(|| data_obj.and_then(|o| o.get("text")).and_then(Value::as_str))
-                .or_else(|| nested.and_then(|o| o.get("final_answer")).and_then(Value::as_str))
-                .or_else(|| nested.and_then(|o| o.get("summary")).and_then(Value::as_str))
+                .or_else(|| {
+                    nested
+                        .and_then(|o| o.get("final_answer"))
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| {
+                    nested
+                        .and_then(|o| o.get("summary"))
+                        .and_then(Value::as_str)
+                })
                 .or_else(|| metadata.get("summary").and_then(Value::as_str))
                 .map(str::to_string)
                 .filter(|s| !s.trim().is_empty())
@@ -924,44 +1132,78 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
                 });
             let summary = raw_summary.trim().to_string();
             if summary.is_empty() {
-                return Err(BackendError::unprocessable("stm write requires summary/content"));
+                return Err(BackendError::unprocessable(
+                    "stm write requires summary/content",
+                ));
             }
 
-            let (covers_from_turn, covers_to_turn, round_id_str) = salvage_turn_range(data_obj, &metadata);
+            let (covers_from_turn, covers_to_turn, round_id_str) =
+                salvage_turn_range(data_obj, &metadata);
             let key_points = salvage_key_points(
                 data_obj
                     .and_then(|o| o.get("key_points"))
                     .or_else(|| metadata.get("key_points"))
                     .or_else(|| nested.and_then(|o| o.get("key_points"))),
             );
-            let occurred_from = time_input(data_obj, &metadata, req.occurred_from.as_ref(), "occurred_from");
-            let occurred_to = time_input(data_obj, &metadata, req.occurred_to.as_ref(), "occurred_to");
+            let occurred_from = time_input(
+                data_obj,
+                &metadata,
+                req.occurred_from.as_ref(),
+                "occurred_from",
+            );
+            let occurred_to =
+                time_input(data_obj, &metadata, req.occurred_to.as_ref(), "occurred_to");
             let (occurred_from, occurred_to) = match (&occurred_from, &occurred_to) {
                 (Some(f), Some(t)) if f > t => (None, None),
                 _ => (occurred_from, occurred_to),
             };
-            let occurred_at = time_input(data_obj, &metadata, req.occurred_at.as_ref(), "occurred_at").or_else(|| occurred_to.clone());
-            let explicit_expiry = time_input(data_obj, &metadata, req.expires_at.as_ref(), "expires_at");
+            let occurred_at =
+                time_input(data_obj, &metadata, req.occurred_at.as_ref(), "occurred_at")
+                    .or_else(|| occurred_to.clone());
+            let explicit_expiry =
+                time_input(data_obj, &metadata, req.expires_at.as_ref(), "expires_at");
             resolve_expiry(&mut metadata, ttl_s, explicit_expiry.as_ref());
 
             let supersedes = salvage_supersedes_lenient(
-                data_obj.and_then(|o| o.get("supersedes")).or_else(|| metadata.get("supersedes")),
+                data_obj
+                    .and_then(|o| o.get("supersedes"))
+                    .or_else(|| metadata.get("supersedes")),
             );
-            let (relationship, relationship_text) = salvage_relationship(
-                data_obj.and_then(|o| o.get("relationship")).or_else(|| metadata.get("relationship")).unwrap_or(&Value::Null),
-            );
+            let rel_raw = match data_obj.and_then(|o| o.get("relationship")) {
+                Some(v) => v.clone(),
+                None => match metadata.get("relationship") {
+                    Some(v) => v.clone(),
+                    None => legacy_rel_fallback(req, &metadata, data_obj),
+                },
+            };
+            let (relationship, relationship_text) = salvage_relationship(&rel_raw);
             metadata.insert("relationship".into(), relationship.clone());
             if let Some(raw_rel) = relationship_text {
                 metadata.insert("relationship_text".into(), Value::String(raw_rel));
             }
 
             metadata.insert("summary".into(), Value::String(summary.clone()));
-            metadata.insert("conversation_id".into(), Value::String(conversation_id.clone()));
+            metadata.insert(
+                "conversation_id".into(),
+                Value::String(conversation_id.clone()),
+            );
             metadata.insert("user_id".into(), Value::String(owner.clone()));
             metadata.insert("key_points".into(), json!(key_points));
-            metadata.insert("covers_from_turn".into(), covers_from_turn.map(|v| json!(v)).unwrap_or(Value::Null));
-            metadata.insert("covers_to_turn".into(), covers_to_turn.map(|v| json!(v)).unwrap_or(Value::Null));
-            metadata.insert("round_id".into(), round_id_str.clone().map(Value::String).unwrap_or(Value::Null));
+            metadata.insert(
+                "covers_from_turn".into(),
+                covers_from_turn.map(|v| json!(v)).unwrap_or(Value::Null),
+            );
+            metadata.insert(
+                "covers_to_turn".into(),
+                covers_to_turn.map(|v| json!(v)).unwrap_or(Value::Null),
+            );
+            metadata.insert(
+                "round_id".into(),
+                round_id_str
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
             insert_time_opt(&mut metadata, "occurred_at", occurred_at.clone());
             insert_time_opt(&mut metadata, "occurred_from", occurred_from.clone());
             insert_time_opt(&mut metadata, "occurred_to", occurred_to.clone());
@@ -975,18 +1217,35 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
             stm_summary.insert("summary".into(), Value::String(summary.clone()));
             stm_summary.insert("final_answer".into(), Value::String(summary.clone()));
             stm_summary.insert("content".into(), Value::String(summary.clone()));
-            stm_summary.insert("covers_from_turn".into(), covers_from_turn.map(|v| json!(v)).unwrap_or(Value::Null));
-            stm_summary.insert("covers_to_turn".into(), covers_to_turn.map(|v| json!(v)).unwrap_or(Value::Null));
-            stm_summary.insert("round_id".into(), round_id_str.clone().map(Value::String).unwrap_or(Value::Null));
+            stm_summary.insert(
+                "covers_from_turn".into(),
+                covers_from_turn.map(|v| json!(v)).unwrap_or(Value::Null),
+            );
+            stm_summary.insert(
+                "covers_to_turn".into(),
+                covers_to_turn.map(|v| json!(v)).unwrap_or(Value::Null),
+            );
+            stm_summary.insert(
+                "round_id".into(),
+                round_id_str
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
             stm_summary.insert("key_points".into(), json!(key_points));
-            stm_summary.insert("conversation_id".into(), Value::String(conversation_id.clone()));
+            stm_summary.insert(
+                "conversation_id".into(),
+                Value::String(conversation_id.clone()),
+            );
             insert_time_opt(&mut stm_summary, "occurred_at", occurred_at.clone());
             insert_time_opt(&mut stm_summary, "occurred_from", occurred_from.clone());
             insert_time_opt(&mut stm_summary, "occurred_to", occurred_to.clone());
             stm_summary.insert("relationship".into(), relationship.clone());
             metadata.insert("stm_summary".into(), Value::Object(stm_summary));
             metadata.insert("supersedes".into(), json!(supersedes));
-            metadata.entry("created_at".to_string()).or_insert_with(|| Value::String(now_iso.clone()));
+            metadata
+                .entry("created_at".to_string())
+                .or_insert_with(|| Value::String(now_iso.clone()));
 
             let folded_for_notes = fold_write_metadata(req);
             let notes = stm_audit_notes(req, &folded_for_notes, &summary);
@@ -998,16 +1257,34 @@ pub fn normalize_write(req: &WriteRequest) -> Result<NormalizedWrite, BackendErr
             let mut data_out = Map::new();
             data_out.insert("summary".into(), Value::String(summary.clone()));
             data_out.insert("content".into(), Value::String(summary.clone()));
-            data_out.insert("covers_from_turn".into(), covers_from_turn.map(|v| json!(v)).unwrap_or(Value::Null));
-            data_out.insert("covers_to_turn".into(), covers_to_turn.map(|v| json!(v)).unwrap_or(Value::Null));
-            data_out.insert("round_id".into(), round_id_str.map(Value::String).unwrap_or(Value::Null));
-            data_out.insert("conversation_id".into(), Value::String(conversation_id.clone()));
+            data_out.insert(
+                "covers_from_turn".into(),
+                covers_from_turn.map(|v| json!(v)).unwrap_or(Value::Null),
+            );
+            data_out.insert(
+                "covers_to_turn".into(),
+                covers_to_turn.map(|v| json!(v)).unwrap_or(Value::Null),
+            );
+            data_out.insert(
+                "round_id".into(),
+                round_id_str.map(Value::String).unwrap_or(Value::Null),
+            );
+            data_out.insert(
+                "conversation_id".into(),
+                Value::String(conversation_id.clone()),
+            );
             data_out.insert("key_points".into(), json!(key_points));
             data_out.insert("occurred_at".into(), iso_z_opt_to_val(&occurred_at));
             data_out.insert("occurred_from".into(), iso_z_opt_to_val(&occurred_from));
             data_out.insert("occurred_to".into(), iso_z_opt_to_val(&occurred_to));
             data_out.insert("recorded_at".into(), Value::String(now_iso.clone()));
-            data_out.insert("created_at".into(), metadata.get("created_at").cloned().unwrap_or_else(|| Value::String(now_iso.clone())));
+            data_out.insert(
+                "created_at".into(),
+                metadata
+                    .get("created_at")
+                    .cloned()
+                    .unwrap_or_else(|| Value::String(now_iso.clone())),
+            );
             data_out.insert("expires_at".into(), expires_iso);
             data_out.insert("relationship".into(), relationship);
             data_out.insert("entry_id".into(), Value::Null);

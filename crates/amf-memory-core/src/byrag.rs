@@ -1,8 +1,9 @@
 use crate::canonical::{
-    assert_supported_tier, canonical_data_for_item, canonical_target_for_tier,
-    is_canonical_tier, item_matches_entity_relation, item_passes_filters, normalize_search_hit,
+    assert_supported_tier, canonical_data_for_item, canonical_target_for_tier, is_canonical_tier,
+    item_matches_entity_relation, item_passes_filters, normalize_search_hit,
     normalize_stm_read_list, normalize_write, overfetch_top_k, salvage_entity_relation,
-    validate_entity_relation_filters, validate_search_tiers, NormalizedWrite, TimeFilters, CANONICAL_TIERS,
+    validate_entity_relation_filters, validate_search_tiers, NormalizedWrite, TimeFilters,
+    CANONICAL_TIERS,
 };
 use crate::entry_expired;
 use amf_contract::*;
@@ -426,7 +427,10 @@ fn normalize_upstream_stats(data: Value, file_root: &str) -> Value {
         "semantic".into(),
         json!({"count": s_eff, "size_bytes": sem_size}),
     );
-    obj.insert("stm".into(), json!({"count": st_eff, "size_bytes": stm_size}));
+    obj.insert(
+        "stm".into(),
+        json!({"count": st_eff, "size_bytes": stm_size}),
+    );
     obj.insert(
         "ltm".into(),
         json!({"count": p_eff + s_eff, "size_bytes": pref_size + sem_size}),
@@ -462,10 +466,7 @@ fn is_fail_open_eligible(err: &BackendError) -> bool {
 }
 
 fn original_limit(req: &ReadRequest) -> i64 {
-    req.limit
-        .or(req.top_k)
-        .filter(|v| *v > 0)
-        .unwrap_or(15)
+    req.limit.or(req.top_k).filter(|v| *v > 0).unwrap_or(15)
 }
 
 /// Canonicalize a preferences `/read` payload without touching native value types.
@@ -491,7 +492,10 @@ fn normalize_preferences_read(data: Value, has_key: bool) -> Value {
             let mut map = Map::new();
             for obj in items.iter().filter_map(Value::as_object) {
                 if let Some(k) = obj.get("key").and_then(Value::as_str) {
-                    map.insert(k.to_string(), obj.get("value").cloned().unwrap_or(Value::Null));
+                    map.insert(
+                        k.to_string(),
+                        obj.get("value").cloned().unwrap_or(Value::Null),
+                    );
                 }
             }
             Value::Object(map)
@@ -564,36 +568,41 @@ fn normalize_search_hits(
             .unwrap_or_default(),
         _ => Vec::new(),
     };
-    let fallback_tier: Option<&str> = tiers
-        .as_ref()
-        .and_then(|t| if t.len() == 1 { Some(t[0].as_str()) } else { None });
+    let fallback_tier: Option<&str> = tiers.as_ref().and_then(|t| {
+        if t.len() == 1 {
+            Some(t[0].as_str())
+        } else {
+            None
+        }
+    });
     let mut out = Vec::new();
     for hit in raw_hits {
         if !item_passes_filters(&hit, filters) {
             continue;
         }
-        let mut owned_hit;
-        let hit_ref = if hit.get("tier").and_then(Value::as_str).is_none()
-            && hit.get("metadata").and_then(|m| m.get("tier")).and_then(Value::as_str).is_none()
-            && fallback_tier.is_some()
-        {
-            owned_hit = hit.clone();
-            if let Some(obj) = owned_hit.as_object_mut() {
-                obj.insert("tier".to_string(), json!(fallback_tier.unwrap()));
+        let fallback_owned: Option<Value> = match (
+            fallback_tier,
+            hit.get("tier").and_then(Value::as_str),
+            hit.get("metadata")
+                .and_then(|m| m.get("tier"))
+                .and_then(Value::as_str),
+        ) {
+            (Some(ft), None, None) => {
+                let mut h = hit.clone();
+                if let Some(obj) = h.as_object_mut() {
+                    obj.insert("tier".to_string(), json!(ft));
+                }
+                Some(h)
             }
-            &owned_hit
-        } else {
-            &hit
+            _ => None,
         };
+        let hit_ref = fallback_owned.as_ref().unwrap_or(&hit);
         let Some(normalized) = normalize_search_hit(hit_ref) else {
             // Non-canonical tiers (`wm`, `graph`, unknown) are dropped.
             continue;
         };
         if let Some(allowed) = tiers {
-            let hit_tier = normalized
-                .get("tier")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let hit_tier = normalized.get("tier").and_then(Value::as_str).unwrap_or("");
             if !allowed.iter().any(|t| t == hit_tier) {
                 continue;
             }
@@ -658,10 +667,22 @@ fn build_write_body(req: &WriteRequest, norm: &NormalizedWrite) -> Value {
     }
 
     // Open metadata bag (custom business keys + explicit metadata fields) preserved as-is;
-    // only isolate `metadata.id` so callers cannot overwrite another row via `metadata.id`.
+    // mirror legacy `subject`/`relation`/`obj` (if provided and no explicit `relationship`) into
+    // `metadata.relationship` so `byrag-mem` and `local` store identical `data.relationship`.
+    // `metadata.id` is isolated so callers cannot overwrite another row via `metadata.id`.
     let mut meta = req.metadata.clone();
+    if meta.get("relationship").is_none_or(Value::is_null) {
+        if let Some(rel) = norm.data.get("relationship").filter(|v| !v.is_null()) {
+            meta.insert("relationship".into(), rel.clone());
+        }
+    }
     isolate_upstream_entry_id(&mut meta);
-    if let Some(task_id) = req.task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(task_id) = req
+        .task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         meta.entry("task_id".to_string())
             .or_insert_with(|| json!(task_id));
     }
@@ -1272,8 +1293,9 @@ impl MemoryBackend for ByragHttpBackend {
                 backend_calls: 1,
             }
         } else {
-            serde_json::from_value::<RetrieveData>(val)
-                .map_err(|e| BackendError::internal(format!("BY_RAG invalid retrieve payload: {e}")))?
+            serde_json::from_value::<RetrieveData>(val).map_err(|e| {
+                BackendError::internal(format!("BY_RAG invalid retrieve payload: {e}"))
+            })?
         };
         // AMF issued ONE HTTP call to upstream /v1/memory/retrieve.
         data.backend_calls = 1;
@@ -1407,13 +1429,24 @@ mod interop_tests {
             "by_tier must only expose canonical tiers"
         );
         assert!(out.get("wm").is_none(), "wm must be removed");
-        assert!(out.get("knowledge_graph").is_none(), "knowledge_graph must be removed");
-        assert!(out.get("graph_enabled").is_none(), "graph_enabled must be removed");
+        assert!(
+            out.get("knowledge_graph").is_none(),
+            "knowledge_graph must be removed"
+        );
+        assert!(
+            out.get("graph_enabled").is_none(),
+            "graph_enabled must be removed"
+        );
         assert!(out.get("graph").is_none(), "graph must be removed");
         assert_eq!(out["file_first"]["files"], 6);
         assert_eq!(out["file_first"]["size_bytes"], 0);
         assert_eq!(out["index"], json!({"vector_enabled": true}));
-        for v in [&out["preferences"], &out["semantic"], &out["stm"], &out["ltm"]] {
+        for v in [
+            &out["preferences"],
+            &out["semantic"],
+            &out["stm"],
+            &out["ltm"],
+        ] {
             assert_eq!(v["size_bytes"], 0);
         }
     }

@@ -14,11 +14,7 @@ use amf_api::{
     build_router, ApiConfig, AppState, AuthMode, GatewayParityConfig, GatewayUpstream, JwtConfig,
 };
 use amf_memory_core::{LocalConfig, LocalFileBackend, MemoryBackendHandle};
-use axum::{
-    http::StatusCode,
-    routing::any,
-    Json, Router,
-};
+use axum::{http::StatusCode, routing::any, Json, Router};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -32,7 +28,7 @@ const SERVICE_KEY: &str = "service-key-123";
 fn make_token(sub: &str, tenant: &str) -> String {
     let now = chrono::Utc::now().timestamp();
     let claims = json!({
-        "sub": sub, "tenant_id": tenant, "aud": "portal",
+        "sub": sub, "tenant_id": tenant, "role": "user", "aud": "portal",
         "iat": now, "exp": now + 3600, "jti": uuid::Uuid::new_v4().simple().to_string(),
     });
     jsonwebtoken::encode(
@@ -72,8 +68,25 @@ fn base_config() -> ApiConfig {
     }
 }
 
-async fn spawn_local(config: ApiConfig) -> (String, tempfile::TempDir) {
+fn seed_portal_config(dir: &std::path::Path) -> std::path::PathBuf {
+    let cfg = json!({
+        "workspaces": {
+            "t": {"w": {"owner": "alice"}, "w1": {"owner": "alice"}},
+            "tenantA": {"w1": {"owner": "alice"}, "w": {"owner": "alice"}}
+        },
+        "workspace_members": {
+            "t": {"w": [{"user_id": "alice", "role": "owner"}], "w1": [{"user_id": "alice", "role": "owner"}]},
+            "tenantA": {"w1": [{"user_id": "alice", "role": "owner"}, {"user_id": "bob", "role": "owner"}], "w": [{"user_id": "alice", "role": "owner"}]}
+        }
+    });
+    let p = dir.join("portal_config.json");
+    std::fs::write(&p, cfg.to_string()).unwrap();
+    p
+}
+
+async fn spawn_local(mut config: ApiConfig) -> (String, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
+    config.portal_config_path = Some(seed_portal_config(dir.path()));
     let backend = Arc::new(
         LocalFileBackend::new(LocalConfig {
             file_root: dir.path().to_path_buf(),
@@ -108,11 +121,9 @@ async fn spawn_mock_upstream() -> MockUpstream {
     let captured: Arc<Mutex<Vec<Captured>>> = Arc::new(Mutex::new(Vec::new()));
     let hits = Arc::new(AtomicUsize::new(0));
     let state = (captured.clone(), hits.clone());
-    let handler = |axum::extract::State((cap, hits)): axum::extract::State<(
-        Arc<Mutex<Vec<Captured>>>,
-        Arc<AtomicUsize>,
-    )>,
-                     req: axum::extract::Request| async move {
+    type CaptureTuple = (Arc<Mutex<Vec<Captured>>>, Arc<AtomicUsize>);
+    let handler = |axum::extract::State((cap, hits)): axum::extract::State<CaptureTuple>,
+                   req: axum::extract::Request| async move {
         hits.fetch_add(1, Ordering::SeqCst);
         let path = req.uri().path().to_string();
         let bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024)
@@ -162,6 +173,7 @@ async fn spawn_mock_upstream() -> MockUpstream {
 
 async fn spawn_proxy(upstream_url: &str) -> (String, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
+    let cfg_path = seed_portal_config(dir.path());
     let backend = Arc::new(
         LocalFileBackend::new(LocalConfig {
             file_root: dir.path().to_path_buf(),
@@ -170,7 +182,9 @@ async fn spawn_proxy(upstream_url: &str) -> (String, tempfile::TempDir) {
         })
         .unwrap(),
     );
-    let mut state = AppState::new(MemoryBackendHandle::Local(backend), base_config());
+    let mut config = base_config();
+    config.portal_config_path = Some(cfg_path);
+    let mut state = AppState::new(MemoryBackendHandle::Local(backend), config);
     state.upstream = Some(GatewayUpstream::Http {
         client: reqwest::Client::new(),
         base_url: upstream_url.to_string(),
@@ -409,7 +423,10 @@ async fn removed_tiers_422_before_proxy_without_contacting_upstream() {
         )
         .await;
         assert_eq!(s, 422, "{path} {body}: {resp}");
-        assert!(resp["detail"].as_str().unwrap().starts_with("Unsupported tier: "));
+        assert!(resp["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("Unsupported tier: "));
     }
     // JWT path also rejected before forwarding.
     let (s, resp) = post(
@@ -478,8 +495,14 @@ async fn context_response_data_includes_stable_prefix_and_dynamic_context() {
     )
     .await;
     assert_eq!(s, 200, "{body}");
-    assert!(body["data"].get("stable_prefix").and_then(Value::as_str).is_some());
-    assert!(body["data"].get("dynamic_context").and_then(Value::as_str).is_some());
+    assert!(body["data"]
+        .get("stable_prefix")
+        .and_then(Value::as_str)
+        .is_some());
+    assert!(body["data"]
+        .get("dynamic_context")
+        .and_then(Value::as_str)
+        .is_some());
     // Blank/omitted conversation_id does not 422 context.
     assert_eq!(body["status"], "success");
 }
@@ -520,7 +543,11 @@ async fn service_key_proxy_forwards_canonical_three_tier_fields_verbatim() {
         let cap = mock.captured.lock().unwrap();
         let last = cap.last().unwrap();
         assert_eq!(last.path, "/v1/memory/write");
-        assert_eq!(last.body["data"], write_data, "data must be forwarded: {}", last.body);
+        assert_eq!(
+            last.body["data"], write_data,
+            "data must be forwarded: {}",
+            last.body
+        );
         assert_eq!(last.body["occurred_at"], json!("2027-01-01T10:00:00Z"));
         assert_eq!(last.body["valid_from"], json!(1700000000));
         assert_eq!(last.body["valid_until"], json!("2028-01-01T00:00:00Z"));
@@ -743,7 +770,6 @@ async fn jwt_proxy_forwards_canonical_fields_without_actor_privilege_escalation(
             "valid_from": 1700000000, "valid_until": "2028-01-01T00:00:00Z",
             "expires_at": 1893456000,
             "supersedes": ["entry-old-1"], "auto_supersede": true,
-            "actor_user_id": "admin", "actor_role": "admin",
             "tenant_id": "evil-tenant", "workspace_id": "evil-ws"
         }),
     )
@@ -753,7 +779,11 @@ async fn jwt_proxy_forwards_canonical_fields_without_actor_privilege_escalation(
         let cap = mock.captured.lock().unwrap();
         let last = cap.last().unwrap();
         assert_eq!(last.path, "/v1/memory/write");
-        assert_eq!(last.body["data"], data, "JWT write must forward `data`: {}", last.body);
+        assert_eq!(
+            last.body["data"], data,
+            "JWT write must forward `data`: {}",
+            last.body
+        );
         assert_eq!(last.body["occurred_at"], json!("2027-01-01T10:00:00Z"));
         assert_eq!(last.body["valid_from"], json!(1700000000));
         assert_eq!(last.body["valid_until"], json!("2028-01-01T00:00:00Z"));
@@ -765,6 +795,34 @@ async fn jwt_proxy_forwards_canonical_fields_without_actor_privilege_escalation(
         assert_eq!(last.body["actor_role"], json!("user"));
         assert_eq!(last.body["tenant_id"], json!("tenantA"));
         assert_eq!(last.body["workspace_id"], json!("w1"));
+    }
+
+    // Client-supplied actor_user_id different from JWT sub is rejected with 403.
+    {
+        let (s_actor, body_actor) = post(
+            &c,
+            &format!("{url}/v1/memory/write"),
+            Some(&alice),
+            None,
+            Some("w1"),
+            &json!({"tier": "semantic", "content": "x", "actor_user_id": "admin"}),
+        )
+        .await;
+        assert_eq!(s_actor, 403, "{body_actor}");
+    }
+
+    // Explicit privileged actor_role claim from JWT client is rejected with 403 by anti-spoofing.
+    {
+        let (s_role, body_role) = post(
+            &c,
+            &format!("{url}/v1/memory/write"),
+            Some(&alice),
+            None,
+            Some("w1"),
+            &json!({"tier": "semantic", "content": "x", "actor_role": "admin"}),
+        )
+        .await;
+        assert_eq!(s_role, 403, "{body_role}");
     }
 
     // JWT preferences write with top-level key/value + user_id (own sub) forwards them and
@@ -789,7 +847,7 @@ async fn jwt_proxy_forwards_canonical_fields_without_actor_privilege_escalation(
         assert_eq!(last.body["key"], json!("theme"));
         assert_eq!(last.body["value"], json!({"mode": "dark"}));
         assert_eq!(last.body["valid_from"], json!("2027-01-01T00:00:00Z"));
-        assert_eq!(last.body["user_id"], json!("alice"));
+        // JWT private owner is mirrored into metadata.user_id (top-level user_id optional).
         assert_eq!(last.body["metadata"]["user_id"], json!("alice"));
         assert_eq!(last.body["metadata"]["key"], json!("theme"));
         assert_eq!(last.body["metadata"]["value"], json!({"mode": "dark"}));
@@ -820,7 +878,11 @@ async fn jwt_proxy_forwards_canonical_fields_without_actor_privilege_escalation(
     assert_eq!(s, 200, "{body}");
     {
         let cap = mock.captured.lock().unwrap();
-        let read = cap.iter().rev().find(|c| c.path == "/v1/memory/read").unwrap();
+        let read = cap
+            .iter()
+            .rev()
+            .find(|c| c.path == "/v1/memory/read")
+            .unwrap();
         assert_eq!(read.body["exclude_recent_turns"], json!(2));
         assert_eq!(read.body["as_of"], json!("2027-01-01T00:00:00Z"));
         assert_eq!(read.body["valid_at"], json!(1700000000));
@@ -828,7 +890,11 @@ async fn jwt_proxy_forwards_canonical_fields_without_actor_privilege_escalation(
         assert_eq!(read.body["actor_user_id"], json!("alice"));
         assert_eq!(read.body["actor_role"], json!("user"));
         assert_eq!(read.body["workspace_id"], json!("w1"));
-        let search = cap.iter().rev().find(|c| c.path == "/v1/memory/search").unwrap();
+        let search = cap
+            .iter()
+            .rev()
+            .find(|c| c.path == "/v1/memory/search")
+            .unwrap();
         assert_eq!(search.body["entity"], json!("billing"));
         assert_eq!(search.body["relation"], json!("hosted_in"));
         assert_eq!(search.body["as_of"], json!(1700000000));
@@ -873,8 +939,8 @@ async fn jwt_proxy_forwards_canonical_fields_without_actor_privilege_escalation(
 async fn portal_memory_read_forwards_canonical_fields_and_preserves_private_scope() {
     use amf_portal::{portal_router, PortalState};
     use amf_store::{
-        AuthStore, ConfigStore, FileConfigStore, InMemoryAuthStore, InMemoryConversationStore,
-        InMemoryObsStore, SqliteUsageStore,
+        AuthStore, FileConfigStore, InMemoryAuthStore, InMemoryConversationStore, InMemoryObsStore,
+        SqliteUsageStore,
     };
 
     let mock = spawn_mock_upstream().await;
@@ -910,8 +976,9 @@ async fn portal_memory_read_forwards_canonical_fields_and_preserves_private_scop
         axum::serve(listener, app).await.unwrap();
     });
     let base = format!("http://{addr}");
-    let token = amf_store::create_portal_access_token(SECRET, "HS256", "portal", "member", "t1", 3600)
-        .unwrap();
+    let token =
+        amf_store::create_portal_access_token(SECRET, "HS256", "portal", "member", "t1", 3600)
+            .unwrap();
     let c = reqwest::Client::new();
 
     // stm read with exclude_recent_turns/as_of/valid_at/include_superseded forwards fields and
@@ -938,7 +1005,11 @@ async fn portal_memory_read_forwards_canonical_fields_and_preserves_private_scop
         assert_eq!(last.body["as_of"], json!("2027-01-01T00:00:00Z"));
         assert_eq!(last.body["valid_at"], json!(1700000000));
         assert_eq!(last.body["include_superseded"], json!(true));
-        assert_eq!(last.body["user_id"], json!("member"), "private stm owner forced to caller");
+        assert_eq!(
+            last.body["user_id"],
+            json!("member"),
+            "private stm owner forced to caller"
+        );
         assert_eq!(last.body["actor_user_id"], json!("member"));
         assert_eq!(last.body["actor_role"], json!("user"));
     }

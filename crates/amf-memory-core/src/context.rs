@@ -252,9 +252,7 @@ fn unwrap_data(value: &Value) -> &Value {
 
 /// Item view: the canonical per-item `data` object when present, else the item.
 fn item_view(item: &Value) -> &Value {
-    item.get("data")
-        .filter(|d| d.is_object())
-        .unwrap_or(item)
+    item.get("data").filter(|d| d.is_object()).unwrap_or(item)
 }
 
 fn view_str<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
@@ -361,8 +359,16 @@ fn hint_relationship(item: &Value) -> String {
     let Some(rel) = view_val(item, "relationship").and_then(Value::as_object) else {
         return String::new();
     };
-    let s = rel.get("subject").and_then(Value::as_str).map(str::trim).unwrap_or("");
-    let r = rel.get("relation").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let s = rel
+        .get("subject")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let r = rel
+        .get("relation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
     let o = rel
         .get("object")
         .or_else(|| rel.get("obj"))
@@ -398,8 +404,16 @@ fn hit_context_text(hit: &Value) -> String {
     }
     // Legacy shape: relationship triple `metadata.subject/relation/obj` (no `text`).
     if let Some(m) = hit.get("metadata").and_then(|m| m.as_object()) {
-        let s = m.get("subject").and_then(|v| v.as_str()).unwrap_or("").trim();
-        let r = m.get("relation").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let s = m
+            .get("subject")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let r = m
+            .get("relation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
         let o = m.get("obj").and_then(|v| v.as_str()).unwrap_or("").trim();
         if !s.is_empty() && !r.is_empty() && !o.is_empty() {
             return format!("{s} -[{r}]-> {o}");
@@ -560,7 +574,12 @@ fn stm_sort_key(item: &Value) -> (bool, i64, String, String) {
     let from_turn = view_i64(item, "covers_from_turn");
     let recorded = view_str(item, "recorded_at").unwrap_or("").to_string();
     let created = view_str(item, "created_at").unwrap_or("").to_string();
-    (from_turn.is_none(), from_turn.unwrap_or(0), recorded, created)
+    (
+        from_turn.is_none(),
+        from_turn.unwrap_or(0),
+        recorded,
+        created,
+    )
 }
 
 /// Chronological (oldest → newest) STM chunk summaries, each rendered ONCE.
@@ -617,7 +636,11 @@ fn format_stm_section(data: Option<&Value>, filters: &TimeFilters) -> String {
 
 /// Semantic hits: `hit.data.text` (fallback `hit_context_text`) with concise
 /// time/relationship suffixes and optional `(path:line)` sources.
-fn format_hits_section(data: Option<&Value>, include_sources: bool, filters: &TimeFilters) -> String {
+fn format_hits_section(
+    data: Option<&Value>,
+    include_sources: bool,
+    filters: &TimeFilters,
+) -> String {
     let Some(raw) = data else {
         return String::new();
     };
@@ -995,7 +1018,10 @@ async fn build_context_fanout(
 
     // `join!` polls all three lanes concurrently without spawning extra tasks.
     let (pref, stm, sem) = join!(pref_fut, stm_fut, sem_fut);
-    let calls = [want_pref, want_stm, want_sem].into_iter().filter(|x| *x).count();
+    let calls = [want_pref, want_stm, want_sem]
+        .into_iter()
+        .filter(|x| *x)
+        .count();
     let mut degraded = false;
 
     let unwrap_res = |r: Option<Result<Value, BackendError>>,

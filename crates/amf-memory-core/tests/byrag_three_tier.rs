@@ -7,9 +7,7 @@
 use amf_contract::{
     MemoryBackend, ReadRequest, RetrieveQuery, RetrieveRequest, SearchRequest, WriteRequest,
 };
-use amf_memory_core::canonical::{
-    PREFERENCES_DATA_KEYS, SEMANTIC_DATA_KEYS, STM_DATA_KEYS,
-};
+use amf_memory_core::canonical::{PREFERENCES_DATA_KEYS, SEMANTIC_DATA_KEYS, STM_DATA_KEYS};
 use amf_memory_core::ByragHttpBackend;
 use axum::{
     extract::State,
@@ -63,9 +61,6 @@ impl MockState {
     }
     fn set_forced(&self, status: u16, body: Value) {
         *self.forced.lock().unwrap() = Some((status, body));
-    }
-    fn calls(&self) -> Vec<(String, Value)> {
-        self.calls.lock().unwrap().clone()
     }
     fn call_count(&self) -> usize {
         self.calls.lock().unwrap().len()
@@ -125,7 +120,10 @@ async fn mock_dispatch(
         "/v1/memory/stats" => json!({"entries": 0, "by_tier": {}}),
         _ => json!({}),
     };
-    (StatusCode::OK, Json(json!({"status": "success", "data": data})))
+    (
+        StatusCode::OK,
+        Json(json!({"status": "success", "data": data})),
+    )
 }
 
 async fn spawn_mock(state: MockState) -> String {
@@ -284,7 +282,10 @@ async fn read_rejects_wm_graph_and_bad_timestamps_even_with_fail_open() {
         };
         req.task_id = Some("task-1".into());
         let err = b.read(req).await.unwrap_err();
-        assert_eq!(err.status, 422, "read tier={tier} must be 422 even with fail_open");
+        assert_eq!(
+            err.status, 422,
+            "read tier={tier} must be 422 even with fail_open"
+        );
     }
     let mut bad = ReadRequest {
         tenant_id: "tenant1".into(),
@@ -306,7 +307,11 @@ async fn search_rejects_wm_graph_tiers_and_bad_timestamps_even_with_fail_open() 
     let url = spawn_mock(state.clone()).await;
     let b = backend(&url, true, true);
 
-    for tiers in [vec!["wm".to_string()], vec!["graph".to_string()], vec!["semantic".into(), "wm".into()]] {
+    for tiers in [
+        vec!["wm".to_string()],
+        vec!["graph".to_string()],
+        vec!["semantic".into(), "wm".into()],
+    ] {
         let req = SearchRequest {
             tenant_id: "tenant1".into(),
             workspace_id: "ws1".into(),
@@ -316,7 +321,10 @@ async fn search_rejects_wm_graph_tiers_and_bad_timestamps_even_with_fail_open() 
             ..Default::default()
         };
         let err = b.search(req).await.unwrap_err();
-        assert_eq!(err.status, 422, "search tiers with wm/graph must be 422 even with fail_open");
+        assert_eq!(
+            err.status, 422,
+            "search tiers with wm/graph must be 422 even with fail_open"
+        );
     }
     let bad = SearchRequest {
         tenant_id: "tenant1".into(),
@@ -361,7 +369,10 @@ async fn write_sends_canonical_data_mirrored_metadata_and_top_level_fields() {
     assert_eq!(body["user_id"], "alice");
     assert_eq!(body["actor_user_id"], "alice");
     assert_eq!(body["actor_role"], "service");
-    assert!(body.get("task_id").is_none(), "task_id must not be routed top-level");
+    assert!(
+        body.get("task_id").is_none(),
+        "task_id must not be routed top-level"
+    );
 
     // Outbound `data` and `metadata` carry caller RAW inputs so `byrag-mem` computes identical
     // canonical normalization and `format_repaired` audit as `simple` `normalize_write`.
@@ -451,7 +462,10 @@ async fn write_preferences_and_stm_send_clean_canonical_shapes() {
     assert_eq!(body["key"], "page_size");
     assert_eq!(body["user_id"], "alice");
     assert_eq!(body["value"], json!(15), "native number preserved");
-    assert!(body.get("data").is_none(), "caller did not supply data object");
+    assert!(
+        body.get("data").is_none(),
+        "caller did not supply data object"
+    );
     assert_data_keys(&resp["data"], &PREFERENCES_DATA_KEYS);
     assert_eq!(resp["data"]["value"], json!(15));
     assert_eq!(resp["data"]["entry_id"], "upstream-e1");
@@ -504,7 +518,10 @@ async fn write_response_maps_superseded_entry_ids_and_keeps_upstream_data() {
     let url = spawn_mock(state.clone()).await;
     let b = backend(&url, false, false);
 
-    let resp = b.write(write_req("semantic", "replacement fact")).await.unwrap();
+    let resp = b
+        .write(write_req("semantic", "replacement fact"))
+        .await
+        .unwrap();
     assert_eq!(resp["entry_id"], "new-e2");
     assert_eq!(resp["line_start"], 9);
     assert_eq!(resp["superseded"], json!(["old-a", "old-b"]));
@@ -517,14 +534,20 @@ async fn write_response_maps_superseded_entry_ids_and_keeps_upstream_data() {
 #[tokio::test]
 async fn write_403_supersedes_precheck_propagates_as_403_without_retry() {
     let state = MockState::default();
-    state.set_forced(403, json!({"detail": "cannot supersede another user's entry"}));
+    state.set_forced(
+        403,
+        json!({"detail": "cannot supersede another user's entry"}),
+    );
     let url = spawn_mock(state.clone()).await;
     let b = backend(&url, true, true);
 
     let mut req = write_req("semantic", "new fact");
     req.supersedes = Some(vec!["someone-elses-entry".into()]);
     let err = b.write(req).await.unwrap_err();
-    assert_eq!(err.status, 403, "upstream 403 must propagate as 403 (not 502)");
+    assert_eq!(
+        err.status, 403,
+        "upstream 403 must propagate as 403 (not 502)"
+    );
     assert_eq!(err.detail, "cannot supersede another user's entry");
     assert_eq!(
         state.call_count(),
@@ -588,7 +611,10 @@ async fn search_defaults_to_canonical_tiers_overfetches_and_normalizes_hits() {
     let state = MockState::default();
     state.set_responder(|path, _b| {
         if path == "/v1/memory/search" {
-            (200, json!({"status": "success", "data": {"hits": mixed_search_hits()}}))
+            (
+                200,
+                json!({"status": "success", "data": {"hits": mixed_search_hits()}}),
+            )
         } else {
             (200, json!({"status": "success", "data": {}}))
         }
@@ -613,12 +639,19 @@ async fn search_defaults_to_canonical_tiers_overfetches_and_normalizes_hits() {
         json!(["preferences", "semantic", "stm"]),
         "omitted tiers must be explicit canonical 3 to upstream"
     );
-    assert_eq!(body["top_k"], json!(60), "over-fetch buffer max(10*5, 10+50)");
+    assert_eq!(
+        body["top_k"],
+        json!(60),
+        "over-fetch buffer max(10*5, 10+50)"
+    );
     assert!(body.get("include_superseded").is_none());
 
     // Inbound: only canonical, fresh, non-superseded hits survive.
     let hits = out["hits"].as_array().unwrap();
-    let ids: Vec<&str> = hits.iter().map(|h| h["entry_id"].as_str().unwrap()).collect();
+    let ids: Vec<&str> = hits
+        .iter()
+        .map(|h| h["entry_id"].as_str().unwrap())
+        .collect();
     assert_eq!(ids, vec!["sem-1", "pref-1", "stm-1"]);
     assert!(out.get("degraded").is_none());
 
@@ -631,7 +664,10 @@ async fn search_defaults_to_canonical_tiers_overfetches_and_normalizes_hits() {
     assert_eq!(sem["memory_kind"], "semantic_fact");
     assert_eq!(sem["created_at"], "2027-01-02T00:00:00Z");
     assert!(sem["metadata"].is_object());
-    assert_eq!(sem["snippet"], "Service A depends on Postgres", "clean text, not raw JSON");
+    assert_eq!(
+        sem["snippet"], "Service A depends on Postgres",
+        "clean text, not raw JSON"
+    );
     assert_data_keys(&sem["data"], &SEMANTIC_DATA_KEYS);
     assert_eq!(sem["data"]["entry_id"], "sem-1");
     assert_eq!(
@@ -667,7 +703,10 @@ async fn search_explicit_tiers_passed_through_and_results_truncated_to_top_k() {
     }
     state.set_responder(move |path, _b| {
         if path == "/v1/memory/search" {
-            (200, json!({"status": "success", "data": {"hits": hits.clone()}}))
+            (
+                200,
+                json!({"status": "success", "data": {"hits": hits.clone()}}),
+            )
         } else {
             (200, json!({"status": "success", "data": {}}))
         }
@@ -699,10 +738,13 @@ async fn search_accepts_bare_array_and_items_envelope() {
     let state = MockState::default();
     state.set_responder(|path, _b| {
         if path == "/v1/memory/search" {
-            (200, json!({"status": "success", "data": [
-                {"score": 1.0, "snippet": "x", "tier": "semantic", "entry_id": "arr-1",
-                 "metadata": {"text": "from array"}}
-            ]}))
+            (
+                200,
+                json!({"status": "success", "data": [
+                    {"score": 1.0, "snippet": "x", "tier": "semantic", "entry_id": "arr-1",
+                     "metadata": {"text": "from array"}}
+                ]}),
+            )
         } else {
             (200, json!({"status": "success", "data": {}}))
         }
@@ -723,10 +765,13 @@ async fn search_accepts_bare_array_and_items_envelope() {
 
     state.set_responder(|path, _b| {
         if path == "/v1/memory/search" {
-            (200, json!({"status": "success", "data": {"items": [
-                {"score": 1.0, "snippet": "x", "tier": "preferences", "entry_id": "item-1",
-                 "metadata": {"key": "lang", "value": "zh"}}
-            ]}}))
+            (
+                200,
+                json!({"status": "success", "data": {"items": [
+                    {"score": 1.0, "snippet": "x", "tier": "preferences", "entry_id": "item-1",
+                     "metadata": {"key": "lang", "value": "zh"}}
+                ]}}),
+            )
         } else {
             (200, json!({"status": "success", "data": {}}))
         }
@@ -772,7 +817,10 @@ async fn search_as_of_valid_at_include_superseded_reach_upstream_and_apply_local
     let hits_for_mock = hits.clone();
     state.set_responder(move |path, _b| {
         if path == "/v1/memory/search" {
-            (200, json!({"status": "success", "data": {"hits": hits_for_mock.clone()}}))
+            (
+                200,
+                json!({"status": "success", "data": {"hits": hits_for_mock.clone()}}),
+            )
         } else {
             (200, json!({"status": "success", "data": {}}))
         }
@@ -798,7 +846,11 @@ async fn search_as_of_valid_at_include_superseded_reach_upstream_and_apply_local
         .iter()
         .map(|h| h["entry_id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec!["v1-old"], "v2-new is superseded, v3-latest recorded after as_of");
+    assert_eq!(
+        ids,
+        vec!["v1-old"],
+        "v2-new is superseded, v3-latest recorded after as_of"
+    );
 
     // include_superseded = true with as_of later -> all 3, superseded included.
     let req = SearchRequest {
@@ -878,7 +930,10 @@ async fn search_entity_relation_forwarded_trimmed_and_applied_locally() {
     let hits_for_mock = hits.clone();
     state.set_responder(move |path, _b| {
         if path == "/v1/memory/search" {
-            (200, json!({"status": "success", "data": {"hits": hits_for_mock.clone()}}))
+            (
+                200,
+                json!({"status": "success", "data": {"hits": hits_for_mock.clone()}}),
+            )
         } else {
             (200, json!({"status": "success", "data": {}}))
         }
@@ -898,14 +953,21 @@ async fn search_entity_relation_forwarded_trimmed_and_applied_locally() {
     let out = b.search(req).await.unwrap();
     let body = state.last_body();
     assert_eq!(body["entity"], "service a", "entity sent upstream");
-    assert_eq!(body["relation"], "depends_on", "relation canonicalized before sending upstream");
+    assert_eq!(
+        body["relation"], "depends_on",
+        "relation canonicalized before sending upstream"
+    );
     let ids: Vec<&str> = out["hits"]
         .as_array()
         .unwrap()
         .iter()
         .map(|h| h["entry_id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec!["rel-b"], "only matching relationship hits survive");
+    assert_eq!(
+        ids,
+        vec!["rel-b"],
+        "only matching relationship hits survive"
+    );
 
     // Entity-only (case-insensitive) matches both rel-a and rel-b.
     let req = SearchRequest {
@@ -981,7 +1043,10 @@ async fn read_stm_sends_filters_outbound_and_normalizes_all_item_shapes() {
     let items_for_mock = raw_items.clone();
     state.set_responder(move |path, _b| {
         if path == "/v1/memory/read" {
-            (200, json!({"status": "success", "data": items_for_mock.clone()}))
+            (
+                200,
+                json!({"status": "success", "data": items_for_mock.clone()}),
+            )
         } else {
             (200, json!({"status": "success", "data": {}}))
         }
@@ -1031,7 +1096,10 @@ async fn read_stm_sends_filters_outbound_and_normalizes_all_item_shapes() {
     assert_eq!(arr[1]["covers_from_turn"], json!(6));
     assert_eq!(arr[1]["covers_to_turn"], json!(10));
     assert_eq!(arr[1]["conversation_id"], "conv-1");
-    assert_eq!(arr[0]["conversation_id"], "conv-1", "conversation_id lifted from stm_summary/metadata");
+    assert_eq!(
+        arr[0]["conversation_id"], "conv-1",
+        "conversation_id lifted from stm_summary/metadata"
+    );
 }
 
 #[tokio::test]
@@ -1053,15 +1121,22 @@ async fn read_stm_empty_and_null_responses_return_empty_array() {
     };
     // default mock returns null data
     let out = b.read(mk(None)).await.unwrap();
-    assert_eq!(out, json!([]), "null stm read must become empty array, never null");
+    assert_eq!(
+        out,
+        json!([]),
+        "null stm read must become empty array, never null"
+    );
 
     state.set_responder(|path, _b| {
         if path == "/v1/memory/read" {
-            (200, json!({"status": "success", "data": {"items": [
-                {"summary": "a", "metadata": {"recorded_at": "2026-01-01T00:00:00Z"}},
-                {"summary": "b", "metadata": {"recorded_at": "2026-01-02T00:00:00Z"}},
-                {"summary": "c", "metadata": {"recorded_at": "2026-01-03T00:00:00Z"}}
-            ]}}))
+            (
+                200,
+                json!({"status": "success", "data": {"items": [
+                    {"summary": "a", "metadata": {"recorded_at": "2026-01-01T00:00:00Z"}},
+                    {"summary": "b", "metadata": {"recorded_at": "2026-01-02T00:00:00Z"}},
+                    {"summary": "c", "metadata": {"recorded_at": "2026-01-03T00:00:00Z"}}
+                ]}}),
+            )
         } else {
             (200, json!({"status": "success", "data": {}}))
         }
@@ -1103,7 +1178,10 @@ async fn read_preferences_preserves_native_value_types() {
         let resp_value = upstream.clone();
         state.set_responder(move |path, _b| {
             if path == "/v1/memory/read" {
-                (200, json!({"status": "success", "data": resp_value.clone()}))
+                (
+                    200,
+                    json!({"status": "success", "data": resp_value.clone()}),
+                )
             } else {
                 (200, json!({"status": "success", "data": {}}))
             }
@@ -1115,7 +1193,10 @@ async fn read_preferences_preserves_native_value_types() {
     // Without key -> map as-is.
     state.set_responder(|path, _b| {
         if path == "/v1/memory/read" {
-            (200, json!({"status": "success", "data": {"theme": "dark", "page_size": 15}}))
+            (
+                200,
+                json!({"status": "success", "data": {"theme": "dark", "page_size": 15}}),
+            )
         } else {
             (200, json!({"status": "success", "data": {}}))
         }
@@ -1138,9 +1219,12 @@ async fn read_preferences_preserves_native_value_types() {
     // Defensive: legacy list of {key, value} objects -> map.
     state.set_responder(|path, _b| {
         if path == "/v1/memory/read" {
-            (200, json!({"status": "success", "data": [
-                {"key": "theme", "value": "dark"}, {"key": "page_size", "value": 15}
-            ]}))
+            (
+                200,
+                json!({"status": "success", "data": [
+                    {"key": "theme", "value": "dark"}, {"key": "page_size", "value": 15}
+                ]}),
+            )
         } else {
             (200, json!({"status": "success", "data": {}}))
         }
@@ -1152,7 +1236,10 @@ async fn read_preferences_preserves_native_value_types() {
 #[tokio::test]
 async fn read_semantic_propagates_422_even_with_fail_open_and_never_swallows_4xx() {
     let state = MockState::default();
-    state.set_forced(422, json!({"detail": "semantic memories are read through search"}));
+    state.set_forced(
+        422,
+        json!({"detail": "semantic memories are read through search"}),
+    );
     let url = spawn_mock(state.clone()).await;
     let b = backend(&url, true, true);
 
@@ -1307,8 +1394,14 @@ async fn retrieve_places_filters_inside_each_query_item_and_normalizes_lanes() {
     // Outbound contract.
     let body = state.last_body();
     assert!(body.get("as_of").is_none(), "as_of must not be on envelope");
-    assert!(body.get("valid_at").is_none(), "valid_at must not be on envelope");
-    assert!(body.get("exclude_recent_turns").is_none(), "exclude_recent_turns must not be on envelope");
+    assert!(
+        body.get("valid_at").is_none(),
+        "valid_at must not be on envelope"
+    );
+    assert!(
+        body.get("exclude_recent_turns").is_none(),
+        "exclude_recent_turns must not be on envelope"
+    );
     let qs = body["queries"].as_array().unwrap();
     assert_eq!(qs[0]["name"], "preferences");
     assert_eq!(qs[0]["kind"], "read");
@@ -1325,7 +1418,11 @@ async fn retrieve_places_filters_inside_each_query_item_and_normalizes_lanes() {
     assert_eq!(qs[2]["top_k"], json!(53), "over-fetch max(3*5, 3+50)");
 
     // Inbound lanes.
-    let pref = data.results.iter().find(|r| r.name == "preferences").unwrap();
+    let pref = data
+        .results
+        .iter()
+        .find(|r| r.name == "preferences")
+        .unwrap();
     assert_eq!(pref.data.as_ref().unwrap(), &json!({"theme": "dark"}));
 
     let stm = data.results.iter().find(|r| r.name == "stm").unwrap();
@@ -1339,7 +1436,11 @@ async fn retrieve_places_filters_inside_each_query_item_and_normalizes_lanes() {
 
     let sem = data.results.iter().find(|r| r.name == "semantic").unwrap();
     let hits = sem.data.as_ref().unwrap()["hits"].as_array().unwrap();
-    assert_eq!(hits.len(), 1, "wm/graph hits dropped; entity filter keeps only svc hits");
+    assert_eq!(
+        hits.len(),
+        1,
+        "wm/graph hits dropped; entity filter keeps only svc hits"
+    );
     assert_eq!(hits[0]["entry_id"], "sem-1");
     assert_data_keys(&hits[0]["data"], &SEMANTIC_DATA_KEYS);
     assert_eq!(hits[0]["data"]["text"], "fact one");
@@ -1386,8 +1487,16 @@ async fn retrieve_search_lane_without_tiers_defaults_to_canonical_and_strips_wm_
     let body = state.last_body();
     let qs = body["queries"].as_array().unwrap();
     assert_eq!(qs[0]["tiers"], json!(["preferences", "semantic", "stm"]));
-    assert_eq!(qs[0]["top_k"], json!(55), "default top_k=5 over-fetched to max(25, 55)");
-    assert_eq!(qs[1]["tiers"], json!(["semantic"]), "wm/graph stripped from explicit tiers");
+    assert_eq!(
+        qs[0]["top_k"],
+        json!(55),
+        "default top_k=5 over-fetched to max(25, 55)"
+    );
+    assert_eq!(
+        qs[1]["tiers"],
+        json!(["semantic"]),
+        "wm/graph stripped from explicit tiers"
+    );
     assert!(
         qs[2].get("tiers").is_none(),
         "search lane whose only tier was legacy wm gets no tiers filter"
@@ -1432,22 +1541,41 @@ async fn stats_exposes_only_canonical_tiers() {
 
     let out = b.stats("tenant1", "ws1").await.unwrap();
     assert!(out.get("wm").is_none(), "wm removed: {out}");
-    assert!(out.get("knowledge_graph").is_none(), "knowledge_graph removed: {out}");
-    assert!(out.get("graph_enabled").is_none(), "graph_enabled removed: {out}");
+    assert!(
+        out.get("knowledge_graph").is_none(),
+        "knowledge_graph removed: {out}"
+    );
+    assert!(
+        out.get("graph_enabled").is_none(),
+        "graph_enabled removed: {out}"
+    );
     assert!(out.get("graph").is_none(), "graph removed: {out}");
-    assert_eq!(out["by_tier"], json!({"preferences": 2, "semantic": 4, "stm": 3}));
+    assert_eq!(
+        out["by_tier"],
+        json!({"preferences": 2, "semantic": 4, "stm": 3})
+    );
     assert_eq!(out["preferences"], json!({"count": 2, "size_bytes": 0}));
     assert_eq!(out["semantic"], json!({"count": 4, "size_bytes": 0}));
     assert_eq!(out["stm"], json!({"count": 3, "size_bytes": 0}));
     assert_eq!(out["ltm"], json!({"count": 6, "size_bytes": 0}));
-    assert_eq!(out["entries"], json!(9), "entries = preferences+semantic+stm");
+    assert_eq!(
+        out["entries"],
+        json!(9),
+        "entries = preferences+semantic+stm"
+    );
     assert_eq!(out["file_first"]["files"], json!(6));
     assert_eq!(out["file_first"]["size_bytes"], json!(0));
     assert_eq!(out["file_first"]["root"], json!(""));
     assert_eq!(out["index"], json!({"vector_enabled": true}));
     let serialized = out.to_string();
-    assert!(!serialized.contains("\"wm\""), "no wm anywhere: {serialized}");
-    assert!(!serialized.contains("knowledge_graph"), "no knowledge_graph anywhere: {serialized}");
+    assert!(
+        !serialized.contains("\"wm\""),
+        "no wm anywhere: {serialized}"
+    );
+    assert!(
+        !serialized.contains("knowledge_graph"),
+        "no knowledge_graph anywhere: {serialized}"
+    );
 }
 
 // ---------------------------------------------------------------------------

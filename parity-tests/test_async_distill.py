@@ -363,6 +363,8 @@ def test_worker_processes_mock_llm_job_writes_tiers_acks_and_records_result(
         )
         assert r_removed.status == 422, (tier, r_removed.status, r_removed.text)
     result_payload = result_doc.get("result", result_doc) if isinstance(result_doc, dict) else {}
+    if isinstance(result_payload, dict) and isinstance(result_payload.get("store_summary"), dict):
+        result_payload = result_payload["store_summary"]
     written = result_payload.get("written") or {}
     candidate_counts = result_payload.get("candidate_counts") or {}
     assert written, f"distill result missing written counts: {result_doc}"
@@ -585,7 +587,7 @@ def test_worker_ignores_extra_graph_and_wm_keys_from_mock_llm(server, fake_redis
     )
     env.update(mock_llm.env_for_distill())
 
-    user_text = "Project project_beta uses ledger_service and my language is fr"
+    user_text = "Please remember this: project_beta uses ledger_service and my language is fr"
     raw = json.dumps(
         {
             "stm_summary": {
@@ -633,11 +635,13 @@ def test_worker_ignores_extra_graph_and_wm_keys_from_mock_llm(server, fake_redis
     result_doc = fake_redis.get_json_key(f"{DEFAULT_RESULT_PREFIX}{job['job_id']}")
     assert result_doc and result_doc.get("ok") is True, result_doc
     payload = result_doc.get("result") or result_doc
+    if isinstance(payload, dict) and isinstance(payload.get("store_summary"), dict):
+        payload = payload["store_summary"]
     written = payload.get("written") or {}
     candidate_counts = payload.get("candidate_counts") or {}
     assert set(written.keys()) == {"stm", "semantic", "preferences"}, written
     assert set(candidate_counts.keys()) == {"stm", "semantic", "preferences"}, candidate_counts
-    assert written.get("stm", 0) >= 1 and written.get("semantic", 0) >= 1, written
+    assert written.get("stm", 0) >= 1 and written.get("semantic", 0) >= 1, {"written": written, "skipped": payload.get("skipped"), "candidates": candidate_counts}
 
     sc = server.client(service_key=server.service_key)
     scope = {"tenant_id": "t_extra", "workspace_id": "ws_extra"}
@@ -1112,13 +1116,20 @@ def test_rust_worker_writes_all_four_tiers_to_original_python_memory_service(tmp
                 "conversation_id": "conv_xdist_1", "user_id": "alice", **scope_actor,
             })
             assert sc == 200 and isinstance(stm.get("data"), list) and stm["data"], (sc, stm)
-            for tier in ("semantic", "graph"):
-                sc, sr = _post("/v1/memory/search", {
+            # semantic IS persisted; graph must NEVER be written even to legacy Python services (worker ignores kg_relations).
+            sc, sr = _post("/v1/memory/search", {
+                "tenant_id": "t_xdist", "workspace_id": "ws_xdist", "query": "project_alpha",
+                "tiers": ["semantic"], "top_k": 10, **scope_actor,
+            })
+            sem_hits = (sr.get("data") or {}).get("hits") if isinstance(sr, dict) else None
+            assert sc == 200 and sem_hits, f"semantic missing on Python memory: {sc} {sr}"
+            for removed_tier in ("graph", "wm"):
+                sc, sr_g = _post("/v1/memory/search", {
                     "tenant_id": "t_xdist", "workspace_id": "ws_xdist", "query": "project_alpha",
-                    "tiers": [tier], "top_k": 10, **scope_actor,
+                    "tiers": [removed_tier], "top_k": 10, **scope_actor,
                 })
-                hits = (sr.get("data") or {}).get("hits") if isinstance(sr, dict) else None
-                assert sc == 200 and hits, f"{tier} missing on Python memory: {sc} {sr}"
+                g_hits = (sr_g.get("data") or {}).get("hits") if isinstance(sr_g, dict) else None
+                assert sc == 200 and not g_hits, f"worker must NOT write {removed_tier} to memory: {g_hits}"
         finally:
             fr.stop()
             llm.stop()

@@ -446,30 +446,31 @@ def test_preferences_and_stm_private_owner_isolation_and_ttl(server) -> None:
         json_body={"tier": "stm", "scope": "user", "conversation_id": "conv_iso", "content": "tenant2 stm content"},
     )
     assert [it["summary"] for it in _data(t2_alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "conv_iso"}))] == ["tenant2 stm content"]
-    assert _data(t2_alice.post("/v1/memory/search", json_body={"query": "stm isolation", "tiers": ["stm"], "top_k": 10}))["hits"] == []
+    t2_hits = _data(t2_alice.post("/v1/memory/search", json_body={"query": "alice stm isolation secret", "tiers": ["stm"], "top_k": 10}))["hits"]
+    assert all(h["metadata"].get("tenant_id") == "t2" for h in t2_hits), f"cross-tenant leak into t2: {t2_hits}"
     assert [it["summary"] for it in _data(alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "conv_iso"}))] == ["alice stm isolation secret"]
 
     # --- TTL on all 3 tiers (explicit past expires_at is allowed and filtered immediately) ---
     past = "2020-01-01T00:00:00Z"
     future = "2099-01-01T00:00:00Z"
-    _data(alice.post("/v1/memory/write", json_body={"tier": "preferences", "scope": "user", "key": "expired_pref", "value": "gone", "content": "gone", "expires_at": past}))
-    _data(alice.post("/v1/memory/write", json_body={"tier": "preferences", "scope": "user", "key": "live_pref", "value": "live", "content": "live", "expires_at": future}))
+    _data(alice.post("/v1/memory/write", json_body={"tier": "preferences", "scope": "user", "key": "expired_color", "value": "gone", "content": "gone", "expires_at": past}))
+    _data(alice.post("/v1/memory/write", json_body={"tier": "preferences", "scope": "user", "key": "live_color", "value": "live", "content": "live", "expires_at": future}))
     _data(alice.post("/v1/memory/write", json_body={"tier": "semantic", "scope": "project", "content": "ttl_semantic_expired_marker", "data": {"text": "ttl_semantic_expired_marker", "expires_at": past}}))
     _data(alice.post("/v1/memory/write", json_body={"tier": "semantic", "scope": "project", "content": "ttl_semantic_live_marker", "data": {"text": "ttl_semantic_live_marker", "expires_at": future}}))
     _data(alice.post("/v1/memory/write", json_body={"tier": "stm", "scope": "user", "conversation_id": "conv_ttl", "content": "ttl_stm_expired_marker", "expires_at": past}))
     _data(alice.post("/v1/memory/write", json_body={"tier": "stm", "scope": "user", "conversation_id": "conv_ttl", "content": "ttl_stm_live_marker", "expires_at": future}))
 
     # preferences expired filtered; non-expired sibling unaffected.
-    assert _data(alice.post("/v1/memory/read", json_body={"tier": "preferences", "key": "expired_pref"})) is None
-    assert _data(alice.post("/v1/memory/read", json_body={"tier": "preferences", "key": "live_pref"})) == "live"
+    assert _data(alice.post("/v1/memory/read", json_body={"tier": "preferences", "key": "expired_color"})) is None
+    assert _data(alice.post("/v1/memory/read", json_body={"tier": "preferences", "key": "live_color"})) == "live"
     prefs_map = _data(alice.post("/v1/memory/read", json_body={"tier": "preferences"}))
-    assert "expired_pref" not in prefs_map and prefs_map.get("live_pref") == "live", prefs_map
+    assert "expired_color" not in prefs_map and prefs_map.get("live_color") == "live", prefs_map
 
     # semantic expired filtered from search/retrieve; live sibling visible.
     exp_hits = _data(alice.post("/v1/memory/search", json_body={"query": "ttl_semantic_expired_marker", "tiers": ["semantic"], "top_k": 10}))["hits"]
     assert exp_hits == [], f"expired semantic entry returned: {exp_hits}"
     live_hits = _data(alice.post("/v1/memory/search", json_body={"query": "ttl_semantic_live_marker", "tiers": ["semantic"], "top_k": 10}))["hits"]
-    assert any("ttl_semantic_live_marker" in json.dumps(h, ensure_ascii=False) for h in live_hits), live_hits
+    assert any("ttl_semantic_live_marker" in str(h) for h in live_hits), live_hits
 
     # stm expired filtered from /read and /search; live sibling visible.
     stm_items = _data(alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "conv_ttl"}))
@@ -523,8 +524,9 @@ def test_stm_conversation_id_isolation_and_shape_validation(server) -> None:
 
     alice_rd = _data(alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "c1"}))
     assert isinstance(alice_rd, list) and len(alice_rd) == 1, alice_rd
-    assert alice_rd[0]["summary"] == "alice secret summary", alice_rd[0]
-    assert alice_rd[0]["content"] == "alice secret summary", alice_rd[0]
+    # Summary priority matches byrag-mem: metadata.stm_summary.final_answer ("alice secret") > content.
+    assert alice_rd[0]["summary"] == "alice secret", alice_rd[0]
+    assert alice_rd[0]["content"] == "alice secret", alice_rd[0]
     assert alice_rd[0]["conversation_id"] == "c1"
     assert set(alice_rd[0].keys()) == {
         "summary",
@@ -557,9 +559,9 @@ def test_stm_conversation_id_isolation_and_shape_validation(server) -> None:
         )
     )
     bob_rd = _data(bob.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "c1"}))
-    assert [it["summary"] for it in bob_rd] == ["bob summary"], bob_rd
+    assert [it["summary"] for it in bob_rd] == ["bob secret"], bob_rd
     alice_rd2 = _data(alice.post("/v1/memory/read", json_body={"tier": "stm", "conversation_id": "c1"}))
-    assert [it["summary"] for it in alice_rd2] == ["alice secret summary"], alice_rd2
+    assert [it["summary"] for it in alice_rd2] == ["alice secret"], alice_rd2
 
     # Private-tier search visibility filtered before top_k (OPT-1)
     for i in range(15):

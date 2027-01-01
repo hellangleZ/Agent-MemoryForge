@@ -127,8 +127,7 @@ pub fn actor_can_read_private(
     if is_privileged_role(role) {
         return true;
     }
-    !actor_user_id.as_deref().unwrap_or("").is_empty()
-        && actor_user_id.as_deref() == Some(owner)
+    !actor_user_id.as_deref().unwrap_or("").is_empty() && actor_user_id.as_deref() == Some(owner)
 }
 
 pub fn display_value(v: &Value) -> String {
@@ -277,7 +276,10 @@ pub fn salvage_relationship(v: &Value) -> (Value, Option<String>) {
                     .unwrap_or_else(|| "related_to".to_string());
                 let relation =
                     canonicalize_relation(&raw_rel).unwrap_or_else(|_| "related_to".to_string());
-                return (json!({"subject": subject, "relation": relation, "object": object}), None);
+                return (
+                    json!({"subject": subject, "relation": relation, "object": object}),
+                    None,
+                );
             }
             (Value::Null, None)
         }
@@ -310,14 +312,22 @@ pub fn relationship_issues(v: Option<&Value>) -> Option<String> {
     let Some(obj) = val.as_object() else {
         return Some("relationship not an object or null".into());
     };
-    let subj = obj.get("subject").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let subj = obj
+        .get("subject")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
     if subj.is_empty() {
         return Some("relationship.subject missing or empty".into());
     }
     if subj.chars().count() > 256 {
         return Some("relationship.subject exceeds 256 characters".into());
     }
-    let o = obj.get("object").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let o = obj
+        .get("object")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
     if o.is_empty() {
         return Some("relationship.object missing or empty".into());
     }
@@ -339,7 +349,10 @@ pub fn relationship_issues(v: Option<&Value>) -> Option<String> {
         }
         Some(_) => return Some("relationship.relation not a string".into()),
     }
-    if obj.keys().any(|k| !matches!(k.as_str(), "subject" | "relation" | "object")) {
+    if obj
+        .keys()
+        .any(|k| !matches!(k.as_str(), "subject" | "relation" | "object"))
+    {
         return Some("relationship contains non-canonical keys".into());
     }
     None
@@ -351,7 +364,9 @@ pub fn assert_supported_tier(tier: &str) -> Result<String, BackendError> {
     if CANONICAL_TIERS.contains(&t.as_str()) {
         Ok(t)
     } else {
-        Err(BackendError::unprocessable(format!("Unsupported tier: {t}")))
+        Err(BackendError::unprocessable(format!(
+            "Unsupported tier: {t}"
+        )))
     }
 }
 
@@ -360,7 +375,9 @@ pub fn assert_target_matches(tier: &str, target: &Option<String>) -> Result<(), 
     if let Some(raw) = target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let t = raw.to_ascii_lowercase();
         if t == "wm" || t == "graph" {
-            return Err(BackendError::unprocessable(format!("Unsupported tier: {t}")));
+            return Err(BackendError::unprocessable(format!(
+                "Unsupported tier: {t}"
+            )));
         }
         let expected = canonical_target_for_tier(tier).unwrap_or("");
         if t != expected {
@@ -386,7 +403,9 @@ pub fn validate_search_tiers(
             continue;
         }
         if !is_canonical_tier(&t) {
-            return Err(BackendError::unprocessable(format!("Unsupported tier: {t}")));
+            return Err(BackendError::unprocessable(format!(
+                "Unsupported tier: {t}"
+            )));
         }
         if !out.contains(&t) {
             out.push(t);
@@ -415,7 +434,9 @@ impl TimeFilters {
         valid_at: &Option<Value>,
         include_superseded: bool,
     ) -> Result<Self, BackendError> {
-        let parse_q = |v: &Option<Value>, field: &str| -> Result<Option<(String, i64)>, BackendError> {
+        let parse_q = |v: &Option<Value>,
+                       field: &str|
+         -> Result<Option<(String, i64)>, BackendError> {
             match v {
                 None | Some(Value::Null) => Ok(None),
                 Some(val) => {
@@ -473,10 +494,7 @@ pub fn metadata_recorded_epoch(metadata: &Map<String, Value>) -> Option<i64> {
 }
 
 /// Check metadata against TTL + superseded + `as_of` (record time) + `valid_at` (event/valid time).
-pub fn metadata_passes_filters(
-    metadata: &Map<String, Value>,
-    filters: &TimeFilters,
-) -> bool {
+pub fn metadata_passes_filters(metadata: &Map<String, Value>, filters: &TimeFilters) -> bool {
     if entry_ttl_expired(metadata) {
         return false;
     }
@@ -523,9 +541,14 @@ pub fn item_entry_id(item: &Value) -> Option<String> {
     for cand in [
         item.get("entry_id"),
         item.get("data").and_then(|d| d.get("entry_id")),
-        item.get("metadata").and_then(|m| m.get("id").or_else(|| m.get("entry_id"))),
+        item.get("metadata")
+            .and_then(|m| m.get("id").or_else(|| m.get("entry_id"))),
     ] {
-        if let Some(s) = cand.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(s) = cand
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Some(s.to_string());
         }
     }
@@ -543,13 +566,25 @@ pub fn item_passes_filters(item: &Value, filters: &TimeFilters) -> bool {
         }
     }
     for k in [
-        "recorded_at", "updated_at", "created_at", "occurred_at", "occurred_from", "valid_from", "valid_until",
-        "expires_at", "expires_at_s", "superseded_by",
+        "recorded_at",
+        "updated_at",
+        "created_at",
+        "occurred_at",
+        "occurred_from",
+        "valid_from",
+        "valid_until",
+        "expires_at",
+        "expires_at_s",
+        "superseded_by",
     ] {
         if let Some(v) = item.get(k).filter(|v| !v.is_null()) {
             meta.insert(k.to_string(), v.clone());
         }
-        if let Some(v) = item.get("metadata").and_then(|m| m.get(k)).filter(|v| !v.is_null()) {
+        if let Some(v) = item
+            .get("metadata")
+            .and_then(|m| m.get(k))
+            .filter(|v| !v.is_null())
+        {
             meta.insert(k.to_string(), v.clone());
         }
     }
@@ -570,8 +605,16 @@ pub fn item_matches_entity_relation(
             return false;
         };
         if let Some(ent) = entity {
-            let sm = obj.get("subject").and_then(Value::as_str).map(|s| s.eq_ignore_ascii_case(ent)).unwrap_or(false);
-            let om = obj.get("object").and_then(Value::as_str).map(|s| s.eq_ignore_ascii_case(ent)).unwrap_or(false);
+            let sm = obj
+                .get("subject")
+                .and_then(Value::as_str)
+                .map(|s| s.eq_ignore_ascii_case(ent))
+                .unwrap_or(false);
+            let om = obj
+                .get("object")
+                .and_then(Value::as_str)
+                .map(|s| s.eq_ignore_ascii_case(ent))
+                .unwrap_or(false);
             if !sm && !om {
                 return false;
             }
@@ -583,7 +626,8 @@ pub fn item_matches_entity_relation(
         }
         true
     };
-    matches(meta.get("relationship")) || matches(item.get("data").and_then(|d| d.get("relationship")))
+    matches(meta.get("relationship"))
+        || matches(item.get("data").and_then(|d| d.get("relationship")))
 }
 
 /// Validate `entity` and `relation` search filters strictly (matches BY_RAG `validate_relationship_filters`):
@@ -598,10 +642,14 @@ pub fn validate_entity_relation_filters(
         Some(raw) => {
             let t = raw.trim();
             if t.is_empty() {
-                return Err(BackendError::unprocessable("entity must not be empty when provided"));
+                return Err(BackendError::unprocessable(
+                    "entity must not be empty when provided",
+                ));
             }
             if t.chars().count() > 256 {
-                return Err(BackendError::unprocessable("entity must be at most 256 characters"));
+                return Err(BackendError::unprocessable(
+                    "entity must be at most 256 characters",
+                ));
             }
             Some(t.to_string())
         }
@@ -638,8 +686,18 @@ fn round_id_str(v: Option<&Value>) -> Value {
 
 fn int_or_null(v: Option<&Value>) -> Value {
     match v {
-        Some(Value::Number(n)) => n.as_i64().filter(|x| *x >= 1).map(|x| json!(x)).unwrap_or(Value::Null),
-        Some(Value::String(s)) => s.trim().parse::<i64>().ok().filter(|x| *x >= 1).map(|x| json!(x)).unwrap_or(Value::Null),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .filter(|x| *x >= 1)
+            .map(|x| json!(x))
+            .unwrap_or(Value::Null),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|x| *x >= 1)
+            .map(|x| json!(x))
+            .unwrap_or(Value::Null),
         _ => Value::Null,
     }
 }
@@ -649,7 +707,9 @@ pub fn string_array_lenient(v: Option<&Value>, cap: usize) -> Vec<Value> {
         Some(Value::Array(arr)) => arr
             .iter()
             .filter_map(|x| match x {
-                Value::String(s) if !s.trim().is_empty() => Some(Value::String(s.trim().to_string())),
+                Value::String(s) if !s.trim().is_empty() => {
+                    Some(Value::String(s.trim().to_string()))
+                }
                 _ => None,
             })
             .take(cap)
@@ -750,7 +810,16 @@ pub fn canonical_data_for_item(tier: &str, item: &Value) -> Map<String, Value> {
         for (k, v) in obj {
             if !matches!(
                 k.as_str(),
-                "metadata" | "data" | "score" | "path" | "line" | "snippet" | "scope" | "memory_kind" | "tier" | "stm_summary"
+                "metadata"
+                    | "data"
+                    | "score"
+                    | "path"
+                    | "line"
+                    | "snippet"
+                    | "scope"
+                    | "memory_kind"
+                    | "tier"
+                    | "stm_summary"
             ) && !v.is_null()
             {
                 view.insert(k.clone(), v.clone());
@@ -768,10 +837,16 @@ pub fn canonical_data_for_item(tier: &str, item: &Value) -> Map<String, Value> {
         .get("content")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .or_else(|| item.get("snippet").and_then(Value::as_str).map(str::to_string))
+        .or_else(|| {
+            item.get("snippet")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .unwrap_or_default();
     let d_raw = item.get("data");
-    let entry_id = item_entry_id(item).map(Value::String).unwrap_or(Value::Null);
+    let entry_id = item_entry_id(item)
+        .map(Value::String)
+        .unwrap_or(Value::Null);
     canonical_data_from_view(&tier_lc, &view, &content, d_raw, entry_id)
 }
 
@@ -796,10 +871,25 @@ fn canonical_data_from_view(
             out.insert("key".into(), Value::String(key));
             out.insert("value".into(), value.clone());
             out.insert("type".into(), json!(value_type_name(&value)));
-            out.insert("user_id".into(), Value::String(view.get("user_id").and_then(Value::as_str).unwrap_or("").to_string()));
+            out.insert(
+                "user_id".into(),
+                Value::String(
+                    view.get("user_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                ),
+            );
             out.insert("valid_from".into(), to_z_relaxed(view.get("valid_from")));
             out.insert("valid_until".into(), to_z_relaxed(view.get("valid_until")));
-            out.insert("recorded_at".into(), to_z_relaxed(view.get("recorded_at").or_else(|| view.get("updated_at")).or_else(|| view.get("created_at"))));
+            out.insert(
+                "recorded_at".into(),
+                to_z_relaxed(
+                    view.get("recorded_at")
+                        .or_else(|| view.get("updated_at"))
+                        .or_else(|| view.get("created_at")),
+                ),
+            );
             out.insert("created_at".into(), to_z_relaxed(view.get("created_at")));
             out.insert("updated_at".into(), {
                 let u = to_z_relaxed(view.get("updated_at"));
@@ -824,9 +914,23 @@ fn canonical_data_from_view(
                 })
                 .unwrap_or_default();
             out.insert("text".into(), Value::String(text));
-            out.insert("category".into(), Value::String(category_lenient(view.get("category"))));
-            out.insert("tags".into(), Value::Array(tags_lenient(view.get("tags")).into_iter().map(Value::String).collect()));
-            out.insert("importance".into(), json!(importance_lenient(view.get("importance"))));
+            out.insert(
+                "category".into(),
+                Value::String(category_lenient(view.get("category"))),
+            );
+            out.insert(
+                "tags".into(),
+                Value::Array(
+                    tags_lenient(view.get("tags"))
+                        .into_iter()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+            out.insert(
+                "importance".into(),
+                json!(importance_lenient(view.get("importance"))),
+            );
             out.insert(
                 "source".into(),
                 Value::String(
@@ -838,15 +942,36 @@ fn canonical_data_from_view(
                         .to_string(),
                 ),
             );
-            out.insert("user_id".into(), Value::String(view.get("user_id").and_then(Value::as_str).unwrap_or("").to_string()));
+            out.insert(
+                "user_id".into(),
+                Value::String(
+                    view.get("user_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                ),
+            );
             out.insert("occurred_at".into(), to_z_relaxed(view.get("occurred_at")));
             out.insert("valid_from".into(), to_z_relaxed(view.get("valid_from")));
             out.insert("valid_until".into(), to_z_relaxed(view.get("valid_until")));
-            out.insert("recorded_at".into(), to_z_relaxed(view.get("recorded_at").or_else(|| view.get("updated_at")).or_else(|| view.get("created_at"))));
+            out.insert(
+                "recorded_at".into(),
+                to_z_relaxed(
+                    view.get("recorded_at")
+                        .or_else(|| view.get("updated_at"))
+                        .or_else(|| view.get("created_at")),
+                ),
+            );
             out.insert("created_at".into(), to_z_relaxed(view.get("created_at")));
             out.insert("expires_at".into(), to_z_relaxed(view.get("expires_at")));
-            out.insert("supersedes".into(), Value::Array(string_array_lenient(view.get("supersedes"), 1000)));
-            out.insert("relationship".into(), salvage_relationship(view.get("relationship").unwrap_or(&Value::Null)).0);
+            out.insert(
+                "supersedes".into(),
+                Value::Array(string_array_lenient(view.get("supersedes"), 1000)),
+            );
+            out.insert(
+                "relationship".into(),
+                salvage_relationship(view.get("relationship").unwrap_or(&Value::Null)).0,
+            );
             out.insert("entry_id".into(), entry_id);
         }
         _ => {
@@ -872,15 +997,39 @@ fn canonical_data_from_view(
             out.insert("covers_from_turn".into(), cf);
             out.insert("covers_to_turn".into(), ct);
             out.insert("round_id".into(), round_id_str(view.get("round_id")));
-            out.insert("conversation_id".into(), Value::String(view.get("conversation_id").and_then(Value::as_str).unwrap_or("").to_string()));
-            out.insert("key_points".into(), Value::Array(string_array_lenient(view.get("key_points"), 30)));
+            out.insert(
+                "conversation_id".into(),
+                Value::String(
+                    view.get("conversation_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                ),
+            );
+            out.insert(
+                "key_points".into(),
+                Value::Array(string_array_lenient(view.get("key_points"), 30)),
+            );
             out.insert("occurred_at".into(), to_z_relaxed(view.get("occurred_at")));
-            out.insert("occurred_from".into(), to_z_relaxed(view.get("occurred_from")));
+            out.insert(
+                "occurred_from".into(),
+                to_z_relaxed(view.get("occurred_from")),
+            );
             out.insert("occurred_to".into(), to_z_relaxed(view.get("occurred_to")));
-            out.insert("recorded_at".into(), to_z_relaxed(view.get("recorded_at").or_else(|| view.get("updated_at")).or_else(|| view.get("created_at"))));
+            out.insert(
+                "recorded_at".into(),
+                to_z_relaxed(
+                    view.get("recorded_at")
+                        .or_else(|| view.get("updated_at"))
+                        .or_else(|| view.get("created_at")),
+                ),
+            );
             out.insert("created_at".into(), to_z_relaxed(view.get("created_at")));
             out.insert("expires_at".into(), to_z_relaxed(view.get("expires_at")));
-            out.insert("relationship".into(), salvage_relationship(view.get("relationship").unwrap_or(&Value::Null)).0);
+            out.insert(
+                "relationship".into(),
+                salvage_relationship(view.get("relationship").unwrap_or(&Value::Null)).0,
+            );
             out.insert("entry_id".into(), entry_id);
         }
     }
@@ -894,8 +1043,16 @@ fn search_hit_snippet(tier: &str, data: &Map<String, Value>) -> String {
             let v = data.get("value").map(display_value).unwrap_or_default();
             format!("{k}: {v}")
         }
-        "semantic" => data.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
-        _ => data.get("summary").and_then(Value::as_str).unwrap_or("").to_string(),
+        "semantic" => data
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        _ => data
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
     }
 }
 
@@ -922,7 +1079,8 @@ pub fn normalize_search_hit(item: &Value) -> Option<Value> {
     obj.insert("tier".into(), Value::String(tier.clone()));
     obj.insert("snippet".into(), Value::String(snippet));
     obj.insert("data".into(), data.clone());
-    obj.entry("path".to_string()).or_insert_with(|| Value::String(String::new()));
+    obj.entry("path".to_string())
+        .or_insert_with(|| Value::String(String::new()));
     obj.entry("line".to_string()).or_insert_with(|| json!(0));
     obj.entry("score".to_string()).or_insert_with(|| json!(0.0));
     obj.entry("scope".to_string()).or_insert(Value::Null);
@@ -930,16 +1088,17 @@ pub fn normalize_search_hit(item: &Value) -> Option<Value> {
         .or_insert_with(|| data.get("entry_id").cloned().unwrap_or(Value::Null));
     obj.entry("created_at".to_string())
         .or_insert_with(|| data.get("created_at").cloned().unwrap_or(Value::Null));
-    obj.entry("memory_kind".to_string())
-        .or_insert_with(|| {
-            let k = match tier.as_str() {
-                "preferences" => "preference",
-                "stm" => "stm_summary",
-                _ => "semantic_fact",
-            };
-            Value::String(k.to_string())
-        });
-    let meta_entry = obj.entry("metadata".to_string()).or_insert_with(|| Value::Object(Map::new()));
+    obj.entry("memory_kind".to_string()).or_insert_with(|| {
+        let k = match tier.as_str() {
+            "preferences" => "preference",
+            "stm" => "stm_summary",
+            _ => "semantic_fact",
+        };
+        Value::String(k.to_string())
+    });
+    let meta_entry = obj
+        .entry("metadata".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
     if let Some(meta) = meta_entry.as_object_mut() {
         if let Some(d) = data.as_object() {
             for (k, v) in d {
@@ -986,14 +1145,23 @@ pub fn normalize_stm_read_list(val: Value) -> Vec<Value> {
         let af = a.get("covers_from_turn").and_then(Value::as_i64);
         let bf = b.get("covers_from_turn").and_then(Value::as_i64);
         let key = |v: &Value, field: &str| {
-            v.get(field).and_then(Value::as_str).unwrap_or("").to_string()
+            v.get(field)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
         };
-        (af.is_none(), af.unwrap_or(0), key(a, "recorded_at"), key(a, "created_at")).cmp(&(
-            bf.is_none(),
-            bf.unwrap_or(0),
-            key(b, "recorded_at"),
-            key(b, "created_at"),
-        ))
+        (
+            af.is_none(),
+            af.unwrap_or(0),
+            key(a, "recorded_at"),
+            key(a, "created_at"),
+        )
+            .cmp(&(
+                bf.is_none(),
+                bf.unwrap_or(0),
+                key(b, "recorded_at"),
+                key(b, "created_at"),
+            ))
     });
     out
 }
@@ -1001,7 +1169,10 @@ pub fn normalize_stm_read_list(val: Value) -> Vec<Value> {
 /// Apply `exclude_recent_turns` rule on STM items:
 /// keeps entries with `covers_to_turn <= max_turn - exclude_recent_turns` when turn metadata
 /// exists; otherwise skips the newest N entries. Chronological order preserved.
-pub fn apply_exclude_recent_turns(items: Vec<Value>, exclude_recent_turns: Option<i64>) -> Vec<Value> {
+pub fn apply_exclude_recent_turns(
+    items: Vec<Value>,
+    exclude_recent_turns: Option<i64>,
+) -> Vec<Value> {
     let Some(n) = exclude_recent_turns.filter(|n| *n > 0) else {
         return items;
     };
@@ -1038,11 +1209,14 @@ pub fn mirror_data_into_metadata(data: &Map<String, Value>, meta: &mut Map<Strin
     }
 }
 
-
 /// Strict `relationship` normalizer (returns `None` -> JSON `null` when unsalvageable).
 pub fn normalize_relationship_opt(value: &Value) -> Option<Value> {
     let (val, _) = salvage_relationship(value);
-    if val.is_null() { None } else { Some(val) }
+    if val.is_null() {
+        None
+    } else {
+        Some(val)
+    }
 }
 
 /// Strict predicate canonicalizer returning Result (public API compatibility).
@@ -1052,7 +1226,8 @@ pub fn normalize_relationship_strict(value: &Value) -> Result<Value, String> {
     }
     let (val, raw) = salvage_relationship(value);
     if val.is_null() {
-        Err(raw.unwrap_or_else(|| "relationship must be null or {subject, relation, object}".into()))
+        Err(raw
+            .unwrap_or_else(|| "relationship must be null or {subject, relation, object}".into()))
     } else {
         Ok(val)
     }
@@ -1060,6 +1235,12 @@ pub fn normalize_relationship_strict(value: &Value) -> Result<Value, String> {
 
 pub fn string_array_lenient_cap(v: Option<&Value>, cap: usize) -> Vec<Value> {
     v.and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).take(cap).map(|s| Value::String(s.to_string())).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .take(cap)
+                .map(|s| Value::String(s.to_string()))
+                .collect()
+        })
         .unwrap_or_default()
 }

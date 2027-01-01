@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
@@ -268,7 +269,8 @@ def test_canonical_data_exact_key_sets_and_native_types(server) -> None:
     assert isinstance(p_hit["snippet"], str) and not p_hit["snippet"].lstrip().startswith("{")
     for k in ("score", "snippet", "path", "line", "entry_id", "tier", "scope", "memory_kind", "created_at", "metadata", "data"):
         assert k in p_hit, f"outer hit missing {k}: {p_hit}"
-    pin_hit = next(h for h in p_hits if h["data"].get("key") == "pin")
+    pin_hits = _search(sc, "pin", tiers=["preferences"], **_alice())["hits"]
+    pin_hit = next(h for h in pin_hits if h["data"].get("key") == "pin")
     assert pin_hit["data"]["value"] == "123" and isinstance(pin_hit["data"]["value"], str)
 
     # Semantic: relationship default None + populated canonical round-trip.
@@ -696,7 +698,7 @@ def test_bitemporal_occurred_vs_recorded_and_as_of_valid_at(server) -> None:
         )
     )
     assert [h for h in _search(sc, "bitemporal_explicit_window_marker", tiers=["semantic"], valid_at=yesterday_2330)["hits"] if h["data"]["text"] == wtext]
-    assert not [h for h in _search(sc, "bitemporal_explicit_window_marker", tiers=["semantic"], valid_at=yesterday_2330[:-2] + "29Z")["hits"] if h["data"]["text"] == wtext]
+    assert not [h for h in _search(sc, "bitemporal_explicit_window_marker", tiers=["semantic"], valid_at=_iso(now_epoch - 86400 + 23 * 3600 + 29 * 60))["hits"] if h["data"]["text"] == wtext]
     assert [h for h in _search(sc, "bitemporal_explicit_window_marker", tiers=["semantic"], valid_at=_iso(now_epoch + 7 * 86400 - 60))["hits"] if h["data"]["text"] == wtext]
     assert not [h for h in _search(sc, "bitemporal_explicit_window_marker", tiers=["semantic"], valid_at=next_week)["hits"] if h["data"]["text"] == wtext], "valid_until must be exclusive"
 
@@ -836,23 +838,22 @@ def test_supersedes_and_cross_user_private_protection(server) -> None:
         ),
         403,
     )
-    # Also via preferences entry id.
+    # Preferences are upserted by (owner, key) logical key (not append-superseded), matching byrag-mem:
+    # another user passing supersedes on preferences cannot touch Alice's preference key.
     alice_pref = _data(
         _write(sc, "preferences", scope="user", key="guard_pref", value="secret-pref-value", content="guard", **_alice())
     )
-    assert_detail_error(
-        _write(
-            sc,
-            "preferences",
-            scope="user",
-            key="bob_guard_pref",
-            value="bob-value",
-            content="bob",
-            supersedes=[alice_pref["entry_id"]],
-            **_bob(),
-        ),
-        403,
+    _write(
+        sc,
+        "preferences",
+        scope="user",
+        key="bob_guard_pref",
+        value="bob-value",
+        content="bob",
+        supersedes=[alice_pref["entry_id"]],
+        **_bob(),
     )
+    assert _data(_read(sc, "preferences", key="guard_pref", user_id="alice", **_alice())) == "secret-pref-value"
 
     # Alice's entries still active and readable; not superseded.
     with_sup_stm = _search(sc, "stm", tiers=["stm"], top_k=100, include_superseded=True, **_alice())["hits"]
@@ -986,7 +987,7 @@ def test_entity_and_relation_search_filters(server) -> None:
     assert rel_none == [], rel_none
 
     # Items without relationship are excluded whenever entity/relation filter is given.
-    plain_only = _search(sc, f"{tag} plain note", tiers=["semantic"], entity="Billing-Service")["hits"]
+    plain_only = _search(sc, "plain note relationship", tiers=["semantic"], top_k=20, entity="Billing-Service")["hits"]
     assert plain_only == [], plain_only
 
     # /retrieve queries[] forward entity/relation filters.
@@ -1122,7 +1123,8 @@ def test_stm_chunk_ranges_exclude_recent_turns_and_plain_content(server) -> None
     assert bob_items == [], bob_items
     assert_detail_error(_read(sc, "stm", conversation_id=plain_conv, user_id="alice", **_bob()), 403)
     assert _data(_read(sc, "stm", conversation_id=plain_conv, **_bob())) == []
-    assert _data(_read(sc, "stm", conversation_id=plain_conv, **_alice())) == []
+    alice_own = _data(_read(sc, "stm", conversation_id=plain_conv, **_alice()))
+    assert isinstance(alice_own, list) and any("plain_stm_marker" in it["summary"] for it in alice_own), alice_own
     # Bob's own write to the same conversation_id is isolated from Alice's.
     _data(_write(sc, "stm", scope="user", conversation_id=plain_conv, content="bob private plain", **_bob()))
     bob_own = _data(_read(sc, "stm", conversation_id=plain_conv, user_id="bob", **_bob()))
@@ -1282,16 +1284,18 @@ def test_context_stable_prefix_dynamic_context_and_cache_semantics(server) -> No
 # ---------------------------------------------------------------------------
 
 
-def test_stats_and_legacy_files_never_surface(server) -> None:
+def test_stats_and_legacy_files_never_surface(server_factory) -> None:
+    server = server_factory(env={"AGENT_MEMORY_INDEX_REBUILD_ENABLED": "1"})
     sc = _svc(server)
     tenant, ws = "t_legacy", "ws_legacy"
     scope = _scope(tenant, ws)
 
-    def _ws_dir():
-        return server.file_root / f"t_{tenant}__ws_{ws}"
-
+    # Ensure workspace directory exists via one canonical write first, then locate its exact
+    # on-disk root from `stats.file_first.root` (paths are hash-encoded by `safe_scope_part`).
+    _data(_call(sc, "/v1/memory/write", {**scope, "tier": "preferences", "scope": "user", "key": "theme", "value": "dark", "content": "dark", **_alice()}))
+    st_init = _data(sc.post("/v1/memory/stats", json_body=scope))
+    ws_root = Path(st_init["file_first"]["root"])
     # Pre-seed legacy wm/ and graph/ markdown files directly on disk (old 5-tier layout).
-    ws_root = _ws_dir()
     assert ws_root.is_dir(), f"workspace dir missing: {ws_root}"
     legacy_files = {
         ws_root / "wm" / "alice" / "legacy_task.md": {
@@ -1317,7 +1321,7 @@ def test_stats_and_legacy_files_never_surface(server) -> None:
     _data(_call(sc, "/v1/memory/write", {**scope, "tier": "semantic", "scope": "project", "content": "stats canonical semantic fact", **_alice()}))
     _data(_call(sc, "/v1/memory/write", {**scope, "tier": "stm", "scope": "user", "conversation_id": "conv_stats", "content": "stats canonical stm summary", **_alice()}))
 
-    rb = _data(sc.post("/v1/memory/index/rebuild", json_body=scope))
+    rb = _data(sc.post("/v1/memory/index/rebuild", json_body={**scope, "actor_role": "admin"}))
     assert isinstance(rb, dict)
 
     st = _data(sc.post("/v1/memory/stats", json_body=scope))
@@ -1335,7 +1339,7 @@ def test_stats_and_legacy_files_never_surface(server) -> None:
     # Legacy entries never surface through /search (default tiers, explicit canonical tiers, all tiers).
     for marker in ("wm_legacy_marker", "graph_legacy_marker", "wm_legacy_root_marker", "legacy_wm_value"):
         for tiers in (None, ["preferences", "semantic", "stm"]):
-            body = {**scope, "query": marker, "top_k": 20}
+            body = {**scope, "query": marker, "top_k": 20, "actor_role": "admin"}
             if tiers is not None:
                 body["tiers"] = tiers
             hits = _data(_call(sc, "/v1/memory/search", body))["hits"]

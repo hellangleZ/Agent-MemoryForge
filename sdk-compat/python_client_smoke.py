@@ -337,9 +337,33 @@ def main() -> int:
                     for x in (r.get("data") or [])
                 ),
             )
+            def _raw_stm_exclude_recent():
+                # Python MemoryClient.memory_read has no exclude_recent_turns kwarg; exercise the
+                # server-side 3-tier parameter directly via HTTP with Alice's service-key actor headers.
+                url = f"{server.base_url.rstrip('/')}/v1/memory/read"
+                payload = {
+                    "tenant_id": "tenant_smoke",
+                    "workspace_id": "ws_smoke",
+                    "tier": "stm",
+                    "conversation_id": conv_id,
+                    "user_id": "alice",
+                    "actor_user_id": "alice",
+                    "actor_role": "user",
+                    "exclude_recent_turns": 1,
+                }
+                resp = requests.post(
+                    url,
+                    json=payload,
+                    headers={"x-agent-memory-service-key": SERVICE_KEY, "x-workspace-id": "ws_smoke"},
+                    timeout=10,
+                )
+                if resp.status_code != 200:
+                    raise MemoryServiceError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                return resp.json()
+
             check(
                 "stm_exclude_recent_turns_read",
-                lambda: alice.memory_read(tier="stm", conversation_id=conv_id, user_id="alice", exclude_recent_turns=1),
+                _raw_stm_exclude_recent,
                 lambda r: r.get("status") == "success" and isinstance(r.get("data"), list),
             )
 

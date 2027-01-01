@@ -1212,10 +1212,7 @@ pub(crate) fn task_artifact_root() -> std::path::PathBuf {
 
 /// Atomically write `payload` as JSON at `<root>/<rel>` (temp file + rename)
 /// and return the absolute path of the written file.
-fn write_task_state_json(
-    rel: &str,
-    payload: &Value,
-) -> anyhow::Result<std::path::PathBuf> {
+fn write_task_state_json(rel: &str, payload: &Value) -> anyhow::Result<std::path::PathBuf> {
     let root = task_artifact_root();
     let abs_root = if root.is_absolute() {
         root
@@ -1261,7 +1258,6 @@ fn apply_entry_meta_to_artifact(out: &mut Value, res: &Value) {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1619,8 +1615,7 @@ mod tests {
         let sp = last["path"].as_str().unwrap();
         assert!(std::path::Path::new(sp).is_absolute());
         assert!(sp.ends_with("snapshot_0006.json") || sp.contains("/snapshots/snapshot_"));
-        let snap_disk: Value =
-            serde_json::from_str(&std::fs::read_to_string(sp).unwrap()).unwrap();
+        let snap_disk: Value = serde_json::from_str(&std::fs::read_to_string(sp).unwrap()).unwrap();
         assert_eq!(snap_disk["run_id"], run_id);
         assert_eq!(snap_disk["goal"], "ship it");
         assert!(snap_disk["summary_markdown"]
@@ -1655,7 +1650,10 @@ mod tests {
             }),
             limits: TaskLimits::default(),
         };
-        let out = orch.persist_artifact("run/../x", &task, "payload").await.unwrap();
+        let out = orch
+            .persist_artifact("run/../x", &task, "payload")
+            .await
+            .unwrap();
         let p = out["path"].as_str().unwrap();
         assert!(std::path::Path::new(p).is_absolute(), "path={p}");
         assert!(

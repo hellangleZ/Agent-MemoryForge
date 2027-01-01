@@ -422,9 +422,8 @@ mod tests {
 
     #[test]
     fn wm_complete_is_terminal_and_get_does_not_mutate() {
-        let mut state: Option<Value> = Some(
-            json!({"wm_id": "c2", "status": "active", "goal": "G", "steps": []}),
-        );
+        let mut state: Option<Value> =
+            Some(json!({"wm_id": "c2", "status": "active", "goal": "G", "steps": []}));
         let done = run_step(
             &mut state,
             json!({"action": "complete", "summary": "finished"}),

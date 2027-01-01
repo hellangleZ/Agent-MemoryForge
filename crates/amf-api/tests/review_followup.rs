@@ -573,7 +573,10 @@ async fn jwt_body_workspace_ignored_header_wins_and_tier_case_normalized() {
             &json!({"query": "spoof", "tiers": [tier]}),
         )
         .await;
-        assert_eq!(s, 422, "search tiers=[{tier:?}] must be 422, got {s}: {body}");
+        assert_eq!(
+            s, 422,
+            "search tiers=[{tier:?}] must be 422, got {s}: {body}"
+        );
         assert_eq!(body["detail"], json!(expected));
     }
 

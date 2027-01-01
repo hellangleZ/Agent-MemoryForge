@@ -1171,7 +1171,10 @@ fn is_private_tier(tier: Option<&Value>) -> bool {
 }
 
 fn is_private_tier_name(tier: &str) -> bool {
-    matches!(tier.trim().to_ascii_lowercase().as_str(), "preferences" | "stm")
+    matches!(
+        tier.trim().to_ascii_lowercase().as_str(),
+        "preferences" | "stm"
+    )
 }
 
 /// Tiers that were removed in the 3-tier canonical model. Both are rejected with HTTP 422
@@ -1700,6 +1703,11 @@ fn project_service_payload(path: &str, mut scoped: Value) -> Value {
                 meta.entry("user_id".to_string())
                     .or_insert_with(|| Value::String(uid.clone()));
             }
+            if let Some(ttl) = obj.get("ttl_s").filter(|v| !v.is_null()) {
+                if let Some(n) = coerce_i64_like_pydantic(ttl) {
+                    meta.insert("ttl_s".into(), json!(n));
+                }
+            }
             let mut out = obj.clone();
             out.remove("user_id");
             out.insert("metadata".into(), Value::Object(meta));
@@ -2032,7 +2040,10 @@ async fn handle_simple_post_inner(
     path: &str,
 ) -> Result<Response, ApiError> {
     let mut val = parse_body(raw)?;
-    if matches!(path, "/v1/memory/read" | "/v1/memory/delete" | "/v1/memory/index/rebuild") {
+    if matches!(
+        path,
+        "/v1/memory/read" | "/v1/memory/delete" | "/v1/memory/index/rebuild"
+    ) {
         reject_removed_tiers(&val, path)?;
     }
     if ctx.is_service_key {
@@ -2607,11 +2618,22 @@ mod tests {
         assert_eq!(out["metadata"]["conversation_id"], json!("conv-1"));
         assert_eq!(out["metadata"]["task_id"], json!("task-1"));
         // Existing canonical fields survive verbatim.
-        for k in ["tenant_id", "workspace_id", "tier", "scope", "content", "actor_user_id", "actor_role"] {
+        for k in [
+            "tenant_id",
+            "workspace_id",
+            "tier",
+            "scope",
+            "content",
+            "actor_user_id",
+            "actor_role",
+        ] {
             assert!(out.get(k).is_some(), "missing {k}: {out}");
         }
         // 3-tier canonical fields are preserved (including extras from the flattened map).
-        assert_eq!(out["data"], json!({"key": "theme", "value": {"mode": "dark"}, "valid_from": "2027-01-01T00:00:00Z"}));
+        assert_eq!(
+            out["data"],
+            json!({"key": "theme", "value": {"mode": "dark"}, "valid_from": "2027-01-01T00:00:00Z"})
+        );
         assert_eq!(out["key"], json!("theme"));
         assert_eq!(out["value"], json!({"mode": "dark"}));
         assert_eq!(out["ttl_s"], json!(60));
@@ -2677,11 +2699,17 @@ mod tests {
                 assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
                 assert_eq!(err.detail, json!(expected));
             }
-            let err = reject_removed_tiers(&json!({"tier": "semantic", "target": tier}), "/v1/memory/write")
-                .unwrap_err();
+            let err = reject_removed_tiers(
+                &json!({"tier": "semantic", "target": tier}),
+                "/v1/memory/write",
+            )
+            .unwrap_err();
             assert_eq!(err.detail, json!(expected));
-            let err = reject_removed_tiers(&json!({"query": "q", "tiers": ["semantic", tier]}), "/v1/memory/search")
-                .unwrap_err();
+            let err = reject_removed_tiers(
+                &json!({"query": "q", "tiers": ["semantic", tier]}),
+                "/v1/memory/search",
+            )
+            .unwrap_err();
             assert_eq!(err.detail, json!(expected));
             let err = reject_removed_tiers(
                 &json!({"queries": [{"name": "q1", "kind": "read", "tier": tier}]}),
@@ -2690,7 +2718,12 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.detail, json!(expected));
         }
-        for path in ["/v1/memory/write", "/v1/memory/read", "/v1/memory/search", "/v1/memory/retrieve"] {
+        for path in [
+            "/v1/memory/write",
+            "/v1/memory/read",
+            "/v1/memory/search",
+            "/v1/memory/retrieve",
+        ] {
             assert!(reject_removed_tiers(&json!({"tier": "semantic"}), path).is_ok());
             assert!(reject_removed_tiers(&json!({}), path).is_ok());
             assert!(reject_removed_tiers(&json!({"tier": null}), path).is_ok());

@@ -1,7 +1,7 @@
 use amf_contract::*;
 use amf_index::{
-    entry_is_superseded, entry_ttl_expired, format_entry, hex_sha256, iter_entries,
-    list_md_files, DocInput, LocalHit, ParsedEntry, SearchFilters, WorkspaceIndex,
+    entry_is_superseded, entry_ttl_expired, format_entry, hex_sha256, iter_entries, list_md_files,
+    DocInput, LocalHit, ParsedEntry, SearchFilters, WorkspaceIndex,
 };
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -718,7 +718,10 @@ fn prepare_write(req: &WriteRequest) -> Result<PreparedWrite, BackendError> {
     let mut data = norm.data;
 
     // Caller-supplied metadata.id must never overwrite another append-only row.
-    meta.insert("id".into(), Value::String(Uuid::new_v4().simple().to_string()));
+    meta.insert(
+        "id".into(),
+        Value::String(Uuid::new_v4().simple().to_string()),
+    );
     if let Some(task) = req.task_id.as_deref().filter(|s| !s.trim().is_empty()) {
         meta.entry("task_id".to_string())
             .or_insert_with(|| Value::String(task.trim().to_string()));
@@ -895,9 +898,10 @@ impl LocalFileBackend {
     fn canonical_disk_entries(&self, ws_root: &Path) -> Vec<(String, ParsedEntry)> {
         let mut out = Vec::new();
         for file in list_md_files(ws_root) {
-            let Ok(rel) = file.strip_prefix(ws_root).map(|r| {
-                r.to_string_lossy().replace('\\', "/")
-            }) else {
+            let Ok(rel) = file
+                .strip_prefix(ws_root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+            else {
                 continue;
             };
             if is_removed_tier_path(&rel) {
@@ -923,11 +927,7 @@ impl LocalFileBackend {
     }
 
     /// Find canonical entries on disk whose `metadata.id` is one of `ids`.
-    fn find_entries_by_ids(
-        &self,
-        ws_root: &Path,
-        ids: &[String],
-    ) -> Vec<(String, ParsedEntry)> {
+    fn find_entries_by_ids(&self, ws_root: &Path, ids: &[String]) -> Vec<(String, ParsedEntry)> {
         if ids.is_empty() {
             return Vec::new();
         }
@@ -978,7 +978,10 @@ impl LocalFileBackend {
         for (rel, entry) in self.canonical_disk_entries(ws_root) {
             if let Some(id) = entry.metadata.get("id").and_then(Value::as_str) {
                 if wanted.contains(id) {
-                    by_file.entry(rel).or_default().push((id.to_string(), entry));
+                    by_file
+                        .entry(rel)
+                        .or_default()
+                        .push((id.to_string(), entry));
                 }
             }
         }
@@ -1087,10 +1090,7 @@ impl LocalFileBackend {
             let s = rel.get("subject").and_then(Value::as_str).unwrap_or("");
             let r = rel.get("relation").and_then(Value::as_str).unwrap_or("");
             let o = rel.get("object").and_then(Value::as_str).unwrap_or("");
-            if s.eq_ignore_ascii_case(subject)
-                && r == relation
-                && !o.eq_ignore_ascii_case(object)
-            {
+            if s.eq_ignore_ascii_case(subject) && r == relation && !o.eq_ignore_ascii_case(object) {
                 if let Some(id) = meta.get("id").and_then(Value::as_str) {
                     if !out.iter().any(|x| x == id) {
                         out.push(id.to_string());
@@ -1154,7 +1154,12 @@ impl LocalFileBackend {
         // Union explicit + auto target ids (dedup).
         let mut target_ids: Vec<String> = explicit_targets
             .iter()
-            .filter_map(|(_, e)| e.metadata.get("id").and_then(Value::as_str).map(str::to_string))
+            .filter_map(|(_, e)| {
+                e.metadata
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
             .collect();
         for id in auto_target_ids {
             if !target_ids.contains(&id) {
@@ -1170,7 +1175,13 @@ impl LocalFileBackend {
         if !declared_supersedes.is_empty() {
             prepared.metadata.insert(
                 "supersedes".into(),
-                Value::Array(declared_supersedes.iter().cloned().map(Value::String).collect()),
+                Value::Array(
+                    declared_supersedes
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
             );
         }
 
@@ -1190,7 +1201,9 @@ impl LocalFileBackend {
                     self.find_existing_pref_identity(&ws_root, &owner, &key);
                 let created_at = prev_created_at.unwrap_or_else(|| now_iso_s.clone());
                 let entry_id = prev_id.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
-                prepared.metadata.insert("id".into(), Value::String(entry_id));
+                prepared
+                    .metadata
+                    .insert("id".into(), Value::String(entry_id));
                 prepared
                     .metadata
                     .insert("created_at".into(), Value::String(created_at.clone()));
@@ -1200,7 +1213,9 @@ impl LocalFileBackend {
                 prepared
                     .metadata
                     .insert("updated_at".into(), Value::String(now_iso_s.clone()));
-                prepared.data.insert("created_at".into(), Value::String(created_at));
+                prepared
+                    .data
+                    .insert("created_at".into(), Value::String(created_at));
                 prepared
                     .data
                     .insert("recorded_at".into(), Value::String(now_iso_s.clone()));
@@ -1226,7 +1241,9 @@ impl LocalFileBackend {
                 let mut input = entry.1;
                 let out = entry.0;
                 self.mark_entry_id_in_out(&mut input, &out);
-                input.content = content_md;
+                // Index the preference key alongside the body so searching by key name or value
+                // finds the entry (`normalize_search_hit` renders clean `{key}: {value}` snippets).
+                input.content = format!("{content_md} {key} {}", key.replace('_', " "));
                 // Cleanup matching legacy path so stale legacy values never resurface.
                 let legacy_user = legacy_path_part_with_fallback(&owner, "_global");
                 let legacy_key = legacy_path_part_with_fallback(&key, "preference");
@@ -1435,7 +1452,11 @@ impl LocalFileBackend {
             };
             for entry in iter_entries(&text) {
                 let meta = &entry.metadata;
-                let meta_owner = meta.get("user_id").and_then(Value::as_str).unwrap_or("").trim();
+                let meta_owner = meta
+                    .get("user_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
                 if meta_owner != owner {
                     continue;
                 }
@@ -1471,15 +1492,13 @@ impl LocalFileBackend {
         // Explicit `tiers` containing removed `wm`/`graph` -> 422 before any search.
         let tiers_validated = canonical::validate_search_tiers(&req.tiers)?;
         let time_filters = canonical::TimeFilters::from_search(&req)?;
-        let (entity, relation) = canonical::salvage_entity_relation(&req.entity, &req.relation);
+        let (entity, relation) =
+            canonical::validate_entity_relation_filters(&req.entity, &req.relation)?;
         let top_k = req.top_k as usize;
         let started = Instant::now();
-        let tiers_eff: Vec<String> = tiers_validated.clone().unwrap_or_else(|| {
-            CANONICAL_TIERS
-                .iter()
-                .map(|t| (*t).to_string())
-                .collect()
-        });
+        let tiers_eff: Vec<String> = tiers_validated
+            .clone()
+            .unwrap_or_else(|| CANONICAL_TIERS.iter().map(|t| (*t).to_string()).collect());
         let scopes_clean = clean_filter_list(&req.scopes);
         let kinds_clean = clean_filter_list(&req.memory_kinds);
         let prefixes_clean = clean_path_prefixes(&req.path_prefixes)?;
@@ -1798,15 +1817,10 @@ impl LocalFileBackend {
                             {
                                 continue;
                             }
-                            if !canonical::metadata_passes_filters(&entry.metadata, &time_filters)
-                            {
+                            if !canonical::metadata_passes_filters(&entry.metadata, &time_filters) {
                                 continue;
                             }
-                            let entry_id = entry
-                                .metadata
-                                .get("id")
-                                .cloned()
-                                .unwrap_or(Value::Null);
+                            let entry_id = entry.metadata.get("id").cloned().unwrap_or(Value::Null);
                             let view = json!({
                                 "metadata": entry.metadata,
                                 "content": entry.content,
@@ -2193,18 +2207,19 @@ fn sort_stm_items_chronological(items: &mut [Value]) {
     items.sort_by(|a, b| {
         let af = a.get("covers_from_turn").and_then(Value::as_i64);
         let bf = b.get("covers_from_turn").and_then(Value::as_i64);
-        let k = |v: &Value, f: &str| {
-            v.get(f)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
-        };
-        (af.is_none(), af.unwrap_or(0), k(a, "recorded_at"), k(a, "created_at")).cmp(&(
-            bf.is_none(),
-            bf.unwrap_or(0),
-            k(b, "recorded_at"),
-            k(b, "created_at"),
-        ))
+        let k = |v: &Value, f: &str| v.get(f).and_then(Value::as_str).unwrap_or("").to_string();
+        (
+            af.is_none(),
+            af.unwrap_or(0),
+            k(a, "recorded_at"),
+            k(a, "created_at"),
+        )
+            .cmp(&(
+                bf.is_none(),
+                bf.unwrap_or(0),
+                k(b, "recorded_at"),
+                k(b, "created_at"),
+            ))
     });
 }
 
@@ -2230,6 +2245,24 @@ fn q_extra_bool(q: &RetrieveQuery, key: &str) -> Option<bool> {
 }
 
 fn build_read_body_for_query(req: &RetrieveRequest, q: &RetrieveQuery) -> ReadRequest {
+    let q_actor = q
+        .extra
+        .get("actor_user_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let q_role = q
+        .extra
+        .get("actor_role")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let eff_actor = req.actor_user_id.clone().or(q_actor);
+    let eff_role = req
+        .actor_role
+        .clone()
+        .or(q_role)
+        .or_else(|| eff_actor.as_ref().map(|_| "user".to_string()));
     ReadRequest {
         tenant_id: req.tenant_id.clone(),
         workspace_id: req.workspace_id.clone(),
@@ -2251,17 +2284,26 @@ fn build_read_body_for_query(req: &RetrieveRequest, q: &RetrieveQuery) -> ReadRe
             .include_superseded
             .or_else(|| q_extra_bool(q, "include_superseded"))
             .unwrap_or(false),
-        actor_user_id: req.actor_user_id.clone(),
-        actor_role: req.actor_role.clone(),
+        actor_user_id: eff_actor,
+        actor_role: eff_role,
         extra: Map::new(),
     }
 }
 
 fn build_search_body_for_query(req: &RetrieveRequest, q: &RetrieveQuery) -> SearchRequest {
-    let tiers = q
-        .tiers
-        .clone()
-        .or_else(|| q.tier.clone().map(|t| vec![t]));
+    let q_actor = q
+        .extra
+        .get("actor_user_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let q_role = q
+        .extra
+        .get("actor_role")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let eff_actor = req.actor_user_id.clone().or(q_actor);
+    let eff_role = req.actor_role.clone().or(q_role);
+    let tiers = q.tiers.clone().or_else(|| q.tier.clone().map(|t| vec![t]));
     let mut extra = Map::new();
     if let Some(v) = q_extra_value(q, "as_of") {
         if q.as_of.is_none() {
@@ -2290,8 +2332,8 @@ fn build_search_body_for_query(req: &RetrieveRequest, q: &RetrieveQuery) -> Sear
             .unwrap_or(false),
         entity: q.entity.clone().or_else(|| q_extra_str(q, "entity")),
         relation: q.relation.clone().or_else(|| q_extra_str(q, "relation")),
-        actor_user_id: req.actor_user_id.clone(),
-        actor_role: req.actor_role.clone(),
+        actor_user_id: eff_actor,
+        actor_role: eff_role,
         extra,
     }
 }
@@ -2454,11 +2496,7 @@ impl MemoryBackend for LocalFileBackend {
                 let mut docs = Vec::new();
                 for entry in iter_entries(&joined) {
                     let mut input = self.build_doc_input(&rel, &entry, None);
-                    input.doc_key = if input.entry_id.is_some() {
-                        format!("{rel}:{}", entry.start_line)
-                    } else {
-                        format!("{rel}:{}", entry.start_line)
-                    };
+                    input.doc_key = format!("{rel}:{}", entry.start_line);
                     input.vector = self.compute_write_embedding(&input.content).await;
                     docs.push(input);
                 }
@@ -2526,9 +2564,7 @@ impl MemoryBackend for LocalFileBackend {
                 .map(|t| {
                     iter_entries(&t)
                         .iter()
-                        .filter(|e| {
-                            e.metadata.get("tier").and_then(Value::as_str) == Some(tier)
-                        })
+                        .filter(|e| e.metadata.get("tier").and_then(Value::as_str) == Some(tier))
                         .count()
                 })
                 .sum()
@@ -2814,7 +2850,9 @@ fn validate_private_id(value: &str, field: &str) -> Result<String, BackendError>
         || text.len() > 256
         || text.starts_with('.')
         || text.contains("..")
-        || text.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | '\0'))
+        || text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '\0'))
     {
         return Err(BackendError::unprocessable(format!("Invalid {field}")));
     }
@@ -3455,7 +3493,6 @@ pub fn dual_profile_configured() -> bool {
     local && byrag
 }
 
-
 #[cfg(test)]
 mod parity_unit_tests {
     use super::*;
@@ -3469,9 +3506,15 @@ mod parity_unit_tests {
             m.insert("tier".into(), json!(tier));
             assert!(!entry_expired(&m));
             m.insert("expires_at_s".into(), past.clone());
-            assert!(entry_expired(&m), "{tier} past expires_at_s must be expired");
+            assert!(
+                entry_expired(&m),
+                "{tier} past expires_at_s must be expired"
+            );
             m.insert("expires_at_s".into(), future.clone());
-            assert!(!entry_expired(&m), "{tier} future expires_at_s must not be expired");
+            assert!(
+                !entry_expired(&m),
+                "{tier} future expires_at_s must not be expired"
+            );
         }
         let mut iso = Map::new();
         iso.insert("tier".into(), json!("semantic"));
@@ -3484,7 +3527,10 @@ mod parity_unit_tests {
     #[test]
     fn normalize_pref_key_matches_python_rules() {
         assert_eq!(normalize_pref_key("  Favorite-Color  "), "favorite_color");
-        assert_eq!(normalize_pref_key("output_language_pref"), "output_language");
+        assert_eq!(
+            normalize_pref_key("output_language_pref"),
+            "output_language"
+        );
         assert_eq!(normalize_pref_key(""), "");
     }
 

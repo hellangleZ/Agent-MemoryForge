@@ -170,14 +170,15 @@ async fn retrieve_batch_single_http_call_assembles_exact_context_and_no_jwt() {
     assert!(!ctx.content.contains("## Knowledge Graph"));
     assert!(!ctx.content.contains("## Working Memory"));
     // Preferences are sorted by key (a_key < z_key), independent of insertion order.
-    assert!(ctx
-        .stable_prefix
-        .contains("- a_key: first\n- z_key: last"));
+    assert!(ctx.stable_prefix.contains("- a_key: first\n- z_key: last"));
     assert_eq!(
         ctx.content,
         format!(
             "{}\n\n{}\n\n{}\n\n{}",
-            "FIXED_SYSTEM_PROMPT_V1", SDK_MEMORY_CONTEXT_RULES, ctx.stable_prefix, ctx.dynamic_context
+            "FIXED_SYSTEM_PROMPT_V1",
+            SDK_MEMORY_CONTEXT_RULES,
+            ctx.stable_prefix,
+            ctx.dynamic_context
         )
     );
 
@@ -251,7 +252,9 @@ async fn retrieve_per_query_fail_open_keeps_other_sections() {
     assert!(!ctx.content.contains("legacy graph lane ignored"));
     assert!(ctx.stable_prefix.is_empty());
     assert!(ctx.dynamic_context.contains("## Relevant Semantic Facts"));
-    assert!(ctx.dynamic_context.contains("## Recent Conversation Memory"));
+    assert!(ctx
+        .dynamic_context
+        .contains("## Recent Conversation Memory"));
     assert!(ctx.content.contains("stm ok"));
     assert!(ctx.content.contains("sem ok"));
     assert!(!ctx.prefix_stable);

@@ -801,7 +801,7 @@ def _record_diff(
             hits = (d or {}).get("hits") or []
             return sorted([(h.get("path"), h.get("line"), h.get("snippet"), h.get("tier"), h.get("memory_kind")) for h in hits])
         if label.startswith("get_"):
-            d = d or {}
+            d = d if isinstance(d, dict) else {}
             content = d.get("content") or ""
             body_lines = [ln for ln in content.splitlines() if not ln.startswith("<!-- am:entry")]
             return {"path": d.get("path"), "body": "\n".join(body_lines)}

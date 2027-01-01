@@ -150,7 +150,7 @@ alias `"json"`, i.e. `{"json": {...}}` is treated the same as `{"data": {...}}`)
 - `tags`: array of strings (max 20).
 - `importance`: number `0.0..=1.0` (default `0.7`; clamped on write).
 - `source`: string (default `"api"`; the distill worker passes `"distill"`).
-- `user_id`: nullable (the owner of the record; `semantic` itself is workspace-shared).
+- `user_id`: provenance user id string (`""` when not supplied; `semantic` is workspace-shared regardless of `user_id`).
 - `relationship`: `null` or `{subject, relation, object}` (see below).
 - `supersedes`: array of `entry_id` strings that this entry declared it replaces (the
   entry ids from the request that were actually found).
@@ -257,7 +257,7 @@ Top-level (optional) write fields accepted alongside `tier`/`scope`/`content`/`m
 | `conversation_id` | string | STM routing (`conversation_id` is required for `stm`; `round_id` goes inside `data`). |
 | `user_id`, `actor_user_id`, `actor_role` | string | Private-tier owner + RBAC actor. |
 | `key`, `value` | string / any JSON | Preference key/value (also accepted inside `data`/`metadata`). |
-| `ttl_s` | integer | Expiry TTL in seconds; positive integer applies to all 3 tiers; `<= 0` / non-integer is ignored with a repair note. |
+| `ttl_s` | integer | Expiry TTL in seconds; positive integer applies to all 3 tiers; `<= 0` / non-integer returns HTTP 422 (`"ttl_s must be a positive integer"`). |
 | `supersedes` | string[] | `entry_id`s to mark `superseded_by` (also accepted in `data.supersedes` which wins if both, or `metadata.supersedes`). |
 | `auto_supersede` | bool | Default `false`; see below. |
 | `occurred_at`, `occurred_from`, `occurred_to`, `valid_from`, `valid_until`, `expires_at` | timestamp | Bitemporal / lifecycle fields (tolerant on write — unparseable becomes `null`). |
@@ -274,7 +274,7 @@ Response:
     "created_at": "2027-01-02T10:00:00Z",
     "line_start": 1,
     "superseded": [],
-    "data": { "text": "...", "category": "decision", "tags": ["architecture"], "importance": 0.9, "source": "chat", "user_id": null, "occurred_at": "2027-01-02T09:00:00Z", "valid_from": null, "valid_until": null, "recorded_at": "2027-01-02T10:00:00Z", "created_at": "2027-01-02T10:00:00Z", "expires_at": null, "supersedes": [], "relationship": {"subject": "memory-service", "relation": "depends_on", "object": "sqlite-fts"}, "entry_id": "a41e..." }
+    "data": { "text": "...", "category": "decision", "tags": ["architecture"], "importance": 0.9, "source": "chat", "user_id": "alice", "occurred_at": "2027-01-02T09:00:00Z", "valid_from": null, "valid_until": null, "recorded_at": "2027-01-02T10:00:00Z", "created_at": "2027-01-02T10:00:00Z", "expires_at": null, "supersedes": [], "relationship": {"subject": "memory-service", "relation": "depends_on", "object": "sqlite-fts"}, "entry_id": "a41e..." }
   }
 }
 ```
@@ -364,8 +364,10 @@ Body:
 - `tiers`: optional subset of `preferences | semantic | stm`. Explicit `tiers` containing
   `"wm"` or `"graph"` → **HTTP 422** (`"Unsupported tier: wm"`). When omitted, all three
   canonical tiers are searched (legacy `wm`/`graph` records are never returned).
-- `entity` / `relation`: filter hits by `data.relationship` (`subject`/`object` contains
-  the entity, `relation` equals the canonical predicate). Optional.
+- `entity` / `relation`: filter hits by `relationship` (`entity` matches `subject` **or**
+  `object` via ASCII case-insensitive equality; `relation` matches the canonicalized predicate).
+  Items with `relationship: null` are excluded when either filter is given. Optional; passing
+  an empty `entity` / `relation`, `entity` > 256 chars, or `relation` > 64 chars returns HTTP 422.
 - `as_of` / `valid_at` / `include_superseded`: lifecycle filters (see
   [Lifecycle & point-in-time retrieval](#lifecycle--point-in-time-retrieval)).
 - `top_k` is clamped by validation (`1..100`).
@@ -633,7 +635,7 @@ text, and continue.
 | `relationship` partial object missing `subject` or `object` | `relationship: null`. |
 | `relationship.relation` invalid (e.g. `> 64` chars) | Normalized, or `related_to` when it cannot be normalized. |
 | `preferences` `data.type` disagrees with `value` | `type` is derived from `value` with a format note. |
-| `ttl_s <= 0` or non-integer on a supported tier | Ignored (no expiry derived) with a repair note. |
+| `ttl_s <= 0` or non-integer | **Hard 422** (`"ttl_s must be a positive integer"`), identical on both profiles. |
 | Clean, conformant write | `metadata.format_repaired = false`. |
 
 - Every salvaged write still returns HTTP **2xx**, memory text is always preserved, the
@@ -1245,7 +1247,7 @@ When `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED=true` and `AGENT_MEMORY_BYRAG_DOCS_
 
 - `/v1/memory/write` HTTP layer requires explicit **`scope`** (string label, e.g. `"project"`, `"user"`, `"conversation"`) alongside `tenant_id`, `workspace_id`, `tier` (`preferences` | `semantic` | `stm`) on service-key writes (JWT gateway writes default `scope` to `"project"`). The payload may be a canonical `data` object (or its `json` alias), a plain `content` string, or `metadata` fields — all are normalized into the canonical tier `data` (11/15/15 keys). `tier: "wm"` / `"graph"` and `target: "wm"` / `"graph"` return **422** `"Unsupported tier: ..."`. `task_id` is accepted as an optional metadata tag only.
 - Only the three canonical tiers exist: `preferences`, `semantic`, `stm`. `wm` (working memory) and `graph` (`kg_relations` text triples) were removed — their functionality moved to agent runtime/skills (task state) and to the inline `relationship` field on `semantic`/`stm` records (entity relationships). BY_RAG's document Neo4j `graph_context` on `/api/retrieve` is a separate document-QA capability.
-- Private preference lanes in `/v1/memory/context` and `/v1/memory/retrieve` require a resolved owner `user_id` (automatically defaulted to `sub` for JWT callers). For service-key callers, pass `user_id` (or `actor_user_id` for non-privileged roles) in body/queries; omitting it skips private lanes or returns `403` on direct `read`. STM lanes require `conversation_id`. `task_id` is a legacy optional metadata tag (accepted, never routed to a home — there is no `wm` tier). `include_graph` / `include_wm` / `graph_top_k` on `/v1/memory/context` are legacy accepted-and-ignored. Empty private sections without `user_id`/`conversation_id` are by design (least-privilege scoping).
+- Private preference lanes in `/v1/memory/context` and `/v1/memory/retrieve` require a resolved owner `user_id` (automatically defaulted to `sub` for JWT callers). For service-key callers, pass `user_id` (or `actor_user_id` for non-privileged roles) in body/queries; omitting it skips private lanes or returns `403` on direct `read`. STM lanes require `conversation_id`. `task_id` is a legacy optional metadata tag (accepted as optional metadata only, never routed to a memory tier — there is no `wm` tier). `include_graph` / `include_wm` / `graph_top_k` on `/v1/memory/context` are legacy accepted-and-ignored. Empty private sections without `user_id`/`conversation_id` are by design (least-privilege scoping).
 - Per-query params on `/v1/memory/retrieve` (`exclude_recent_turns`, `as_of`, `valid_at`, `include_superseded`, `entity`, `relation`) belong **inside each `queries[]` item**, never on the envelope.
 
 ### Admin user activation & BY_RAG account sync endpoints
