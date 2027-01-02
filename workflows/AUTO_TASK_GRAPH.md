@@ -4,7 +4,7 @@ This file defines the **Coordinator** instructions for dynamic multi-agent
 orchestration.
 
 The coordinator must output a single **TaskGraph JSON** object that can be
-validated and executed by `agent_memory_framework.orchestrator.TaskGraphOrchestrator`.
+validated and executed by `amf_agent::task_graph::TaskGraphOrchestrator`.
 
 Note: task progress tracking is handled by the executor (Task Run snapshots);
 you do not need to add “tracking” tasks to the graph.

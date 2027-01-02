@@ -3,10 +3,9 @@
 This example intentionally keeps LangChain as an optional integration dependency:
 
     python -m pip install langchain-core
-    python examples/langchain_gateway_agent.py --mint-dev-token
+    python examples/langchain_gateway_agent.py
 
-For production, pass AGENT_MEMORY_ACCESS_TOKEN instead of minting a local dev
-token. The script records end-to-end latency for the gateway call and validates
+Set AGENT_MEMORY_ACCESS_TOKEN to a gateway token. The script records end-to-end latency for the gateway call and validates
 that the returned answer contains expected memory facts.
 """
 
@@ -27,16 +26,6 @@ from langchain_core.tools import tool
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
-
-
-def _mint_dev_token(*, tenant_id: str, user_id: str, secret_file: str | None) -> str:
-    if secret_file and not os.getenv("AUTH_JWT_SECRET"):
-        with open(secret_file, "r", encoding="utf-8") as handle:
-            os.environ["AUTH_JWT_SECRET"] = handle.read().strip()
-
-    from agent_runtime.product.auth_tokens import create_access_token
-
-    return create_access_token(sub=user_id, tenant_id=tenant_id, expires_in_s=900)
 
 
 def _build_gateway_tool(
@@ -112,19 +101,11 @@ def main() -> int:
         "--question",
         default="请从长期记忆里回答：finance_mrr 的刷新 SLA、owner、上游依赖是什么？",
     )
-    parser.add_argument("--mint-dev-token", action="store_true")
-    parser.add_argument("--jwt-secret-file", default=".runtime/dev_auth_jwt_secret")
     args = parser.parse_args()
 
     token = os.getenv("AGENT_MEMORY_ACCESS_TOKEN")
-    if not token and args.mint_dev_token:
-        token = _mint_dev_token(
-            tenant_id=args.tenant_id,
-            user_id=args.user_id,
-            secret_file=args.jwt_secret_file,
-        )
     if not token:
-        raise SystemExit("Set AGENT_MEMORY_ACCESS_TOKEN or pass --mint-dev-token")
+        raise SystemExit("Set AGENT_MEMORY_ACCESS_TOKEN")
 
     gateway_tool = _build_gateway_tool(
         gateway_url=args.gateway_url,

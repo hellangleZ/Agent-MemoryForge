@@ -2,7 +2,7 @@
 
 Restores the Python-original helper assertions (RedisHelper serialization and
 MemoryPolicy.from_config `stm_ttl` alias vs `stm_ttl_s` non-alias) by executing the original
-Python helper classes in an isolated subprocess with `REPO_ROOT` on `sys.path` (so they pass on
+Python helper classes in an isolated subprocess with the pinned reference on `sys.path` (so they pass on
 the Python source contract independent of the Rust server under test), and maps the workflows
 to black-box HTTP against the Rust server:
   1) Nested JSON metadata fidelity through write -> get/search roundtrip (no loss).
@@ -20,6 +20,7 @@ import sys
 
 import pytest
 
+from _helpers import python_reference_root
 from _helpers import REPO_ROOT, assert_detail_error
 
 pytestmark = [pytest.mark.parity, pytest.mark.hermetic]
@@ -71,7 +72,7 @@ def test_python_original_policy_stm_ttl_alias_and_redis_helper_roundtrip() -> No
     - RedisHelper.deserialize(RedisHelper.serialize(data)) == data
     - MemoryPolicy.from_config({"stm_max_summaries": 7, "wm_max_size": 99}) applies overrides & defaults
     - MemoryPolicy.from_config({"stm_ttl": 60}).stm_ttl_s == 60, whereas `stm_ttl_s` key is IGNORED.
-    Runs against the Python source under REPO_ROOT (not Rust) so this contract is never inverted.
+    Runs against the Python source from the pinned revision (not Rust) so this contract is never inverted.
     """
     code = r"""
 import json, sys
@@ -93,7 +94,7 @@ assert MemoryPolicy.from_config({"stm_ttl_s": 60}).stm_ttl_s != 60
 print(json.dumps({"ok": True}))
 """
     proc = subprocess.run(
-        [sys.executable, "-c", code, str(REPO_ROOT)],
+        [sys.executable, "-c", code, str(python_reference_root())],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,

@@ -46,11 +46,9 @@ Or run the entire suite (excluding live A102 calls by default):
 python3 -m pytest parity-tests -m "not live"
 ```
 
-Note: root `pytest.ini` injects `--cov=. --cov-report=html:htmlcov` and `--strict-markers`.
-`parity-tests/conftest.py` unregisters repo coverage reporting and strips inherited `--cov*`
-options for this directory, and registers its own markers (`parity`, `hermetic`, `live`,
-`security`, `integration`, `unit`, `slow`). If running with `-p no:cov` on a minimal
-Python environment that lacks `pytest-cov`, pass `-p no:cov` (no config changes needed).
+Differential tests export the Python service from `c4c2f3015e5a1372c2d9eb0b3aa77c0f6369ea7e` into a temporary directory using `git archive`.
+For a shallow clone, fetch that commit or set `AMF_PYTHON_SRC_ROOT` to a checkout of it.
+The SDK tests use the current working tree. See [CI](../.github/workflows/rust-parity.yml) for dependencies.
 
 ## Files & source mapping
 
@@ -87,7 +85,7 @@ and `stm`:
 - Task-orchestration artifacts/snapshots (`sdk-compat/amf-task-graph`) are local JSON files under
   `AMF_TASK_ARTIFACT_DIR`, never memory writes.
 
-**Intentional divergence from the legacy Python reference**: the untouched Python memory service
+**Intentional divergence from the legacy Python reference**: the archived Python memory service
 (`agent_memory_service/`) still implements the old 5-tier behavior (`wm`, `graph`,
 `knowledge_graph`). Therefore the `wm`/`graph`/stats differential cases in
 `test_python_sdk_and_parity_gates.py` were converted from Python-vs-Rust differential comparisons

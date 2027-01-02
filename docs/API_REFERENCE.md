@@ -21,7 +21,7 @@ This document describes the HTTP APIs exposed by:
 - Memory Service (`agent_memory_service/`)
 - Product Gateway (`agent_runtime/product/`)
 
-For local startup instructions, see `docs/SERVICE_OPERATIONS.md`.
+For local startup instructions, see `docs/RUST_DEPLOYMENT.md`.
 
 ---
 
@@ -1172,8 +1172,7 @@ memory.memory_write(
 )
 ```
 
-- The **Python SDK** (`agent_memory_lib`, preserved read-only as the original Python
-  source) exposes `memory_write` / `memory_search` / `memory_read` / `build_context` /
+- The **Python SDK** (`agent_memory_lib`) exposes `memory_write` / `memory_search` / `memory_read` / `build_context` /
   `store_stm` helpers. Use the three canonical tiers (`preferences`, `semantic`, `stm`);
   the removed `wm` / `graph` tiers return 422 from the Rust service.
 - The **Rust SDK helpers** (`sdk-compat/amf-sdk`) target `preferences`, `semantic`, and
@@ -1195,7 +1194,7 @@ without turning one customer turn into many backend searches.
 
 Use this example for the preferred enterprise integration shape, where the
 customer's LangChain agent owns the LLM and Agent-MemoryForge is only the memory
-layer:
+layer. Set `AGENT_MEMORY_ACCESS_TOKEN` to a gateway token before running the example.
 
 ```bash
 python examples/langchain_memory_layer_agent.py \
@@ -1203,7 +1202,6 @@ python examples/langchain_memory_layer_agent.py \
   --tenant-id t_zhouboyang \
   --workspace-id ws_default \
   --user-id zhouboyang \
-  --mint-dev-token \
   --load-requests 20 \
   --concurrency 5
 ```

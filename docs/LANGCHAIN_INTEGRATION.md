@@ -84,7 +84,7 @@ then delegating the agent loop to our gateway.
 Run the preferred memory-layer E2E:
 
 ```bash
-python examples/langchain_memory_layer_agent.py --mint-dev-token --load-requests 20 --concurrency 5
+python examples/langchain_memory_layer_agent.py --load-requests 20 --concurrency 5
 ```
 
 A passing run proves:

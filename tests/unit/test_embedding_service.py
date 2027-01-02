@@ -47,9 +47,9 @@ def _install_fake_embedding_deps(monkeypatch):
 
 def _import_embedding_service(monkeypatch):
     _install_fake_embedding_deps(monkeypatch)
-    if "embedding_service" in sys.modules:
-        del sys.modules["embedding_service"]
-    return importlib.import_module("embedding_service")
+    if "deploy.embedding.embedding_service" in sys.modules:
+        del sys.modules["deploy.embedding.embedding_service"]
+    return importlib.import_module("deploy.embedding.embedding_service")
 
 
 def test_onnx_model_inference(monkeypatch):

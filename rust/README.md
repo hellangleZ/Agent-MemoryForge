@@ -2,7 +2,7 @@
 
 A complete Rust replacement for the Agent-MemoryForge Memory Service and Gateway, built on **Tokio + Axum**, modular crates, SQLite FTS5 + in-memory BM25/CJK index, and pooled `reqwest` clients.
 
-The Python sources in this repository are left untouched. No tokens or passwords are stored in source files; all endpoints and credentials are read from environment variables or a TOML config file.
+No tokens or passwords are stored in source files; all endpoints and credentials are read from environment variables or a TOML config file.
 
 ## Crates
 

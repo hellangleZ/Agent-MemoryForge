@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Cross-language tests export a pinned Python reference.
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -89,32 +91,5 @@ jobs:
           AMF_AMF_DISTILL_WORKER_BIN: ${{ github.workspace }}/target/debug/amf-distill-worker
         run: pytest -c /dev/null -o addopts="" -p no:cacheprovider -m "not live" parity-tests -q
 
-  python-original-tests:
-    # Original Python codebase tests (does NOT exercise Rust binary).
-    # Verifies that the preserved Python source under tests/ has not regressed.
-    name: python-original-tests (Original Python codebase tests — does NOT exercise Rust binary)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install \
-            "requests>=2.31.0,<3" "python-dotenv>=1.0.0,<2" \
-            "pytest>=7.4.0" "pytest-cov>=4.1.0" "pytest-asyncio>=0.21.0,<1" "pytest-mock>=3.11.0" \
-            "pydantic>=2.10.0,<2.11" \
-            "fastapi>=0.115.0,<0.116" "uvicorn[standard]>=0.32.0,<0.33" \
-            "redis>=4.5.0,<7" "neo4j>=5.0.0,<6" "numpy>=1.24.0" \
-            "psycopg[binary]>=3.1.0,<4" "PyYAML>=6.0" "httpx>=0.27.0" \
-            "mcp>=1.0.0,<2" "openai>=1.0.0" "PyJWT>=2.8.0" "cryptography>=41.0.0"
-
-      - name: pytest tests/unit -q (Original Python unit tests — does NOT run the Rust binary)
-        # tests/integration requires live external LLM/Redis/PostgreSQL services; only unit
-        # tests run in hermetic CI (same scope as local baseline 525 passed / 4 skipped).
-        run: python -m pytest -c /dev/null -o addopts="" -p no:cacheprovider tests/unit -q
+      - name: Python SDK and optional embedding runner tests
+        run: python -m pytest tests/unit -q

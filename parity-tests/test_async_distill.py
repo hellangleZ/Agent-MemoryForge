@@ -20,6 +20,7 @@ from typing import Any, Dict, List
 
 import pytest
 
+from _helpers import python_reference_root
 from _helpers import (
     clean_base_env,
     find_binary,
@@ -1013,19 +1014,14 @@ def test_worker_requeues_retryable_failure_with_attempt_and_eventual_dlq(fake_re
 def test_rust_worker_writes_all_four_tiers_to_original_python_memory_service(tmp_path) -> None:
     """C-08 cross-language guard: Rust `amf-distill-worker` -> original Python uvicorn memory service.
 
-    Skips cleanly when the original Python source checkout is not present; set
-    `AMF_PYTHON_SRC_ROOT` to point at it (defaults to `/tmp/amf-src-d5519-0`).
+    Uses the pinned Python service or a checkout from `AMF_PYTHON_SRC_ROOT`.
     """
     import http.client
     import os
     import sys as _sys
 
-    default_src_root = str(Path(__file__).resolve().parents[1])
-    src_root = os.environ.get("AMF_PYTHON_SRC_ROOT") or (
-        default_src_root if (Path(default_src_root) / "agent_memory_service" / "app.py").is_file() else "/tmp/amf-src-d5519-0"
-    )
-    if not (Path(src_root) / "agent_memory_service" / "app.py").is_file():
-        pytest.skip(f"original Python source not found at {src_root}")
+    src_root = str(python_reference_root())
+
     py_exe = os.environ.get("AMF_PYTHON_EXE", _sys.executable)
     service_key = "cross-lang-svc-key-" + os.urandom(8).hex()
     file_root = tmp_path / "py_memory_root"

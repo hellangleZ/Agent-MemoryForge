@@ -554,12 +554,12 @@ pub(crate) fn preference_at<'a>(
         return None;
     }
     let eligible = |row: &&Map<String, Value>| {
-        !filters
+        filters
             .as_of
             .as_ref()
-            .is_some_and(|(_, t)| metadata_recorded_epoch(row).is_some_and(|r| r > *t))
-            && !filters.valid_at.as_ref().is_some_and(|(_, t)| {
-                ts_epoch_relaxed(row.get("valid_from")).is_some_and(|r| r > *t)
+            .is_none_or(|(_, t)| metadata_recorded_epoch(row).is_none_or(|r| r <= *t))
+            && filters.valid_at.as_ref().is_none_or(|(_, t)| {
+                ts_epoch_relaxed(row.get("valid_from")).is_none_or(|r| r <= *t)
             })
     };
     let prev = meta

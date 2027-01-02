@@ -14,7 +14,6 @@ import json
 import os
 import shutil
 import subprocess
-from pathlib import Path
 
 import pytest
 
@@ -210,87 +209,6 @@ def test_auth_bearer_header_takes_precedence_over_cookie(server) -> None:
 
     bad_hdr = c.get("/portal/v1/me", headers={"Authorization": "Bearer invalid.token.here"})
     assert_detail_error(bad_hdr, 401)
-
-
-# ---------------------------------------------------------------------------
-# Compose configuration security (repo file contracts from 9496a68)
-# ---------------------------------------------------------------------------
-
-
-def test_compose_memory_service_key_and_no_host_port_publishing() -> None:
-    compose_path = REPO_ROOT / "docker-compose.yml"
-    if not compose_path.exists():
-        pytest.skip("docker-compose.yml not present in repository")
-    compose = compose_path.read_text(encoding="utf-8")
-
-    assert "  memory:" in compose and "  gateway:" in compose and "  distill_worker:" in compose
-    memory_block = compose.split("  memory:", 1)[1].split("  gateway:", 1)[0]
-    assert "AGENT_MEMORY_SERVICE_API_KEY=${AGENT_MEMORY_SERVICE_API_KEY:?set AGENT_MEMORY_SERVICE_API_KEY}" in memory_block
-    assert "ports:" not in memory_block, "memory service must not publish host ports in compose"
-    assert "expose:" in memory_block
-
-    gateway_block = compose.split("  gateway:", 1)[1].split("  distill_worker:", 1)[0]
-    worker_block = compose.split("  distill_worker:", 1)[1].split("  portal:", 1)[0]
-    required = "AGENT_MEMORY_SERVICE_API_KEY=${AGENT_MEMORY_SERVICE_API_KEY:?set AGENT_MEMORY_SERVICE_API_KEY}"
-    assert required in gateway_block
-    assert required in worker_block
-
-    for bad in ("agent_memory_dev_password", "dev-secret", "dev-gateway-key"):
-        assert bad not in compose, f"hardcoded default secret {bad} found in docker-compose.yml"
-    for required_env in (
-        "POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}",
-        "NEO4J_PASSWORD=${NEO4J_PASSWORD:?set NEO4J_PASSWORD}",
-        "AUTH_JWT_SECRET=${AUTH_JWT_SECRET:?set AUTH_JWT_SECRET}",
-        "AUTH_REFRESH_TOKEN_HASH_SECRET=${AUTH_REFRESH_TOKEN_HASH_SECRET:?set AUTH_REFRESH_TOKEN_HASH_SECRET}",
-        "PORTAL_SECRETS_KEY=${PORTAL_SECRETS_KEY:?set PORTAL_SECRETS_KEY}",
-    ):
-        assert required_env in compose, f"missing required compose env {required_env}"
-
-
-def test_compose_prod_secrets_key_and_cookie_https_alignment() -> None:
-    prod_path = REPO_ROOT / "docker-compose.prod.yml"
-    if not prod_path.exists():
-        pytest.skip("docker-compose.prod.yml not present")
-    prod = prod_path.read_text(encoding="utf-8")
-    gateway_block = prod.split("  gateway:", 1)[1].split("  distill_worker:", 1)[0]
-    assert "PORTAL_SECRETS_KEY=${PORTAL_SECRETS_KEY:?set PORTAL_SECRETS_KEY in .env}" in gateway_block
-
-    caddy = REPO_ROOT / "deploy" / "Caddyfile"
-    if caddy.exists():
-        text = caddy.read_text(encoding="utf-8")
-        non_comment = "\n".join(
-            ln for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")
-        )
-        assert ":80 {" not in non_comment
-        assert "{$CADDY_SITE_ADDRESS:localhost} {" in non_comment
-        assert "reverse_proxy gateway:8080" in non_comment
-        assert "AUTH_COOKIE_SECURE=${AUTH_COOKIE_SECURE:-1}" in prod
-        assert "CADDY_SITE_ADDRESS=${CADDY_SITE_ADDRESS:-localhost}" in prod
-
-
-def test_compose_async_distill_worker_wiring() -> None:
-    compose_path = REPO_ROOT / "docker-compose.yml"
-    if not compose_path.exists():
-        pytest.skip("docker-compose.yml not present")
-    compose = compose_path.read_text(encoding="utf-8")
-    gw_block = compose.split("  gateway:", 1)[1].split("  distill_worker:", 1)[0]
-    assert (
-        "MEMORY_DISTILL_ENABLED=${MEMORY_DISTILL_ENABLED:-1}" in gw_block
-        or "MEMORY_DISTILL_ENABLED: ${MEMORY_DISTILL_ENABLED:-1}" in gw_block
-    )
-    assert (
-        "MEMORY_DISTILL_EVERY_N_ROUNDS=${MEMORY_DISTILL_EVERY_N_ROUNDS:-1}" in gw_block
-        or "MEMORY_DISTILL_EVERY_N_ROUNDS: ${MEMORY_DISTILL_EVERY_N_ROUNDS:-1}" in gw_block
-    )
-    assert "PREFERENCE_EXTRACT_LLM_WHEN_NO_RULE" not in gw_block
-
-    worker_block = compose.split("  distill_worker:", 1)[1]
-    assert (
-        "MEMORY_DISTILL_ENABLED=${MEMORY_DISTILL_ENABLED:-1}" in worker_block
-        or "MEMORY_DISTILL_ENABLED: ${MEMORY_DISTILL_ENABLED:-1}" in worker_block
-    )
-    assert "MEMORY_DISTILL_STORE_PREFERENCES" in worker_block
-    assert "depends_on:" in worker_block
 
 
 def _resolve_compose_vars(value, env):

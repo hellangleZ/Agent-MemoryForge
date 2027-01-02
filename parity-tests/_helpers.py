@@ -6,7 +6,9 @@ pytest for fixtures/marks. Never imports the Python application under test.
 
 from __future__ import annotations
 
+import atexit
 import base64
+import functools
 import fnmatch
 import hashlib
 import hmac
@@ -32,6 +34,32 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REF_COMMIT = "9496a6886f540cdf664d5613d3d67e9a45519343"
+
+
+@functools.cache
+def python_reference_root() -> Path:
+    """Export the last Python server for cross-language tests only, without network access."""
+    if override := os.environ.get("AMF_PYTHON_SRC_ROOT"):
+        root = Path(override).resolve()
+        if not (root / "agent_memory_service/app.py").is_file():
+            raise ValueError(f"Missing Python reference service in {root}")
+        return root
+
+    revision = "c4c2f3015e5a1372c2d9eb0b3aa77c0f6369ea7e"
+    tmp = tempfile.TemporaryDirectory(prefix="amf-python-reference-")
+    atexit.register(tmp.cleanup)
+    root = Path(tmp.name)
+    with tempfile.TemporaryFile() as archive:
+        subprocess.run(
+            ["git", "archive", revision, "agent_memory_service", "agent_runtime",
+             "agent_memory_framework", "agent_memory_lib", "config", "utils",
+             "conversation_value_filter.py", "scripts"],
+            cwd=REPO_ROOT, stdout=archive, check=True,
+        )
+        archive.seek(0)
+        subprocess.run(["tar", "-xf", "-", "-C", str(root)], stdin=archive, check=True)
+    return root
+
 
 DEFAULT_JWT_SECRET = "test-jwt-secret-parity-0123456789abcdef"
 DEFAULT_REFRESH_SECRET = "test-refresh-hash-secret-parity-abcdef"

@@ -263,7 +263,7 @@ Choose one memory profile. Document lookup and fact publication have separate sw
 
 ## Code Architecture
 
-The [Rust implementation](rust/README.md) is the current runtime. The Python examples below describe the SDK and earlier integration paths. Use [the current agent contract](docs/AGENT_EVIDENCE.zh-CN.md) for route selection, receipts and evidence.
+The [Rust implementation](rust/README.md) is the current runtime. Python clients connect through the gateway SDK. Use [the current agent contract](docs/AGENT_EVIDENCE.zh-CN.md) for route selection, receipts and evidence.
 
 ## Memory Logic
 
@@ -440,7 +440,7 @@ memory.memory_write(
 
 ## LangChain Example
 
-The included memory-layer example keeps LangChain as the agent owner and uses
+Set `AGENT_MEMORY_ACCESS_TOKEN` to a gateway token. The included memory-layer example keeps LangChain as the agent owner and uses
 Agent-MemoryForge only for recall and write-back.
 
 ```bash
@@ -449,7 +449,6 @@ python examples/langchain_memory_layer_agent.py \
   --tenant-id t_zhouboyang \
   --workspace-id ws_default \
   --user-id zhouboyang \
-  --mint-dev-token \
   --load-requests 20 \
   --concurrency 5
 ```
@@ -614,285 +613,19 @@ CONTEXT_PLANNER_OPENAI_API_STYLE=chat
 
 ## Quick Start
 
-There are two common local paths:
-
-- **Docker stack**: fastest way to run the product locally, including Portal,
-  Gateway, Memory Service, Redis, Postgres/pgvector, Neo4j, and the async
-  distillation worker.
-- **Python development install**: useful when you want to run tests, work on the
-  SDK/framework, or start individual services manually.
-
-`pip install -e ".[all]"` only installs the Python package and optional Python
-dependencies. It does **not** start Docker, pull database images, create
-containers, or download embedding models.
-
-### Requirements
-
-- Python 3.11+
-- Docker and Docker Compose v2
-- Node.js 20+ if developing the portal outside Docker
-
-### Option A: Run The Docker Stack
-
-Use this path when you want the full product running locally: Portal, Gateway,
-Memory Service, Redis, Postgres/pgvector, Neo4j, and the async distillation
-worker.
-
-#### 1. Clone the repository
+Build the gateway and the asynchronous worker from the repository root.
 
 ```bash
-git clone https://github.com/hellangleZ/Agent-MemoryForge.git
-cd Agent-MemoryForge
+cargo build --locked -p amf-server --bin amf -p amf-distill-worker --bin amf-distill-worker
+target/debug/amf serve --help
 ```
 
-#### 2. Create a local environment file
-
-```bash
-cp env.min.example .env
-```
-
-Edit `.env` and set the LLM provider values.
-
-For OpenAI or an OpenAI-compatible endpoint that supports Responses API:
-
-```bash
-LLM_PROVIDER=openai-like
-OPENAI_API_KEY=<openai_api_key>
-OPENAI_MODEL=gpt-4o-mini
-OPENAI_API_STYLE=auto
-```
-
-For a Chat Completions-only OpenAI-compatible endpoint:
-
-```bash
-LLM_PROVIDER=openai-like
-OPENAI_BASE_URL=https://openai-compatible.example.com/v1
-OPENAI_API_KEY=<provider_api_key>
-OPENAI_MODEL=<model_or_deployment_name>
-OPENAI_API_STYLE=chat
-```
-
-If your machine already uses the default ports, override them in `.env` before
-starting:
-
-```bash
-PORTAL_PORT=3300
-GATEWAY_PORT=18080
-POSTGRES_PORT=25432
-REDIS_PORT=26379
-NEO4J_HTTP_PORT=27474
-NEO4J_BOLT_PORT=27687
-```
-
-The service script reads `.env` directly. One-off shell variables still win:
-
-```bash
-PORTAL_PORT=3300 scripts/services.sh start
-```
-
-#### 3. Start the stack
-
-```bash
-scripts/services.sh start
-```
-
-On first run, Docker Compose pulls public images such as Redis, Neo4j, and
-Postgres/pgvector, then builds the local Gateway, Memory Service, distillation
-worker, embedding image, and Portal image as needed.
-
-Later `start` and `restart` commands reuse existing images. Use `--build` after
-source or dependency changes:
-
-```bash
-scripts/services.sh --build restart
-```
-
-Local development secrets are generated under `.runtime/` when they are missing.
-Do not use those generated values for production.
-
-Vector search is stored in Postgres/pgvector. The optional local embedding
-service is disabled by default for fast startup. To run local ONNX embeddings,
-provide a real model folder and enable the vector profile:
-
-```bash
-AGENT_MEMORY_VECTOR_ENABLED=1 HOST_MODEL_PATH=/absolute/path/to/onnx-model-folder scripts/services.sh --build start
-```
-
-Agent-MemoryForge does not download ONNX embedding model files automatically.
-For production, prefer a managed embedding provider or a controlled internal
-model artifact pipeline.
-
-#### 4. Check health
-
-Default local URLs:
-
-- Portal: `http://127.0.0.1:3000`
-- Gateway: `http://127.0.0.1:8080`
-- Gateway health: `http://127.0.0.1:8080/health`
-- Memory Service: internal Docker service `memory:8001`
-- Redis: `127.0.0.1:16379`
-- Postgres: `127.0.0.1:15432`
-- Neo4j: `http://127.0.0.1:17474`
-
-Health check:
-
-```bash
-curl -fsS http://127.0.0.1:8080/health
-```
-
-Expected response:
-
-```json
-{"ok":true}
-```
-
-If you changed `GATEWAY_PORT`, use that port in the health-check URL.
-
-#### 5. Create the first Portal admin
-
-There is no default admin account, and public signup is disabled by default.
-Create a local admin after cloning. The script prompts for the password so it is
-not written into shell history:
-
-```bash
-python scripts/create_portal_user.py \
-  --username admin \
-  --tenant-id admin \
-  --role admin
-```
-
-Then open:
-
-```text
-http://127.0.0.1:3000/admin/login
-```
-
-If you changed `PORTAL_PORT`, use that port instead.
-
-For local-only development you can enable browser signup with:
-
-```bash
-PORTAL_SIGNUP_ENABLED=1
-scripts/services.sh restart
-```
-
-Do not enable public signup in production unless it is protected by your own
-identity and tenant-provisioning flow.
-
-#### 6. Useful service commands
-
-Useful commands:
-
-```bash
-scripts/services.sh status
-scripts/services.sh logs gateway
-scripts/services.sh logs distill_worker
-scripts/services.sh stop
-scripts/services.sh --build restart
-```
-
-`stop` stops containers and removes orphan containers for the selected Compose
-project. It does not remove named data volumes. Use `destroy` only when you want
-to delete local Redis/Postgres/Neo4j/memory volumes for that Compose project:
-
-```bash
-scripts/services.sh destroy
-```
-
-#### 7. Write and recall a memory from the SDK
-
-Install the SDK locally, then use the Gateway URL from your stack:
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -U pip
-python -m pip install -e ".[all]"
-```
-
-Production apps should use real workspace-scoped tokens. For local development,
-you can mint a dev token in the example runner:
-
-```bash
-python examples/langchain_memory_layer_agent.py \
-  --gateway-url http://127.0.0.1:8080 \
-  --tenant-id admin \
-  --workspace-id ws_default \
-  --user-id admin \
-  --mint-dev-token \
-  --load-requests 5 \
-  --concurrency 1
-```
-
-That example writes sample memory, recalls it through `build_context()`, and
-prints latency metrics.
-
-If you changed `GATEWAY_PORT`, pass the updated Gateway URL.
-
-### Option B: Python Development Install
-
-Use this when you want the Python package in editable mode for tests or local
-service development:
-
-```bash
-git clone https://github.com/hellangleZ/Agent-MemoryForge.git
-cd Agent-MemoryForge
-
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -U pip
-python -m pip install -e ".[all]"
-```
-
-This path does not start Redis, Postgres, Neo4j, Gateway, Portal, or the
-distillation worker. Start those with Docker Compose or run individual services
-manually according to the deployment guides.
-
-### Common Startup Problems
-
-| Symptom | Cause | Fix |
-| --- | --- | --- |
-| `bind: address already in use` | Another service is using a default port | Set `PORTAL_PORT`, `GATEWAY_PORT`, `POSTGRES_PORT`, `REDIS_PORT`, `NEO4J_HTTP_PORT`, or `NEO4J_BOLT_PORT` in `.env` |
-| Portal opens but login fails | No Portal user exists yet | Run `python scripts/create_portal_user.py --username admin --tenant-id admin --role admin` |
-| Chat works slowly | Distillation or provider calls are enabled against a slow LLM | Keep `MEMORY_DISTILL_ENABLED=0` for quick local UI tests, then enable it when testing memory extraction |
-| Local embedding service fails | `HOST_MODEL_PATH` does not contain a real ONNX model | Keep `AGENT_MEMORY_VECTOR_ENABLED=0`, or mount a real model folder |
-| Changes do not appear in Docker | Existing images were reused | Run `scripts/services.sh --build restart` |
-
----
-
-## Production Deployment Notes
-
-Minimum production posture:
-
-- set `APP_ENV=production`
-- keep Memory Service private on an internal network
-- expose the Product Gateway and Portal through HTTPS
-- set `AGENT_MEMORY_SERVICE_API_KEY`
-- set strong, distinct values for:
-  - `AUTH_JWT_SECRET`
-  - `AUTH_REFRESH_TOKEN_HASH_SECRET`
-  - `PORTAL_SECRETS_KEY`
-  - `AGENT_GATEWAY_API_KEY` if using gateway API-key enforcement
-- use Postgres/pgvector for production vector search
-- keep async distillation in the worker
-- keep local stdio MCP disabled for tenant self-service
-- keep `/v1/full-chain/*` disabled unless you are operating a trusted internal
-  environment
-- monitor Redis, Postgres, disk usage for Markdown truth, and distill queue lag
-
-Production compose:
-
-```bash
-scripts/services.sh --prod start
-```
-
-See:
-
-- [Configuration Reference](docs/CONFIG_REFERENCE.md)
-- [Docker Deployment](docs/DEPLOYMENT_DOCKER.md)
-- [Standard Deployment](docs/DEPLOYMENT_STANDARD.md)
-
----
+For deployment, follow the [Rust service guide](docs/RUST_DEPLOYMENT.md) or the
+[combined AMF and BY_RAG guide](docs/FULL_STACK_DEPLOYMENT.md).
+The [configuration reference](docs/CONFIG_REFERENCE.md) covers service settings.
+
+Python applications can install the [SDK](#python-sdk-example) with `python -m pip install .`.
+Set `AGENT_MEMORY_ACCESS_TOKEN` to a gateway token before running the [examples](examples/README.md).
 
 ## Portal
 
@@ -977,7 +710,7 @@ Private tiers require actor checks:
 ignores client-supplied `X-Forwarded-For`. Behind a reverse proxy, set
 `LOGIN_RATE_LIMIT_TRUSTED_PROXIES` to the proxy's IP/CIDR list so XFF from trusted
 proxies is honored (walking the XFF chain from right to left past trusted hops).
-`docker-compose.prod.yml` sets this for private Docker networks.
+`docker-compose.rust.prod.yml` sets this for private Docker networks.
 
 ### Secrets
 
@@ -1024,144 +757,20 @@ Expect placeholders in example files. Do not accept real credentials in source.
 
 ## Verification
 
-Backend:
-
 ```bash
-# 1) Original Python codebase tests (run Python source under tests/ — 554 passing here does NOT test Rust binaries):
-python -m pytest tests/unit -q
-python -m pytest tests/integration -q
-python -m pytest tests -q
+cargo test --workspace --locked
+python -m pip install -e '.[dev]'
+python -m pytest tests/unit
 ```
 
-Rust binaries and crates (the Rust implementation):
-
-```bash
-export PATH="$HOME/.cargo/bin:$PATH"
-# Workspace crates (does NOT include sdk-compat/* which are separate workspaces):
-cargo test --workspace --no-fail-fast
-
-# Standalone SDK / CLI crates under sdk-compat/ (each has its own [workspace] and Cargo.lock,
-# so adding them to root Cargo.toml `members` would cause a nested-workspace error — test explicitly):
-cargo test --manifest-path sdk-compat/amf-sdk/Cargo.toml --locked
-cargo test --manifest-path sdk-compat/amf-task-graph/Cargo.toml --locked
-cargo test --manifest-path sdk-compat/amf-portal-user/Cargo.toml --locked
-
-# Black-box Rust parity tests (spawns compiled Rust binaries, not Python app code):
-cargo build -p amf-server --bin amf -p amf-distill-worker --bin amf-distill-worker
-AMF_BIN="$PWD/target/debug/amf" \
-AMF_AMF_BIN="$PWD/target/debug/amf" \
-AMF_DISTILL_WORKER_BIN="$PWD/target/debug/amf-distill-worker" \
-python -m pytest -c /dev/null -o addopts="" -p no:cacheprovider -m "not live" parity-tests -q
-
-# Or run all gates in one script (adds fmt/clippy + Python original tests in a separate step):
-bash scripts/run_rust_parity_checks.sh
-
-# Python original `MemoryClient` smoke gate against a real spawned Rust `amf` (exits non-zero on any mismatch):
-python sdk-compat/python_client_smoke.py --no-build  # or with default build
-```
-
-Portal:
-
-```bash
-cd portal-ui
-npm run lint
-npm run build
-```
-
-Provider smoke checks:
-
-```bash
-python scripts/check_providers.py
-```
-
-Canonical 3-tier memory format validator (stdlib only; writes to a random
-`fmtcheck_<hex>` tenant and cleans up in `finally`):
-
-```bash
-AMF_BASE_URL=http://127.0.0.1:18080 MEMORY_SERVICE_API_KEY="$MEMORY_SERVICE_API_KEY" \
-  python3 scripts/validate_amf_memory_format.py
-```
-
-LangChain memory-layer E2E:
-
-```bash
-python examples/langchain_memory_layer_agent.py \
-  --mint-dev-token \
-  --load-requests 20 \
-  --concurrency 5
-```
-
----
-
-## Development Workflow
-
-Recommended loop:
-
-1. Make the change.
-2. Add focused tests for the changed behavior.
-3. Run the focused test file.
-4. Run the full backend suite before release.
-5. Run portal lint/build for UI or portal API changes.
-6. Run secret scans before staging and after staging.
-7. Commit only source, docs, tests, and required lockfiles.
-
-Do not commit:
-
-- `.env`
-- `.runtime/`
-- generated logs
-- local SQLite databases
-- coverage output
-- temporary screenshots
-- local backup files
-
----
-
-## Repository Map
-
-| Path | Purpose |
-| --- | --- |
-| `agent_memory_lib/` | Public Python SDK and client helpers |
-| `agent_memory_framework/` | Agent runtime primitives, tool loop, MCP clients, memory context assembly |
-| `agent_memory_service/` | Internal memory service and file-first backend |
-| `agent_runtime/product/` | Product Gateway, portal APIs, auth, usage, observability |
-| `agent_runtime/memory_distill/` | Distillation queue and settings |
-| `scripts/memory_distill_worker.py` | Async memory distillation worker |
-| `scripts/services.sh` | Local Docker stack lifecycle |
-| `portal-ui/` | Next.js admin/operator portal |
-| `examples/` | Integration examples and smoke tests |
-| `docs/` | Detailed architecture, API, config, deployment, and integration docs |
-| `scripts/validate_amf_memory_format.py` | Standalone stdlib validator for the 3-tier canonical JSON / bitemporal format |
-| `tests/` | Unit and integration tests (Python original code is frozen; Rust parity lives in `parity-tests/`) |
-
----
-
-## Documentation
-
-- [Product Overview](docs/PRODUCT_OVERVIEW.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [API Reference](docs/API_REFERENCE.md)
-- [Configuration Reference](docs/CONFIG_REFERENCE.md)
-- [LangChain Integration](docs/LANGCHAIN_INTEGRATION.md)
-- [Service Operations](docs/SERVICE_OPERATIONS.md)
-- [Docker Deployment](docs/DEPLOYMENT_DOCKER.md)
-- [Standard Deployment](docs/DEPLOYMENT_STANDARD.md)
-- [User Guide](docs/USER_GUIDE.md)
-
----
+See the [HTTP parity suite](parity-tests/README.md) for cross-language checks.
+The [architecture guide](docs/ARCHITECTURE.md) maps each service to its source.
 
 ## License
 
 MIT. See [LICENSE](LICENSE).
 
 ---
-
-## Project Status
-
-Agent-MemoryForge is designed as a memory layer that can be embedded into real
-agent platforms, not as a toy chat demo. The reference runtime and portal exist
-to validate and operate the memory product. The stable integration contract is
-the Gateway memory API plus the official Python SDK.
 
 ## Multi-Tenant Isolation & BY_RAG Field Interoperability
 
@@ -1203,7 +812,7 @@ Enterprise users / IAM scripts
 
 - Full configuration reference: `docs/CONFIG_REFERENCE.md` ("BY_RAG integration")
 - HTTP request/response schemas: `docs/API_REFERENCE.md` ("BY_RAG document fanout & account sync")
-- Compose/env setup & BY_RAG corpus binding: `docs/FULL_STACK_DEPLOYMENT.md` and `docs/DEPLOYMENT_DOCKER.md`
+- Compose/env setup & BY_RAG corpus binding: `docs/FULL_STACK_DEPLOYMENT.md` and `docs/RUST_DEPLOYMENT.md`
 - Prefer an MCP-native integration instead? Use BY_RAG's `byrag-mcp` `context_pack` MCP tool, which fuses `byrag-mem` + `byrag-rag` in BY_RAG itself.
 
 #### Quick-start env table (all opt-in, off by default)

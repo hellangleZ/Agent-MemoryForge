@@ -1,21 +1,12 @@
-# AMF Python -> Rust Full Parity Scaffold
+# AMF migration history
 
-Branch: `hellangleZ/original-amf-parity-base`
-Base: `hellangleZ/original-amf-parity-base` (`f728129`, plus coordinator scaffold updates `1d12680`, `39864f0`, `d3a111b`).
-Original Python reference: commit `9496a6886f540cdf664d5613d3d67e9a45519343` (`9496a68`).
-
-Rules:
-- **Do NOT modify BY_RAG_V2** and **do NOT modify original Python product sources or `portal-ui/`** (except additive parity doc/config at the root).
-- Keep original Python files unchanged so parity tests and workers can read them as reference.
-- Do not push the scaffold branch without coordinator authorization.
+This historical comparison uses paths from the [archived Python service](https://github.com/hellangleZ/Agent-MemoryForge/tree/c4c2f3015e5a1372c2d9eb0b3aa77c0f6369ea7e).
+For current commands see [deployment](RUST_DEPLOYMENT.md) and [parity tests](../parity-tests/README.md).
 
 ## 0. 3-tier canonical JSON memory + bitemporal lifecycle (Rust evolved beyond legacy Python)
 
 ### Python original vs Rust in this release
 
-- **Python AMF original source** (`agent_memory_framework/`, `agent_memory_service/`, `agent_runtime/`, and
-  `tests/unit`) is **preserved read-only** for reference. CI's `python-original-tests` job runs `tests/unit` against
-  that untouched Python code; it does not test the Rust binaries.
 - The **Rust implementation** has intentionally **evolved beyond legacy Python** in this release:
   1. **Removed `wm` and `graph` memory tiers** — the supported memory tiers are **exactly `preferences`,
      `semantic`, `stm`**.
