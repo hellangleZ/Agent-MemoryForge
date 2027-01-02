@@ -351,6 +351,7 @@ async fn byrag_outbound_write_isolates_metadata_id_against_hijack() {
         ttl_s: None,
         actor_user_id: Some(actor.into()),
         actor_role: Some("user".into()),
+        ..Default::default()
     };
 
     let r1 = backend.write(req_for("alice", "alice fact")).await.unwrap();

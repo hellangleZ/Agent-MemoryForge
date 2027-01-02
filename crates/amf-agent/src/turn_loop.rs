@@ -55,6 +55,17 @@ fn chat_history_rounds() -> i64 {
         .max(0)
 }
 
+/// 3-phase memory lifecycle for the built-in agent (prefix-cache friendly).
+///
+/// - `Initial`: no prior turns before the latest user message
+///   (`history_before` empty) — recall preferences + query-ranked semantic.
+/// - `Steady`: prior turns exist and the sliding window does not drop any of
+///   them — reuse preferences only (no semantic search, no STM read).
+/// - `Compact`: the sliding window drops older turns
+///   (`max_rounds > 0 && history_before.len() > max_rounds * 2`, or
+///   `max_rounds == 0` which drops all history) — rebuild with preferences +
+///   query-ranked semantic + STM summaries read with
+///   `exclude_recent_turns = Some(max_rounds)`.
 fn is_confirm_no(text: &str) -> bool {
     matches!(
         text.trim().to_ascii_lowercase().as_str(),
@@ -516,17 +527,11 @@ impl AgentRuntime {
                             &chosen_steps,
                             "step_mode",
                         );
-                        let _ = crate::wm::put_wm(
-                            self.deps.memory_backend.as_ref(),
-                            &ctx.tenant_id,
-                            &ctx.workspace_id,
-                            &user_id,
-                            &user_id,
-                            &actor_role,
-                            &conv_id,
-                            &wm_state,
-                        )
-                        .await;
+                        // Step-mode state is conversation metadata (session state), never a memory tier.
+                        metadata.insert(
+                            crate::wm::ACTIVE_STEP_MODE_META_KEY.into(),
+                            Value::Object(wm_state),
+                        );
                         metadata.remove("step_mode");
                         last_user = format!("开始执行第1步：{}", chosen_steps[0]);
                     } else {
@@ -543,17 +548,11 @@ impl AgentRuntime {
                             &user_steps,
                             "step_mode",
                         );
-                        let _ = crate::wm::put_wm(
-                            self.deps.memory_backend.as_ref(),
-                            &ctx.tenant_id,
-                            &ctx.workspace_id,
-                            &user_id,
-                            &user_id,
-                            &actor_role,
-                            &conv_id,
-                            &wm_state,
-                        )
-                        .await;
+                        // Step-mode state is conversation metadata (session state), never a memory tier.
+                        metadata.insert(
+                            crate::wm::ACTIVE_STEP_MODE_META_KEY.into(),
+                            Value::Object(wm_state),
+                        );
                         metadata.remove("step_mode");
                         last_user = format!("开始执行第1步：{}", user_steps[0]);
                     }
@@ -579,16 +578,7 @@ impl AgentRuntime {
                         .await;
                 }
             } else {
-                let wm = crate::wm::get_wm(
-                    self.deps.memory_backend.as_ref(),
-                    &ctx.tenant_id,
-                    &ctx.workspace_id,
-                    &user_id,
-                    &user_id,
-                    &actor_role,
-                    &conv_id,
-                )
-                .await;
+                let wm = metadata.get(crate::wm::ACTIVE_STEP_MODE_META_KEY).cloned();
                 let wm_active = wm
                     .as_ref()
                     .and_then(|w| w.get("status"))
@@ -808,7 +798,7 @@ impl AgentRuntime {
             if history_before.len() > max_msgs {
                 history_before[history_before.len() - max_msgs..].to_vec()
             } else {
-                history_before
+                history_before.clone()
             }
         };
         if history_trimmed.len() % 2 != 0 && !history_trimmed.is_empty() {
@@ -816,17 +806,9 @@ impl AgentRuntime {
         }
         context_builder::prune_history(&mut history_trimmed, 100);
 
-        // Fetch current conversation WM once for step-mode steering & tool visibility.
-        let current_wm = crate::wm::get_wm(
-            self.deps.memory_backend.as_ref(),
-            &ctx.tenant_id,
-            &ctx.workspace_id,
-            &user_id,
-            &user_id,
-            &actor_role,
-            &conv_id,
-        )
-        .await;
+        // Active step-mode state lives in conversation metadata (session state);
+        // no memory-backend read is issued for it.
+        let current_wm = metadata.get(crate::wm::ACTIVE_STEP_MODE_META_KEY).cloned();
         let active_step_mode_wm = crate::wm::has_active_step_mode_wm(current_wm.as_ref());
 
         let turn_tools = self
@@ -871,6 +853,8 @@ impl AgentRuntime {
             let mcp_resources =
                 collect_workspace_mcp_resources(self, &cfg, &ctx, active_step_mode_wm, &last_user)
                     .await;
+            let memory_phase = context_builder::memory_phase_for_turn(&history_before, max_rounds);
+            let exclude_recent_turns = memory_phase.exclude_recent_turns(max_rounds);
             let prompt_messages = self
                 .build_prompt_messages(
                     &ctx,
@@ -886,6 +870,8 @@ impl AgentRuntime {
                     active_step_mode_wm,
                     current_wm.as_ref(),
                     &mcp_resources,
+                    memory_phase,
+                    exclude_recent_turns,
                 )
                 .await;
             let model_for_turn = model_name.clone();
@@ -1056,9 +1042,13 @@ impl AgentRuntime {
                     std::collections::HashMap<String, crate::turn_support::ToolBindingRef>,
                 > = Arc::new(turn_tools_to_refs(tools_map, &backend, &tools_registry));
                 let exec_backend = backend.clone();
+                let step_state: crate::turn_support::SharedStepModeState =
+                    Arc::new(parking_lot::Mutex::new(current_wm.clone()));
+                let step_state_exec = step_state.clone();
                 let exec_cb: ToolExecCallback = Arc::new(move |name: String, args: Value| {
                     let map_ref = bindings.clone();
                     let be_c = exec_backend.clone();
+                    let step_state_c = step_state_exec.clone();
                     let (t, w, u, ar, cv) = (
                         tenant_c.clone(),
                         ws_c.clone(),
@@ -1068,7 +1058,16 @@ impl AgentRuntime {
                     );
                     Box::pin(async move {
                         crate::turn_support::run_tool_by_ref(
-                            &map_ref, &be_c, &t, &w, &u, &ar, &cv, &name, &args,
+                            &map_ref,
+                            &be_c,
+                            &t,
+                            &w,
+                            &u,
+                            &ar,
+                            &cv,
+                            &step_state_c,
+                            &name,
+                            &args,
                         )
                         .await
                     })
@@ -1101,6 +1100,19 @@ impl AgentRuntime {
                             messages: Vec::new(),
                             error: Some(err_msg),
                         });
+                    }
+                }
+                // Persist any step-mode state changes made by the
+                // `manage_working_memory` tool into conversation metadata.
+                let updated_step_state = crate::turn_support::snapshot_step_mode_state(&step_state);
+                if updated_step_state != current_wm {
+                    match updated_step_state {
+                        Some(st) => {
+                            metadata.insert(crate::wm::ACTIVE_STEP_MODE_META_KEY.into(), st);
+                        }
+                        None => {
+                            metadata.remove(crate::wm::ACTIVE_STEP_MODE_META_KEY);
+                        }
                     }
                 }
                 let audits_to_write: Vec<_> = pending_audits

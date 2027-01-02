@@ -572,7 +572,8 @@ async fn service_key_path_and_envelopes_and_status_and_rebuild() {
     .await;
     assert_eq!(s, 200);
     assert!(res["data"].is_array());
-    assert_eq!(res["data"][0]["final_answer"], "checkpoint");
+    assert_eq!(res["data"][0]["summary"], "checkpoint");
+    assert_eq!(res["data"][0]["content"], "checkpoint");
 
     // status requires service key and returns {"status":"success","data":{...}}
     let unauth = c

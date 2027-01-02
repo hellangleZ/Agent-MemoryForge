@@ -4,10 +4,15 @@
 =======================
 
 整合了smart_data_inject.py、smart_data_inject_pm.py、inject_project_demo_data.py三个文件
-基于smart_data_inject_pm.py的架构，提供完整的7层记忆系统数据注入功能
+基于smart_data_inject_pm.py的架构，面向 3 层规范化（canonical）记忆系统注入数据：
+
+- `preferences`：用户偏好（key -> 原生 JSON 值，按 (user_id, key) upsert）
+- `semantic`：语义事实 / 决策 / 约束 / 契约；**实体关系内嵌在 `data.relationship`
+  = {subject, relation, object}**（旧的 `graph` / `kg_relation` 记忆层已移除）
+- `stm`：对话摘要块（summary + covers_from_turn/covers_to_turn）
 
 功能特性：
-- 🧠 完整的7种记忆类型注入
+- 🧠 规范的 3 层记忆注入（preferences / semantic / stm）+ 运行时任务状态（本地 JSON）
 - 📊 项目管理专用场景数据
 - 🔄 智能数据变化生成
 - 🧹 模板数据清理功能
@@ -23,6 +28,7 @@ import random
 import sys
 import os
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from utils.logging_config import get_logger
 
@@ -45,6 +51,53 @@ MEMORY_SERVICE_URL = "http://127.0.0.1:8001"
 EMBEDDING_SERVICE_URL = "http://127.0.0.1:7999/v1/embeddings"
 USER_ID = "project_manager_alice"
 AGENT_ID = "agent_project_management_assistant"
+TENANT_ID = os.getenv("AGENT_MEMORY_TENANT_ID", "default")
+WORKSPACE_ID = os.getenv("AGENT_MEMORY_WORKSPACE_ID", "ws_default")
+CONVERSATION_ID = f"{USER_ID}_{AGENT_ID}_conversation_default"
+# 运行时任务状态目录（本地 task-run JSON 文件；不是记忆层，旧的 wm 记忆层已移除）
+TASK_STATE_ROOT = Path(
+    os.getenv("AMF_TASK_ARTIFACT_DIR")
+    or os.path.join(os.path.dirname(os.path.abspath(__file__)), "task_state")
+)
+
+
+def _post_memory(endpoint: str, body: dict) -> requests.Response:
+    """POST a canonical /v1/memory/<endpoint> request (with service key header if set)."""
+    headers = {}
+    service_key = os.getenv("MEMORY_SERVICE_API_KEY") or os.getenv(
+        "AGENT_MEMORY_SERVICE_API_KEY"
+    )
+    if service_key:
+        headers["x-agent-memory-service-key"] = service_key
+    return requests.post(
+        f"{MEMORY_SERVICE_URL}/v1/memory/{endpoint}",
+        json=body,
+        headers=headers,
+        timeout=15,
+    )
+
+
+def _scope() -> dict:
+    return {"tenant_id": TENANT_ID, "workspace_id": WORKSPACE_ID}
+
+
+def _safe_component(value: str) -> str:
+    return "".join(c if (c.isalnum() or c in "-_") else "_" for c in str(value))
+
+
+def save_task_state(run_id: str, task_id: str, artifact_name: str, state: dict) -> str:
+    """Persist runtime task state to <root>/<run_id>/artifacts/<task_id>__<name>.json."""
+    path = (
+        TASK_STATE_ROOT
+        / _safe_component(run_id)
+        / "artifacts"
+        / f"{_safe_component(task_id)}__{_safe_component(artifact_name)}.json"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return str(path)
 
 
 class UnifiedDataInjector:
@@ -223,68 +276,68 @@ class UnifiedDataInjector:
 
     def generate_comprehensive_scenarios(self):
         """生成全面的业务场景数据（整合原有三个文件的数据）"""
-            scenarios = [
-                # === 项目管理核心场景 (来自smart_data_inject_pm.py) ===
-                {
-                    "type": "semantic",
-                    "content": "电商重构项目启动会议：确定项目预算200万，周期6个月，团队12人。技术栈选择React+Node.js+MongoDB。第一个里程碑设定为2024年1月15日完成用户系统模块。",
-                    "metadata": {
-                        "date": "2024-01-01",
-                        "type": "项目启动",
+        scenarios = [
+            # === 项目管理核心场景 (来自smart_data_inject_pm.py) ===
+            {
+                "type": "semantic",
+                "content": "电商重构项目启动会议：确定项目预算200万，周期6个月，团队12人。技术栈选择React+Node.js+MongoDB。第一个里程碑设定为2024年1月15日完成用户系统模块。",
+                "metadata": {
+                    "date": "2024-01-01",
+                    "type": "项目启动",
                     "event_type": "project_kickoff",
                     "importance": 0.9,
                     "category": "项目管理",
                 },
-                },
-                {
-                    "type": "semantic",
-                    "content": "Sprint-1规划会议：决定采用2周Sprint周期，每日站会9:30AM，Sprint回顾会每两周五下午。用户故事拆分为32个任务，优先开发用户注册登录功能。",
-                    "metadata": {
-                        "date": "2024-01-15",
-                        "type": "Sprint规划",
+            },
+            {
+                "type": "semantic",
+                "content": "Sprint-1规划会议：决定采用2周Sprint周期，每日站会9:30AM，Sprint回顾会每两周五下午。用户故事拆分为32个任务，优先开发用户注册登录功能。",
+                "metadata": {
+                    "date": "2024-01-15",
+                    "type": "Sprint规划",
                     "event_type": "sprint_planning",
                     "sprint": "Sprint-1",
                     "importance": 0.7,
                 },
-                },
-                {
-                    "type": "semantic",
-                    "content": "里程碑M1评审会议：用户系统模块提前3天完成，功能测试100%通过，性能测试达标。发现用户密码重置流程存在安全隐患，已记录为高优先级bug，分配给安全团队处理。",
-                    "metadata": {
-                        "date": "2024-02-01",
-                        "type": "里程碑评审",
+            },
+            {
+                "type": "semantic",
+                "content": "里程碑M1评审会议：用户系统模块提前3天完成，功能测试100%通过，性能测试达标。发现用户密码重置流程存在安全隐患，已记录为高优先级bug，分配给安全团队处理。",
+                "metadata": {
+                    "date": "2024-02-01",
+                    "type": "里程碑评审",
                     "event_type": "milestone_review",
                     "milestone": "M1_user_system",
                     "importance": 0.8,
                 },
             },
-                # === 商务会议场景 (来自smart_data_inject.py) ===
-                {
-                    "type": "semantic",
-                    "content": "2024年Q1董事会会议：CEO提出数字化转型三年规划，预算2000万，重点投资AI和云计算基础设施。",
-                    "metadata": {
-                        "date": "2024-03-15",
-                        "type": "董事会会议",
+            # === 商务会议场景 (来自smart_data_inject.py) ===
+            {
+                "type": "semantic",
+                "content": "2024年Q1董事会会议：CEO提出数字化转型三年规划，预算2000万，重点投资AI和云计算基础设施。",
+                "metadata": {
+                    "date": "2024-03-15",
+                    "type": "董事会会议",
                     "importance": 0.9,
                     "category": "战略决策",
                 },
-                },
-                {
-                    "type": "semantic",
-                    "content": "与华为技术团队的技术交流会：讨论了5G+AI解决方案，华为承诺提供专门的技术支持团队。",
-                    "metadata": {
-                        "date": "2024-04-10",
-                        "type": "技术会议",
+            },
+            {
+                "type": "semantic",
+                "content": "与华为技术团队的技术交流会：讨论了5G+AI解决方案，华为承诺提供专门的技术支持团队。",
+                "metadata": {
+                    "date": "2024-04-10",
+                    "type": "技术会议",
                     "importance": 0.7,
                     "category": "合作伙伴",
                 },
-                },
-                {
-                    "type": "semantic",
-                    "content": "深圳出差安排：拜访比亚迪总部，讨论智能制造解决方案合作，住宿深圳湾1号酒店，预算12000元。",
-                    "metadata": {
-                        "date": "2024-06-05",
-                        "type": "出差方案",
+            },
+            {
+                "type": "semantic",
+                "content": "深圳出差安排：拜访比亚迪总部，讨论智能制造解决方案合作，住宿深圳湾1号酒店，预算12000元。",
+                "metadata": {
+                    "date": "2024-06-05",
+                    "type": "出差方案",
                     "location": "深圳",
                     "budget": 12000,
                     "importance": 0.6,
@@ -383,7 +436,6 @@ class UnifiedDataInjector:
         ]
 
         return scenarios
-
     def inject_semantic_memory(self):
         """注入语义记忆：项目管理知识库、最佳实践、标准流程"""
         _cli_print("🧠 注入语义记忆 - 项目管理知识库...")
@@ -437,18 +489,27 @@ class UnifiedDataInjector:
         ]
 
         for data in semantic_data:
-            response = requests.post(
-                f"{MEMORY_SERVICE_URL}/store",
-                json={
-                    "memory_type": data["memory_type"],
-                    "params": {"text": data["content"], "metadata": data["metadata"]},
+            meta = data["metadata"]
+            response = _post_memory(
+                "write",
+                {
+                    **_scope(),
+                    "tier": "semantic",
+                    "scope": "project",
+                    "data": {
+                        "text": data["content"],
+                        "category": "fact",
+                        "tags": [str(meta.get("topic") or meta.get("category") or "semantic")],
+                        "importance": float(meta.get("importance", 0.7)),
+                        "source": "unified_data_injector",
+                    },
                 },
             )
             if response.status_code == 200:
-                _cli_print(f"✅ 语义记忆注入成功: {data['metadata']['topic']}")
+                _cli_print(f"✅ 语义记忆注入成功: {meta['topic']}")
             else:
                 _cli_error(
-                    f"❌ 语义记忆注入失败: {data['metadata']['topic']} - {response.text}"
+                    f"❌ 语义记忆注入失败: {meta['topic']} - {response.text}"
                 )
             time.sleep(0.1)
 
@@ -512,18 +573,29 @@ class UnifiedDataInjector:
         ]
 
         for data in event_data:
-            response = requests.post(
-                f"{MEMORY_SERVICE_URL}/store",
-                json={
-                    "memory_type": data["memory_type"],
-                    "params": {"text": data["content"], "metadata": data["metadata"]},
+            meta = data["metadata"]
+            response = _post_memory(
+                "write",
+                {
+                    **_scope(),
+                    "tier": "semantic",
+                    "scope": "project",
+                    "data": {
+                        "text": data["content"],
+                        "category": "fact",
+                        "tags": [str(meta.get("event_type", "event"))],
+                        "importance": float(meta.get("importance", 0.7)),
+                        "source": "unified_data_injector",
+                        # 事件发生时间（event time）与记录时间（recorded_at）分开保存
+                        "occurred_at": data["timestamp"],
+                    },
                 },
             )
             if response.status_code == 200:
-                _cli_print(f"✅ 情节记忆注入成功: {data['metadata']['event_type']}")
+                _cli_print(f"✅ 情节记忆注入成功: {meta['event_type']}")
             else:
                 _cli_error(
-                    f"❌ 情节记忆注入失败: {data['metadata']['event_type']} - {response.text}"
+                    f"❌ 情节记忆注入失败: {meta['event_type']} - {response.text}"
                 )
             time.sleep(0.1)
 
@@ -558,15 +630,16 @@ class UnifiedDataInjector:
         success_count = 0
         for data in preference_data:
             try:
-                response = requests.post(
-                    f"{MEMORY_SERVICE_URL}/store",
-                    json={
-                        "memory_type": "ltm_preference",
-                        "params": {
-                            "user_id": USER_ID,
-                            "key": data["key"],
-                            "value": data["value"],
-                        },
+                response = _post_memory(
+                    "write",
+                    {
+                        **_scope(),
+                        "tier": "preferences",
+                        "scope": "user",
+                        "user_id": USER_ID,
+                        "actor_user_id": USER_ID,
+                        "actor_role": "user",
+                        "data": {"key": data["key"], "value": data["value"]},
                     },
                 )
                 if response.status_code == 200:
@@ -579,22 +652,26 @@ class UnifiedDataInjector:
                 _cli_error(f"❌ 长期偏好注入异常: {data['key']} - {e}")
             time.sleep(0.1)
 
-        _cli_print(f"📊 LTM偏好注入完成: {success_count}/5 成功")
+        _cli_print(f"📊 LTM偏好注入完成: {success_count}/{len(preference_data)} 成功")
 
-        # 验证注入结果
+        # 验证注入结果：/v1/memory/read tier=preferences + key 返回原生 JSON 值本身
         _cli_print("\n🔍 验证注入结果...")
         for data in preference_data:
             try:
-                response = requests.post(
-                    f"{MEMORY_SERVICE_URL}/retrieve",
-                    json={
-                        "memory_type": "ltm_preference",
-                        "params": {"user_id": USER_ID, "key": data["key"]},
+                response = _post_memory(
+                    "read",
+                    {
+                        **_scope(),
+                        "tier": "preferences",
+                        "user_id": USER_ID,
+                        "actor_user_id": USER_ID,
+                        "actor_role": "user",
+                        "key": data["key"],
                     },
                 )
                 if response.status_code == 200:
                     result = response.json()
-                    if result.get("data"):
+                    if result.get("data") is not None:
                         _cli_print(f"✅ 验证成功: {data['key']} - 数据已存储")
                     else:
                         _cli_print(f"⚠️ 验证失败: {data['key']} - 数据为空")
@@ -605,11 +682,16 @@ class UnifiedDataInjector:
                 _cli_error(f"❌ 验证异常: {data['key']} - {e}")
             time.sleep(0.1)
 
-    def inject_knowledge_graph(self):
-        """注入知识图谱：团队成员关系、技能、协作网络"""
-        _cli_print("🕸️ 注入知识图谱 - 团队关系网络...")
+    def inject_relationships(self):
+        """注入实体关系：团队成员关系、技能、协作网络。
 
-        knowledge_graph_data = [
+        旧的 `graph` / `kg_relation` 记忆层已移除：每条关系写为一条 `semantic` 记录，
+        关系本体保存在 `data.relationship = {subject, relation, object}`，
+        之后可用 `/v1/memory/search` 的 `entity` / `relation` 过滤条件查询。
+        """
+        _cli_print("🕸️ 注入实体关系 - 团队关系网络（semantic + relationship）...")
+
+        relationship_data = [
             {
                 "subject": "Bob Chen",
                 "relation": "specializes_in",
@@ -642,35 +724,50 @@ class UnifiedDataInjector:
             },
         ]
 
-        for data in knowledge_graph_data:
-            response = requests.post(
-                f"{MEMORY_SERVICE_URL}/store",
-                json={
-                    "memory_type": "kg_relation",
-                    "params": {
-                        "subject": data["subject"],
-                        "relation": data["relation"],
-                        "obj": data["obj"],
+        for data in relationship_data:
+            subject, relation, obj = data["subject"], data["relation"], data["obj"]
+            response = _post_memory(
+                "write",
+                {
+                    **_scope(),
+                    "tier": "semantic",
+                    "scope": "project",
+                    "data": {
+                        "text": f"{subject} {relation} {obj}",
+                        "category": "fact",
+                        "tags": ["relationship"],
+                        "importance": 0.7,
+                        "source": "unified_data_injector",
+                        "relationship": {
+                            "subject": subject,
+                            "relation": relation,
+                            "object": obj,
+                        },
                     },
                 },
             )
             if response.status_code == 200:
                 _cli_print(
-                    f"✅ 知识图谱注入成功: {data['subject']} -> {data['relation']} -> {data['obj']}"
+                    f"✅ 实体关系注入成功: {subject} -> {relation} -> {obj}"
                 )
             else:
                 _cli_error(
-                    f"❌ 知识图谱注入失败: {data['subject']} -> {data['relation']} - {response.text}"
+                    f"❌ 实体关系注入失败: {subject} -> {relation} -> {obj} - {response.text}"
                 )
             time.sleep(0.1)
 
-    def inject_working_memory(self):
-        """注入工作记忆：当前进行中的复杂任务"""
-        _cli_print("🧮 注入工作记忆 - 当前任务跟踪...")
+    def inject_task_state(self):
+        """注入任务状态：当前进行中的复杂任务。
 
-        working_memory_data = [
+        任务状态属于 Agent 运行时状态，不是记忆层：旧的 `wm`（工作记忆）记忆层已移除，
+        `tier: "wm"` 会返回 HTTP 422。这里把任务状态写入本地 task-run JSON 文件
+        （`<TASK_STATE_ROOT>/<run_id>/artifacts/<task_id>__state.json`），
+        不会污染 `semantic` 召回。
+        """
+        _cli_print("🧮 注入任务状态 - 当前任务跟踪（本地 task-run JSON 文件）...")
+
+        task_state_data = [
             {
-                "memory_type": "working_memory",
                 "metadata": {
                     "task_id": "sprint_planning_current",
                     "task_type": "multi_step_planning",
@@ -680,7 +777,6 @@ class UnifiedDataInjector:
                 "content": "当前Sprint-4规划任务：1.已完成：需求梳理，技术方案评审 2.进行中：用户故事拆分(40%完成) 3.待完成：工作量评估，任务分配，Sprint目标确定 4.风险点：商品推荐算法复杂度超预期",
             },
             {
-                "memory_type": "working_memory",
                 "metadata": {
                     "task_id": "performance_optimization",
                     "task_type": "technical_investigation",
@@ -690,7 +786,6 @@ class UnifiedDataInjector:
                 "content": "性能优化调研任务：1.已识别：首页加载时间3.2秒，目标<2秒 2.分析中：数据库查询瓶颈，Redis缓存命中率 3.待测试：CDN加速方案，图片压缩优化 4.负责人：David Liu",
             },
             {
-                "memory_type": "working_memory",
                 "metadata": {
                     "task_id": "api_integration_payment",
                     "task_type": "integration_task",
@@ -701,32 +796,30 @@ class UnifiedDataInjector:
             },
         ]
 
-        for data in working_memory_data:
-            response = requests.post(
-                f"{MEMORY_SERVICE_URL}/store",
-                json={
-                    "memory_type": "wm",
-                    "params": {
+        for data in task_state_data:
+            task_id = data["metadata"]["task_id"]
+            try:
+                path = save_task_state(
+                    CONVERSATION_ID,
+                    task_id,
+                    "state",
+                    {
+                        "run_id": CONVERSATION_ID,
+                        "task_id": task_id,
                         "agent_id": AGENT_ID,
-                        "task_id": data["metadata"]["task_id"],
-                        "data": {
-                            "content": data["content"],
-                            "metadata": data["metadata"],
-                        },
+                        "content": data["content"],
+                        "metadata": data["metadata"],
                     },
-                },
-            )
-            if response.status_code == 200:
-                _cli_print(f"✅ 工作记忆注入成功: {data['metadata']['task_id']}")
-            else:
-                _cli_error(
-                    f"❌ 工作记忆注入失败: {data['metadata']['task_id']} - {response.text}"
                 )
-            time.sleep(0.1)
+                _cli_print(f"✅ 任务状态注入成功: {task_id} -> {path}")
+            except Exception as e:
+                logger.exception("任务状态注入异常: %s", task_id)
+                _cli_error(f"❌ 任务状态注入异常: {task_id} - {e}")
+            time.sleep(0.05)
 
     def inject_stm_data(self):
-        """为STM注入一些对话历史数据"""
-        _cli_print("💭 注入STM数据 - 对话历史...")
+        """为 STM 注入对话摘要块（canonical `stm` tier：summary + covers_from/to_turn）。"""
+        _cli_print("💭 注入STM数据 - 对话摘要块...")
 
         stm_data = [
             {
@@ -751,16 +844,52 @@ class UnifiedDataInjector:
             },
         ]
 
-        # 注入STM数据
+        # 注入 STM 摘要块：把 4 条对话消息组织成 2 个互不重叠的轮次 [1..1]、[2..2]
         try:
-            conversation_id = f"{USER_ID}_{AGENT_ID}_conversation_default"
-
-            for msg in stm_data:
-                stm_key = f"stm:{conversation_id}"
-                self.redis_client.lpush(stm_key, json.dumps(msg))
-
-            self.redis_client.expire(stm_key, 3600)  # 1小时过期
-            _cli_print(f"✅ STM数据注入成功: {len(stm_data)}条对话记录")
+            conversation_id = CONVERSATION_ID
+            summary_1 = (
+                "用户询问项目整体进展；助手回复：电商重构项目进展良好，"
+                "已完成用户系统模块，正在进行商品管理模块开发，整体进度符合预期。"
+            )
+            summary_2 = (
+                "用户询问 Sprint 规划会议准备情况；助手回复：需求梳理和技术方案评审已完成，"
+                "用户故事拆分 40%，还需工作量评估和任务分配，风险是商品推荐算法复杂度可能超预期。"
+            )
+            chunks = [
+                (1, 1, summary_1, ["项目进展", "商品管理模块"]),
+                (2, 2, summary_2, ["Sprint-4", "风险"]),
+            ]
+            ok_count = 0
+            for from_turn, to_turn, summary, key_points in chunks:
+                response = _post_memory(
+                    "write",
+                    {
+                        **_scope(),
+                        "tier": "stm",
+                        "scope": "conversation",
+                        "conversation_id": conversation_id,
+                        "actor_user_id": USER_ID,
+                        "actor_role": "user",
+                        "data": {
+                            "summary": summary,
+                            "conversation_id": conversation_id,
+                            "covers_from_turn": from_turn,
+                            "covers_to_turn": to_turn,
+                            "round_id": str(to_turn),
+                            "key_points": key_points,
+                        },
+                    },
+                )
+                if response.status_code == 200:
+                    ok_count += 1
+                else:
+                    _cli_error(
+                        f"❌ STM摘要块注入失败 [{from_turn}..{to_turn}] - {response.text}"
+                    )
+                time.sleep(0.1)
+            _cli_print(
+                f"✅ STM数据注入成功: {ok_count}/{len(chunks)} 个摘要块 (原始对话消息 {len(stm_data)} 条)"
+            )
 
         except Exception as e:
             logger.exception("STM数据注入失败")
@@ -784,15 +913,24 @@ class UnifiedDataInjector:
             metadata["user_id"] = USER_ID
 
             try:
-                memory_type = base["type"]
-                if memory_type == "semantic":
-                    response = requests.post(
-                        f"{MEMORY_SERVICE_URL}/store",
-                        json={
-                            "memory_type": "semantic_fact",
-                            "params": {"text": content, "metadata": metadata},
+                base_meta = base.get("metadata") or {}
+                response = _post_memory(
+                    "write",
+                    {
+                        **_scope(),
+                        "tier": "semantic",
+                        "scope": "project",
+                        "data": {
+                            "text": content,
+                            "category": "fact",
+                            "tags": [
+                                str(base_meta.get("category") or base_meta.get("type") or "scenario")
+                            ],
+                            "importance": float(base_meta.get("importance", 0.7)),
+                            "source": "unified_data_injector",
                         },
-                    )
+                    },
+                )
 
                 if response.status_code == 200:
                     _cli_print(
@@ -923,7 +1061,7 @@ class UnifiedDataInjector:
             _cli_print("💡 这是正常的，表结构将在首次数据注入时自动创建")
 
     def inject_all_memory_types(self):
-        """注入所有7种记忆类型的数据"""
+        """注入全部 3 层规范记忆（preferences / semantic / stm）+ 运行时任务状态"""
         _cli_print("🚀 开始统一数据注入流程...")
         _cli_print(f"👤 用户: {USER_ID}")
         _cli_print(f"🤖 助手: {AGENT_ID}")
@@ -953,12 +1091,12 @@ class UnifiedDataInjector:
             self.inject_ltm_preference()
             _cli_print("\n" + "=" * 50)
 
-            # 5. 注入知识图谱
-            self.inject_knowledge_graph()
+            # 5. 注入实体关系（semantic 记录内嵌 relationship 字段）
+            self.inject_relationships()
             _cli_print("\n" + "=" * 50)
 
-            # 6. 注入工作记忆
-            self.inject_working_memory()
+            # 6. 注入任务状态（本地 task-run JSON 文件，不是记忆层）
+            self.inject_task_state()
             _cli_print("\n" + "=" * 50)
 
             # 7. 注入STM数据
@@ -969,7 +1107,7 @@ class UnifiedDataInjector:
             self.inject_comprehensive_scenarios(25)
 
             _cli_print("\n🎉 统一数据注入完成！")
-            _cli_print("📊 已注入所有7种记忆类型的数据")
+            _cli_print("📊 已注入 3 层规范记忆（preferences / semantic / stm）+ 任务状态")
             _cli_print(
                 "💡 现在可以运行 project_management_demo_real.py 体验完整的记忆系统！"
             )
@@ -982,21 +1120,23 @@ class UnifiedDataInjector:
 
 def main():
     """主函数：选择注入模式"""
-    _cli_print("=== 统一智能数据注入器 v3.0 ===")
+    _cli_print("=== 统一智能数据注入器 v4.0 (3-tier canonical) ===")
     _cli_print(
         "整合了smart_data_inject.py、smart_data_inject_pm.py、inject_project_demo_data.py"
     )
-    _cli_print("基于smart_data_inject_pm.py架构，提供完整的7层记忆系统数据注入\n")
+    _cli_print(
+        "面向 3 层规范记忆（preferences / semantic / stm）+ 运行时任务状态的数据注入\n"
+    )
 
     _cli_print("请选择注入模式：")
-    _cli_print("1. 完整注入 - 所有7种记忆类型 (推荐)")
-    _cli_print("2. 仅注入语义记忆")
-    _cli_print("3. 仅注入事件/会议纪要(semantic_fact)")
-    _cli_print("4. 仅注入LTM偏好 (修复后)")
-    _cli_print("5. 仅注入知识图谱")
-    _cli_print("6. 仅注入工作记忆")
-    _cli_print("7. 仅注入STM数据")
-    _cli_print("8. 仅注入综合场景")
+    _cli_print("1. 完整注入 - 全部 3 层规范记忆 + 任务状态 (推荐)")
+    _cli_print("2. 仅注入语义记忆 (semantic)")
+    _cli_print("3. 仅注入事件/会议纪要 (semantic + occurred_at)")
+    _cli_print("4. 仅注入LTM偏好 (preferences)")
+    _cli_print("5. 仅注入实体关系 (semantic + relationship)")
+    _cli_print("6. 仅注入任务状态 (本地 task-run JSON，非记忆层)")
+    _cli_print("7. 仅注入STM摘要块 (stm)")
+    _cli_print("8. 仅注入综合场景 (semantic)")
     _cli_print("9. 仅清理模板数据")
 
     choice = input("\n请输入选择 (1-9): ").strip()
@@ -1012,9 +1152,9 @@ def main():
     elif choice == "4":
         injector.inject_ltm_preference()
     elif choice == "5":
-        injector.inject_knowledge_graph()
+        injector.inject_relationships()
     elif choice == "6":
-        injector.inject_working_memory()
+        injector.inject_task_state()
     elif choice == "7":
         injector.inject_stm_data()
     elif choice == "8":

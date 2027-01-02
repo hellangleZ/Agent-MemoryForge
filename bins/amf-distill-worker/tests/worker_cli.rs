@@ -273,10 +273,9 @@ fn run_worker(
 }
 
 const DISTILL_REPLY: &str = r#"{
-  "stm_summary": {"user_request": "项目预算与汇报格式", "final_answer": "项目预算500万元，汇报使用周报格式。"},
-  "semantic_facts": [{"text": "项目预算是500万元", "importance": 0.95, "tags": ["budget"]}],
-  "preferences": [{"key": "report_format", "value": "周报格式", "confidence": 0.95}],
-  "kg_relations": [{"subject": "项目", "relation": "预算", "obj": "500万元", "confidence": 0.92}]
+  "stm_summary": {"summary": "项目预算500万元，汇报使用周报格式。", "final_answer": "项目预算500万元，汇报使用周报格式。", "covers_to_turn": 1, "key_points": ["项目预算500万元", "汇报使用周报格式"]},
+  "semantic_facts": [{"text": "项目预算是500万元", "category": "constraint", "importance": 0.95, "tags": ["budget"], "relationship": {"subject": "项目", "relation": "part_of", "object": "预算"}}],
+  "preferences": [{"key": "report_format", "value": "周报格式", "confidence": 0.95}]
 }"#;
 
 fn chat_reply(content: &str) -> String {
@@ -290,7 +289,7 @@ fn chat_reply(content: &str) -> String {
 }
 
 #[test]
-fn binary_once_writes_four_tiers_with_user_actor_and_env_file() {
+fn binary_once_writes_three_canonical_tiers_with_user_actor_and_env_file() {
     let tmp = TempDir::new();
     let llm = MockHttp::start(|_| (200, vec![], chat_reply(DISTILL_REPLY)));
     let mem = MockHttp::start(|req| {
@@ -376,7 +375,6 @@ fn binary_once_writes_four_tiers_with_user_actor_and_env_file() {
     assert_eq!(
         tiers,
         vec![
-            "graph".to_string(),
             "preferences".to_string(),
             "semantic".to_string(),
             "stm".to_string()
@@ -384,6 +382,19 @@ fn binary_once_writes_four_tiers_with_user_actor_and_env_file() {
         "bodies={:?}",
         writes.iter().map(|w| &w.body).collect::<Vec<_>>()
     );
+    for w in &writes {
+        assert!(
+            !w.body.contains("\"kg_relations\"") && !w.body.contains("\"wm\""),
+            "removed tiers must never be written: {}",
+            w.body
+        );
+        let tier = json_field(&w.body, "tier").unwrap_or("");
+        assert!(
+            w.body.contains("\"data\":"),
+            "tier {tier} write must carry canonical data payload: {}",
+            w.body
+        );
+    }
 
     for w in &writes {
         assert_eq!(w.method, "POST");

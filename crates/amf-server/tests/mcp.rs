@@ -254,7 +254,7 @@ async fn stdio_initialize_ping_tools_list_and_all_eight_tools_with_service_key_a
     let write_schema = &tools[1]["inputSchema"]["properties"];
     assert_eq!(
         write_schema["tier"]["enum"],
-        json!(["stm", "wm", "preferences", "semantic", "graph"])
+        json!(["preferences", "semantic", "stm"])
     );
     assert_eq!(
         tools[1]["inputSchema"]["required"],
@@ -720,7 +720,10 @@ async fn mcp_exposes_only_eight_memory_tools_and_never_calls_muse_or_query() {
 
     let write = props("memory_write");
     assert_eq!(write["metadata"]["type"], "object");
-    assert_eq!(write["value"], json!({}));
+    assert!(
+        write["value"].is_object(),
+        "value schema is an object description"
+    );
     assert!(!write.contains_key("actor_user_id") && !write.contains_key("actor_role"));
     assert_eq!(required("memory_write"), vec!["tier", "content"]);
 

@@ -502,7 +502,7 @@ async fn jwt_body_workspace_ignored_header_wins_and_tier_case_normalized() {
     .await;
     assert_eq!(s, 200);
 
-    for tier in ["Preferences", " preferences ", "STM", " stm ", "WM", " wm "] {
+    for tier in ["Preferences", " preferences ", "STM", " stm "] {
         let (s, body) = post(
             &c,
             &format!("{url2}/v1/memory/read"),
@@ -521,8 +521,6 @@ async fn jwt_body_workspace_ignored_header_wins_and_tier_case_normalized() {
         let mut wb = json!({"tier": tier, "scope":"user", "content":"spoof", "user_id":"alice"});
         if tier.to_lowercase().contains("stm") {
             wb["conversation_id"] = json!("conv_x");
-        } else if tier.to_lowercase().contains("wm") {
-            wb["task_id"] = json!("task_x");
         }
         let (s, body) = post(
             &c,
@@ -538,6 +536,48 @@ async fn jwt_body_workspace_ignored_header_wins_and_tier_case_normalized() {
             "write tier={tier:?} cross-user must return 403, got {s}: {body}"
         );
         assert_eq!(body["detail"], json!("memory user scope denied"));
+    }
+
+    // The removed `wm`/`graph` memory tiers are rejected with 422 (case/whitespace normalized)
+    // on read, write, search and retrieve for JWT callers as well.
+    for tier in ["WM", " wm ", "Graph", " graph "] {
+        let expected = format!("Unsupported tier: {}", tier.trim().to_lowercase());
+        let (s, body) = post(
+            &c,
+            &format!("{url2}/v1/memory/read"),
+            Some(&bob),
+            None,
+            Some("w1"),
+            &json!({"tier": tier, "user_id":"alice"}),
+        )
+        .await;
+        assert_eq!(s, 422, "read tier={tier:?} must be 422, got {s}: {body}");
+        assert_eq!(body["detail"], json!(expected));
+        let (s, body) = post(
+            &c,
+            &format!("{url2}/v1/memory/write"),
+            Some(&bob),
+            None,
+            Some("w1"),
+            &json!({"tier": tier, "scope":"user", "content":"spoof"}),
+        )
+        .await;
+        assert_eq!(s, 422, "write tier={tier:?} must be 422, got {s}: {body}");
+        assert_eq!(body["detail"], json!(expected));
+        let (s, body) = post(
+            &c,
+            &format!("{url2}/v1/memory/search"),
+            Some(&bob),
+            None,
+            Some("w1"),
+            &json!({"query": "spoof", "tiers": [tier]}),
+        )
+        .await;
+        assert_eq!(
+            s, 422,
+            "search tiers=[{tier:?}] must be 422, got {s}: {body}"
+        );
+        assert_eq!(body["detail"], json!(expected));
     }
 
     // Retrieve with queries[].tier = " STM " must overwrite user_id to caller (bob) and never return alice's STM.

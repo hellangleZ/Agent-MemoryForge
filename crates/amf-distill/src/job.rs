@@ -222,9 +222,12 @@ fn canonical_json(v: &Value) -> String {
     }
 }
 
+/// Candidate semantic fact produced by the distill LLM (3-tier schema: `preferences`, `semantic`, `stm`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SemanticFact {
     pub text: String,
+    #[serde(default)]
+    pub category: Option<String>,
     #[serde(default)]
     pub importance: f64,
     #[serde(default)]
@@ -239,15 +242,10 @@ pub struct PreferenceCandidate {
     pub confidence: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct KgRelation {
-    pub subject: String,
-    pub relation: String,
-    pub obj: String,
-    #[serde(default)]
-    pub confidence: f64,
-}
-
+/// Distill LLM output for the 3-tier memory schema (`preferences`, `semantic`, `stm` only).
+///
+/// There is intentionally NO `kg_relations` / `graph` / `wm` field: relationships are carried
+/// inside `semantic_facts` / `stm_summary` items via the nullable `relationship` object.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct DistillResult {
     #[serde(default)]
@@ -256,8 +254,4 @@ pub struct DistillResult {
     pub semantic_facts: Vec<Map<String, Value>>,
     #[serde(default)]
     pub preferences: Vec<Map<String, Value>>,
-    #[serde(default)]
-    pub kg_relations: Vec<Map<String, Value>>,
-    #[serde(default)]
-    pub wm: Vec<Map<String, Value>>,
 }

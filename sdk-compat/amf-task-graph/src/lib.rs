@@ -208,8 +208,10 @@ pub fn llm_client_from_env() -> anyhow::Result<(Arc<dyn LlmClient>, String)> {
 /// HTTP-backed `MemoryBackend` posting to `<memory_url>/v1/memory/write`.
 ///
 /// Mirrors Python `MemoryClient.memory_write` (`x-agent-memory-service-key` and
-/// `x-workspace-id` headers, `target: "wm"`, and `status == "success"` check) so
-/// it interoperates with both Python and Rust memory services / gateways.
+/// `x-workspace-id` headers and `status == "success"` check). Only the three
+/// canonical memory tiers (`preferences`, `semantic`, `stm`) are routable; the
+/// removed `wm`/`graph` tiers are rejected locally with HTTP 422 semantics and
+/// never sent over the wire.
 pub struct HttpMemoryBackend {
     base_url: String,
     api_key: Option<String>,
@@ -314,71 +316,50 @@ impl MemoryBackend for HttpMemoryBackend {
     }
 
     async fn write(&self, req: WriteRequest) -> Result<Value, BackendError> {
+        // The wm/graph memory tiers were removed. Reject them locally (HTTP 422
+        // semantics) without issuing any HTTP request — defense in depth so a
+        // legacy caller can never route task state into a memory tier.
+        let tier = req.tier.trim().to_ascii_lowercase();
+        let canonical_target: Option<&str> = match tier.as_str() {
+            "wm" | "graph" => {
+                return Err(BackendError::unprocessable(format!(
+                    "Unsupported tier: {}. Supported tiers: preferences, semantic, stm",
+                    req.tier
+                )));
+            }
+            "preferences" => Some("preferences"),
+            "semantic" => Some("daily"),
+            "stm" => Some("stm"),
+            _ => None,
+        };
         let mut body = serde_json::to_value(&req)
             .map_err(|e| BackendError::internal(format!("serialize WriteRequest: {e}")))?;
         if let Some(obj) = body.as_object_mut() {
-            // Python `orchestrator.py` passes `target="wm"` unconditionally,
-            // which Python/Rust memory services reject for non-`wm` tiers.
-            // Map each tier to its canonical storage target so `semantic` and
-            // `graph` artifact tiers persist successfully as required.
-            let tier = req.tier.trim().to_ascii_lowercase();
-            let canonical_target = match tier.as_str() {
-                "stm" => "stm",
-                "wm" => "wm",
-                "preferences" => "preferences",
-                "semantic" => "daily",
-                "graph" => "graph",
-                other => other,
-            };
-            obj.insert("target".into(), Value::String(canonical_target.to_string()));
-            if tier == "graph" {
-                // Both Python and Rust file-first backends require
-                // subject/relation/obj for graph-tier writes. Derive them from
-                // the task artifact metadata when not explicitly provided.
-                let task_id = req.task_id.as_deref().unwrap_or("task");
-                let artifact_name = req
-                    .metadata
-                    .get("artifact_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("artifact")
-                    .to_string();
-                let fallback_subject = format!("task_{}", sanitize_id_segment(task_id));
-                let subject = req
-                    .metadata
-                    .get("subject")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&fallback_subject)
-                    .to_string();
-                let relation = req
-                    .metadata
-                    .get("relation")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("produces_artifact")
-                    .to_string();
-                let obj_val = req
-                    .metadata
-                    .get("obj")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string)
-                    .unwrap_or(artifact_name);
-                obj.insert("subject".into(), Value::String(subject.clone()));
-                obj.insert("relation".into(), Value::String(relation.clone()));
-                obj.insert("obj".into(), Value::String(obj_val.clone()));
-                if let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
-                    meta.entry("subject")
-                        .or_insert_with(|| Value::String(subject));
-                    meta.entry("relation")
-                        .or_insert_with(|| Value::String(relation));
-                    meta.entry("obj").or_insert_with(|| Value::String(obj_val));
+            match canonical_target {
+                Some(target) => {
+                    obj.insert("target".into(), Value::String(target.to_string()));
+                }
+                // Unknown tiers: pass the caller's target through only when it is
+                // not a removed wm/graph tier; otherwise omit it and let the server
+                // reject the unsupported tier.
+                None => {
+                    let passthrough = req
+                        .target
+                        .as_deref()
+                        .map(|t| t.trim().to_ascii_lowercase())
+                        .filter(|t| !t.is_empty() && t != "wm" && t != "graph");
+                    match passthrough {
+                        Some(t) => {
+                            obj.insert("target".into(), Value::String(t));
+                        }
+                        None => {
+                            obj.remove("target");
+                        }
+                    }
                 }
             }
             // Supply user_id and metadata.user_id matching actor_user_id so
-            // private `wm` tier writes resolve an owner on both Python
-            // `FileFirstWriteRequest` (which only forwards metadata.user_id)
-            // and Rust `WriteRequest` / gateway `scope_service_body`.
+            // private (`preferences`/`stm`) tier writes resolve an owner.
             let actor = obj
                 .get("actor_user_id")
                 .and_then(Value::as_str)
@@ -467,22 +448,6 @@ impl MemoryBackend for HttpMemoryBackend {
     async fn status(&self) -> Value {
         json!({"backend": self.name(), "memory_url": self.base_url})
     }
-}
-
-fn sanitize_id_segment(raw: &str) -> String {
-    let s: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = s.trim_matches('_');
-    let safe = if trimmed.is_empty() { "task" } else { trimmed };
-    safe.chars().take(80).collect()
 }
 
 /// Python `_extract_json_object` from `agent_memory_framework/orchestrator.py`.

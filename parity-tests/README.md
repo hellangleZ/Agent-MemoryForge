@@ -69,6 +69,33 @@ Python environment that lacks `pytest-cov`, pass `-p no:cov` (no config changes 
 | `test_workflows_and_policies.py` | HTTP-translatable contracts from `tests/integration/test_workflows.py` (nested JSON fidelity, memory/context policy overrides, log secret hygiene) |
 | `test_security_headers_cors_compose.py` | `test_compose_security.py`, `test_compose_async_distill.py` (compose wiring), `test_gateway_deps_app.py`, `test_gateway_health_and_jobs.py`, login rate limiting (P1-7), HSTS/secure cookies in prod |
 
+## 3-tier canonical JSON contract (`wm`/`graph` tiers removed)
+
+The Rust memory service implements only the three canonical tiers — `preferences`, `semantic`,
+and `stm`:
+- Requests targeting the removed `wm` or `graph` tiers (`tier`, `target`, or explicit `search`
+  `tiers`) are rejected with HTTP 422 (`detail` contains `"Unsupported tier"`). `task_id`,
+  `include_wm`, `include_graph`, `graph_top_k` remain accepted on request bodies for source
+  compatibility but are ignored / never routed to a `wm`/`graph` lane.
+- Search hits carry a canonical `data` object with exact key sets (11 keys for `preferences`,
+  15 keys for `semantic` and `stm`); `stats` reports `preferences`, `semantic`, `stm`, `ltm`,
+  `entries`, `file_first` and NO `wm`/`knowledge_graph` keys.
+- Bitemporal filters `as_of` (record time) and `valid_at` (valid/event time), TTL (`ttl_s` /
+  `expires_at`) on all three tiers, `supersedes` / `auto_supersede`, `entity`/`relation` search
+  filters, `exclude_recent_turns` for STM, and the context `stable_prefix` + `dynamic_context`
+  output split are covered by `test_three_tier_canonical.py`.
+- Task-orchestration artifacts/snapshots (`sdk-compat/amf-task-graph`) are local JSON files under
+  `AMF_TASK_ARTIFACT_DIR`, never memory writes.
+
+**Intentional divergence from the legacy Python reference**: the untouched Python memory service
+(`agent_memory_service/`) still implements the old 5-tier behavior (`wm`, `graph`,
+`knowledge_graph`). Therefore the `wm`/`graph`/stats differential cases in
+`test_python_sdk_and_parity_gates.py` were converted from Python-vs-Rust differential comparisons
+into **Rust-only 3-tier contract assertions** (`_rust_only_three_tier_contract` +
+`test_original_memory_client_roundtrip_against_rust`). The differential gate now compares only
+shared behavior (preferences/stm/semantic basics, RBAC, bounds, traversal) and asserts Rust-only
+422 responses for `wm`/`graph` calls made through the unchanged Python `MemoryClient`.
+
 ## Hermetic vs. live mode
 
 - **Hermetic by default**: all tests run without external network access or real API keys.
@@ -91,7 +118,7 @@ Python environment that lacks `pytest-cov`, pass `-p no:cov` (no config changes 
   `amf-distill-worker`. `ensure_amf_binary()` auto-builds `amf` via `cargo build --release --locked -p amf-server`
   only when no `amf` binary exists and `AMF_PARITY_SKIP_BUILD=1` is not set.
 
-There are **77 tests** across 10 test files (exact counts by file):
+There are **78 tests** across 11 test files (exact counts by file):
 
 | Test file | Tests |
 |---|---:|
@@ -102,6 +129,7 @@ There are **77 tests** across 10 test files (exact counts by file):
 | `test_gateway_chat_and_runs.py` | 14 (1 live, 13 hermetic) |
 | `test_async_distill.py` | 13 (3 chat-enqueue, 1 helper self-test, 9 worker tests) |
 | `test_memory_service_parity.py` | 12 |
+| `test_three_tier_canonical.py` | 10 |
 | `test_memory_context_and_filters.py` | 3 |
 | `test_workflows_and_policies.py` | 3 |
 | `test_security_headers_cors_compose.py` | 9 (3 compose static checks, 6 HTTP checks) |

@@ -58,6 +58,7 @@ fn write_req(
         ttl_s: None,
         actor_user_id: Some(actor.into()),
         actor_role: Some(role.into()),
+        ..Default::default()
     }
 }
 
@@ -76,6 +77,7 @@ fn read_pref_req(key: &str, actor: &str, role: &str) -> ReadRequest {
         scopes: None,
         actor_user_id: Some(actor.into()),
         actor_role: Some(role.into()),
+        ..Default::default()
     }
 }
 
@@ -363,6 +365,7 @@ async fn preference_upsert_no_stale_hits() {
             limit: None,
             top_k: None,
             scopes: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -383,6 +386,7 @@ async fn preference_upsert_no_stale_hits() {
             limit: Some(10),
             top_k: None,
             scopes: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -401,6 +405,7 @@ async fn preference_upsert_no_stale_hits() {
             path_prefixes: None,
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -422,6 +427,7 @@ async fn preference_upsert_no_stale_hits() {
             path_prefixes: None,
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -429,7 +435,8 @@ async fn preference_upsert_no_stale_hits() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn chinese_search_graph_and_semantic_search_only() {
+async fn chinese_semantic_search_and_removed_graph_tier_rejected() {
+    use amf_memory_core::canonical::SEMANTIC_DATA_KEYS;
     let (_dir, b) = test_backend();
     b.write(write_req(
         "t1",
@@ -442,17 +449,25 @@ async fn chinese_search_graph_and_semantic_search_only() {
     ))
     .await
     .unwrap();
-    b.write(write_req(
-        "t1",
-        "w1",
-        "graph",
-        "",
-        json!({"subject": "李四", "relation": "负责", "obj": "财务结算平台"}),
-        "svc",
-        "service",
-    ))
-    .await
-    .unwrap();
+
+    // graph tier write/search/read are explicitly rejected with 422.
+    let graph_write = b
+        .write(write_req(
+            "t1",
+            "w1",
+            "graph",
+            "",
+            json!({"subject": "李四", "relation": "负责", "obj": "财务结算平台"}),
+            "svc",
+            "service",
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(graph_write.status, 422);
+    assert!(
+        graph_write.detail.contains("Unsupported tier"),
+        "{graph_write:?}"
+    );
 
     let hits = b
         .search(SearchRequest {
@@ -466,6 +481,7 @@ async fn chinese_search_graph_and_semantic_search_only() {
             path_prefixes: None,
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -474,23 +490,33 @@ async fn chinese_search_graph_and_semantic_search_only() {
     assert_eq!(arr[0]["tier"], "semantic");
     assert!(arr[0]["snippet"].as_str().unwrap().contains("报销"));
     assert!(arr[0].get("memory_kind").is_some());
+    let data_keys: Vec<&str> = arr[0]["data"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    for k in SEMANTIC_DATA_KEYS {
+        assert!(
+            data_keys.contains(&k),
+            "missing semantic data key {k}: {data_keys:?}"
+        );
+    }
+    assert_eq!(data_keys.len(), SEMANTIC_DATA_KEYS.len());
+    assert!(arr[0]["data"]["text"].as_str().unwrap().contains("报销"));
 
-    let graph = b
+    let graph_search = b
         .search(SearchRequest {
             tenant_id: "t1".into(),
             workspace_id: "w1".into(),
             query: "李四 财务".into(),
             top_k: 5,
             tiers: Some(vec!["graph".into()]),
-            scopes: None,
-            memory_kinds: None,
-            path_prefixes: None,
-            actor_user_id: Some("alice".into()),
-            actor_role: Some("user".into()),
+            ..Default::default()
         })
         .await
-        .unwrap();
-    assert_eq!(graph["hits"][0]["snippet"], "李四 -[负责]-> 财务结算平台");
+        .unwrap_err();
+    assert_eq!(graph_search.status, 422);
 
     // semantic read is explicitly rejected: semantic is search-only
     let sem_read = b
@@ -501,37 +527,22 @@ async fn chinese_search_graph_and_semantic_search_only() {
             query: Some("报销".into()),
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
-            conversation_id: None,
-            task_id: None,
-            user_id: None,
-            key: None,
-            limit: None,
-            top_k: None,
-            scopes: None,
+            ..Default::default()
         })
         .await;
     assert_eq!(sem_read.unwrap_err().status, 422);
 
-    // graph read via search shape returns hits envelope
+    // graph read is explicitly rejected (422)
     let graph_read = b
         .read(ReadRequest {
             tenant_id: "t1".into(),
             workspace_id: "w1".into(),
             tier: "graph".into(),
             query: Some("李四".into()),
-            actor_user_id: Some("alice".into()),
-            actor_role: Some("user".into()),
-            conversation_id: None,
-            task_id: None,
-            user_id: None,
-            key: None,
-            limit: Some(3),
-            top_k: None,
-            scopes: None,
+            ..Default::default()
         })
-        .await
-        .unwrap();
-    assert!(!graph_read["hits"].as_array().unwrap().is_empty());
+        .await;
+    assert_eq!(graph_read.unwrap_err().status, 422);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -576,6 +587,7 @@ async fn tenant_workspace_and_actor_isolation_enforced() {
             limit: None,
             top_k: None,
             scopes: None,
+            ..Default::default()
         })
         .await;
     assert_eq!(bob_read.unwrap_err().status, 403);
@@ -593,6 +605,7 @@ async fn tenant_workspace_and_actor_isolation_enforced() {
             path_prefixes: None,
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -611,6 +624,7 @@ async fn tenant_workspace_and_actor_isolation_enforced() {
             path_prefixes: None,
             actor_user_id: Some("bob".into()),
             actor_role: Some("user".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -632,6 +646,7 @@ async fn tenant_workspace_and_actor_isolation_enforced() {
             limit: None,
             top_k: None,
             scopes: None,
+            ..Default::default()
         })
         .await;
     assert_eq!(no_actor.unwrap_err().status, 403);
@@ -652,6 +667,7 @@ async fn tenant_workspace_and_actor_isolation_enforced() {
             limit: None,
             top_k: None,
             scopes: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -659,14 +675,15 @@ async fn tenant_workspace_and_actor_isolation_enforced() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn stm_wm_get_and_ttl_behave() {
+async fn stm_canonical_read_task_id_legacy_and_removed_wm_rejected() {
+    use amf_memory_core::canonical::STM_DATA_KEYS;
     let (_dir, b) = test_backend();
     b.write(write_req(
         "t1",
         "w1",
         "stm",
         "第一轮回答",
-        json!({"conversation_id": "c1", "stm_summary": {"final_answer": "第一轮回答"}}),
+        json!({"conversation_id": "c1", "stm_summary": {"final_answer": "第一轮回答"}, "task_id": "legacy_tag"}),
         "alice",
         "user",
     ))
@@ -677,7 +694,7 @@ async fn stm_wm_get_and_ttl_behave() {
         "w1",
         "stm",
         "第二轮回答",
-        json!({"conversation_id": "c1", "stm_summary": {"final_answer": "第二轮回答"}}),
+        json!({"conversation_id": "c1", "stm_summary": {"final_answer": "第二轮回答"}, "task_id": "legacy_tag"}),
         "alice",
         "user",
     ))
@@ -693,39 +710,41 @@ async fn stm_wm_get_and_ttl_behave() {
             limit: Some(1),
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
-            task_id: None,
-            key: None,
-            query: None,
-            top_k: None,
-            scopes: None,
+            ..Default::default()
         })
         .await
         .unwrap();
-    assert_eq!(stm, json!([{"final_answer": "第二轮回答"}]));
+    let items = stm.as_array().expect("stm read returns array");
+    assert_eq!(items.len(), 1, "{stm}");
+    assert_eq!(items[0]["summary"], "第二轮回答");
+    assert_eq!(items[0]["content"], "第二轮回答");
+    assert_eq!(items[0]["conversation_id"], "c1");
+    let keys: Vec<&str> = items[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    for k in STM_DATA_KEYS {
+        assert!(keys.contains(&k), "missing stm key {k} in {keys:?}");
+    }
+    assert_eq!(keys.len(), STM_DATA_KEYS.len());
 
-    b.write(write_req(
-        "t1",
-        "w1",
-        "wm",
-        "",
-        json!({"task_id": "t_a", "state": {"progress": 1}}),
-        "alice",
-        "user",
-    ))
-    .await
-    .unwrap();
-    b.write(write_req(
-        "t1",
-        "w1",
-        "wm",
-        "",
-        json!({"task_id": "t_a", "state": {"progress": 2}}),
-        "alice",
-        "user",
-    ))
-    .await
-    .unwrap();
-    let wm = b
+    // wm write and read both return 422.
+    let wm_write = b
+        .write(write_req(
+            "t1",
+            "w1",
+            "wm",
+            "",
+            json!({"task_id": "t_a", "state": {"progress": 1}, "user_id": "alice"}),
+            "alice",
+            "user",
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(wm_write.status, 422);
+    let wm_read = b
         .read(ReadRequest {
             tenant_id: "t1".into(),
             workspace_id: "w1".into(),
@@ -734,16 +753,11 @@ async fn stm_wm_get_and_ttl_behave() {
             user_id: Some("alice".into()),
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
-            conversation_id: None,
-            key: None,
-            query: None,
-            limit: None,
-            top_k: None,
-            scopes: None,
+            ..Default::default()
         })
         .await
-        .unwrap();
-    assert_eq!(wm, json!({"progress": 2}));
+        .unwrap_err();
+    assert_eq!(wm_read.status, 422);
 
     // Path traversal rejected
     let bad_get = b
@@ -788,6 +802,7 @@ async fn delete_and_expiry_remove_stale_index_entries() {
             path_prefixes: None,
             actor_user_id: Some("svc".into()),
             actor_role: Some("service".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -816,38 +831,49 @@ async fn delete_and_expiry_remove_stale_index_entries() {
             path_prefixes: None,
             actor_user_id: Some("svc".into()),
             actor_role: Some("service".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
     assert_eq!(after["hits"].as_array().unwrap().len(), 0);
 
+    // TTL now applies to all 3 canonical tiers: preferences entry with ttl_s=1 expires on read.
     b.write(write_req(
         "t1",
         "w1",
-        "wm",
+        "preferences",
         "",
-        json!({"task_id": "t_ttl", "state": {"x": 1}, "ttl_s": 1}),
+        json!({"key": "ttl_pref_theme", "value": "dark", "user_id": "alice", "ttl_s": 1}),
         "alice",
         "user",
     ))
     .await
     .unwrap();
+    let before_exp = b
+        .read(ReadRequest {
+            tenant_id: "t1".into(),
+            workspace_id: "w1".into(),
+            tier: "preferences".into(),
+            key: Some("ttl_pref_theme".into()),
+            actor_user_id: Some("alice".into()),
+            actor_role: Some("user".into()),
+            user_id: Some("alice".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(before_exp, json!("dark"));
     tokio::time::sleep(Duration::from_millis(1200)).await;
     let expired = b
         .read(ReadRequest {
             tenant_id: "t1".into(),
             workspace_id: "w1".into(),
-            tier: "wm".into(),
-            task_id: Some("t_ttl".into()),
+            tier: "preferences".into(),
+            key: Some("ttl_pref_theme".into()),
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
-            conversation_id: None,
-            user_id: None,
-            key: None,
-            query: None,
-            limit: None,
-            top_k: None,
-            scopes: None,
+            user_id: Some("alice".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -890,18 +916,8 @@ async fn build_context_formats_sections_and_bounds_chars() {
     ))
     .await
     .unwrap();
-    b.write(write_req(
-        "t1",
-        "w1",
-        "graph",
-        "",
-        json!({"subject": "架构重构", "relation": "使用", "obj": "Rust"}),
-        "svc",
-        "service",
-    ))
-    .await
-    .unwrap();
 
+    // Legacy include_graph/include_wm flags and task_id are accepted and IGNORED.
     let ctx = build_context_for(
         b.as_ref(),
         ContextRequest {
@@ -910,7 +926,7 @@ async fn build_context_formats_sections_and_bounds_chars() {
             query: "架构重构".into(),
             user_id: Some("alice".into()),
             conversation_id: Some("c9".into()),
-            task_id: None,
+            task_id: Some("legacy_task".into()),
             system_prompt: Some("You are an assistant.".into()),
             top_k: 5,
             semantic_top_k: None,
@@ -921,18 +937,22 @@ async fn build_context_formats_sections_and_bounds_chars() {
             include_stm: true,
             include_semantic: true,
             include_graph: true,
-            include_wm: false,
+            include_wm: true,
             include_sources: true,
             fail_open: true,
             max_chars: 6000,
             max_search_queries: 2,
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
+            ..Default::default()
         },
     )
     .await
     .unwrap();
-    assert_eq!(ctx.backend_calls, 4);
+    assert_eq!(
+        ctx.backend_calls, 3,
+        "only 3 canonical lanes planned: {ctx:?}"
+    );
     assert_eq!(ctx.messages.len(), 1);
     assert_eq!(ctx.messages[0]["role"], "system");
     let content = &ctx.content;
@@ -940,20 +960,31 @@ async fn build_context_formats_sections_and_bounds_chars() {
         content.starts_with("You are an assistant.\n\n## Memory Use Rules"),
         "stable system prefix: {content}"
     );
-    assert!(content.contains("## User Preferences\n- theme: dark"));
+    assert!(content.contains("## User Preferences"));
+    assert!(content.contains("theme"));
+    assert!(content.contains("dark"));
     assert!(content.contains("## Recent Conversation Memory"));
     assert!(content.contains("## Relevant Semantic Facts"));
-    assert!(content.contains("## Knowledge Graph"));
+    assert!(
+        !content.contains("Knowledge Graph"),
+        "graph lane must be removed: {content}"
+    );
+    assert!(
+        !content.contains("Working Memory"),
+        "wm lane must be removed: {content}"
+    );
+    assert!(ctx.stable_prefix.contains("## User Preferences"));
+    assert!(!ctx.stable_prefix.contains("Relevant Semantic Facts"));
+    assert!(!ctx.stable_prefix.contains("Recent Conversation Memory"));
+    assert!(ctx.dynamic_context.contains("## Relevant Semantic Facts"));
     assert!(
         content.find("## User Preferences").unwrap()
-            < content.find("## Recent Conversation Memory").unwrap()
-            && content.find("## Recent Conversation Memory").unwrap()
-                < content.find("## Relevant Semantic Facts").unwrap()
+            < content.find("## Relevant Semantic Facts").unwrap()
             && content.find("## Relevant Semantic Facts").unwrap()
-                < content.find("## Knowledge Graph").unwrap(),
-        "Python canonical section order prefs -> stm -> semantic -> graph: {content}"
+                < content.find("## Recent Conversation Memory").unwrap(),
+        "section order prefs -> dynamic(semantic -> stm): {content}"
     );
-    assert!(content.contains("架构重构 -[使用]-> Rust"));
+    assert!(!ctx.prefix_stable);
 
     let small = build_context_for(
         b.as_ref(),
@@ -973,7 +1004,7 @@ async fn build_context_formats_sections_and_bounds_chars() {
             include_preferences: true,
             include_stm: true,
             include_semantic: true,
-            include_graph: true,
+            include_graph: false,
             include_wm: false,
             include_sources: false,
             fail_open: true,
@@ -981,6 +1012,7 @@ async fn build_context_formats_sections_and_bounds_chars() {
             max_search_queries: 2,
             actor_user_id: Some("alice".into()),
             actor_role: Some("user".into()),
+            ..Default::default()
         },
     )
     .await

@@ -539,6 +539,7 @@ async fn run(
                             ttl_s: None,
                             actor_user_id: Some("service".into()),
                             actor_role: Some("service".into()),
+                            ..Default::default()
                         })
                         .await
                         .map(|_| ())
@@ -562,6 +563,7 @@ async fn run(
                             path_prefixes: None,
                             actor_user_id: Some("service".into()),
                             actor_role: Some("service".into()),
+                            ..Default::default()
                         })
                         .await
                         .map(|_| ())
@@ -597,6 +599,7 @@ async fn run(
                         ttl_s: None,
                         actor_user_id: Some(u.into()),
                         actor_role: Some("user".into()),
+                        ..Default::default()
                     })
                     .await;
             }
@@ -631,6 +634,7 @@ async fn run(
                                 max_search_queries: 2,
                                 actor_user_id: Some("alice".into()),
                                 actor_role: Some("user".into()),
+                                ..Default::default()
                             },
                         )
                         .await

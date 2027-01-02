@@ -152,7 +152,7 @@ pub fn build_search_where(
         }
         clauses.push(format!("({})", ors.join(" OR ")));
     }
-    let private_tiers = || PgBind::TextArray(vec!["stm".into(), "wm".into(), "preferences".into()]);
+    let private_tiers = || PgBind::TextArray(vec!["stm".into(), "preferences".into()]);
     match viewer_user_id {
         None => {}
         Some("") => {

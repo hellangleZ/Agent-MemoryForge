@@ -177,9 +177,11 @@ With `x-agent-memory-service-key` matching the configured service key and **no `
 supplied, the caller is **not** privileged: omitted `actor_role` fails closed to `"user"` (Python `file_first.py:115-121`,
 `test_audit_remediation_regressions.py:832`). Consequences:
 
-- Service key **without** actor identity can read/write non-private tiers (`semantic`, `graph`) and `stats`, but
-  private `preferences`/`stm`/`wm` reads/writes for a specific owner are denied (`403`) and private search hits are
-  filtered out (`0` private hits).
+- Service key **without** actor identity can read/write the workspace-shared tier (`semantic`) and `stats`, but
+  private `preferences`/`stm` reads/writes for a specific owner are denied (`403`) and private search hits are
+  filtered out (`0` private hits). The legacy `wm` and `graph` memory tiers were removed: `tier: "wm"`/`"graph"`
+  (or `target: "wm"`/`"graph"`, or explicit `/search` `tiers` containing them) returns HTTP **422**
+  `"Unsupported tier: ..."` — never a 403/500, and never silent storage into `stm`/`semantic`.
 - To act for a specific end user (as Python's distill worker and gateway do): pass
   `actor_user_id="<user>"` together with `actor_role="user"` (or omit `actor_role`, which defaults to `"user"`).
 - Trusted internal privileged access (cross-user read/list/search/rebuild): pass `actor_role="admin"` (or `"service"`/`"system"`)
@@ -196,9 +198,11 @@ supplied, the caller is **not** privileged: omitted `actor_role` fails closed to
   `AGENT_MEMORY_PGVECTOR_DSN=postgresql://<user>:<pass>@postgres:5432/<db>`. `postgres` service is
   pre-configured in both Rust compose files (`pgvector/pgvector:pg16`). Start dev compose with
   `docker compose --profile infra -f docker-compose.rust.yml up -d`.
-- **Neo4j**: set `NEO4J_URI` (e.g. `bolt://neo4j:7687`), `NEO4J_USER`, `NEO4J_PASSWORD`. Note that current
-  Rust file-first graph indexing is an in-memory/local graph model rather than Python's Neo4j session
-  driver; `NEO4J_*` is currently probed by dependency checks and used by `amf-clients` HTTP helpers.
+- **Neo4j**: set `NEO4J_URI` (e.g. `bolt://neo4j:7687`), `NEO4J_USER`, `NEO4J_PASSWORD`. Neo4j is **not** an AMF
+  memory tier: the `graph` memory tier (`kg_relations`, `AGENT_MEMORY_GRAPH_ENABLED`) was removed. Entity
+  relationships live inside `semantic`/`stm` records via the inline `relationship` field
+  (`{subject, relation, object}`) and are searched with the `entity` / `relation` filters. `NEO4J_*` remains for
+  dependency probes, `amf-clients` HTTP helpers, and BY_RAG's separate document knowledge graph (document QA).
 - **Embeddings**:
   - External OpenAI-compatible endpoint (e.g. A102): set `EMBEDDING_PROVIDER=local`,
     `EMBEDDING_SERVICE_URL=http://<host>:<port>/v1/embeddings` (or `https://...`). The local ONNX container
@@ -435,10 +439,21 @@ export MEMORY_SERVICE_API_KEY="<memory-service-key>"
   --isolation "per_role"
 ```
 
-- `--isolation shared` (default) writes task artifacts to `--workspace-id`; `--isolation per_role` writes them to
-  `<workspace_id>__role__<agent_id>` while task-list snapshots stay in `<workspace_id>`.
-- `--no-artifacts` disables all memory persistence (zero `/v1/memory/write` requests) and still returns the complete
+- Task artifacts and Task Run snapshots are **task state, not memory**: the orchestrator persists them as local
+  JSON files (never to memory tiers — there is no `wm` memory tier anymore, and task artifacts never pollute
+  `semantic` recall). Layout under `AMF_TASK_ARTIFACT_DIR` (fallback: `<temp_dir>/amf-task-artifacts`):
+  - artifacts: `<root>/<safe_run_id>/artifacts/<safe_task_id>__<safe_name>.json`
+  - snapshots: `<root>/<safe_run_id>/snapshots/snapshot_<seq:04>.json`
+  The printed artifact `path` is the absolute path of the written JSON file; `entry_id`/`line_start`/`citation`
+  are `null`. No `/v1/memory/write` request is issued for task artifacts or snapshots.
+- `--isolation per_role` namespaces the run under the role workspace id (`<workspace_id>__role__<agent_id>`);
+  `--isolation shared` (default) uses `--workspace-id` as-is. `TaskArtifactSpec.tier` is kept only for JSON
+  compatibility (default `"task_state"`) and is ignored for routing.
+- `--no-artifacts` disables all artifact/snapshot persistence (zero writes) and still returns the complete
   final result, artifacts (with `entry_id`/`path`/`citation` as `null`), steps, and trace JSON on stdout.
+- Memory tiers are exactly `preferences`, `semantic`, `stm`: `tier: "wm"` / `"graph"`, `target: "wm"` / `"graph"`,
+  and `/search` `tiers` containing `"wm"`/`"graph"` return HTTP 422 `"Unsupported tier: ..."` on both
+  `profile=simple` and `profile=byrag`.
 - `--planner-md` defaults to `workflows/AUTO_TASK_GRAPH.md`. Run from the repository root to use the repo's file;
   if the default relative path is missing, built-in default coordinator instructions are used automatically.
   Pass an explicit `--planner-md /path/to/instructions.md` to customize coordinator instructions.

@@ -1,7 +1,7 @@
 use amf_contract::*;
 use amf_index::{
-    first_json_code_block, format_entry, hex_sha256, iter_entries, list_md_files, DocInput,
-    LocalHit, SearchFilters, WorkspaceIndex,
+    entry_is_superseded, entry_ttl_expired, format_entry, hex_sha256, iter_entries, list_md_files,
+    DocInput, LocalHit, ParsedEntry, SearchFilters, WorkspaceIndex,
 };
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -17,6 +17,8 @@ use tokio::sync::mpsc;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
+use crate::canonical;
+
 #[path = "key_mapping.rs"]
 pub mod key_mapping;
 #[path = "pgvector.rs"]
@@ -24,9 +26,11 @@ pub mod pgvector;
 #[path = "text_proc.rs"]
 pub mod text_proc;
 
-const CANONICAL_TIERS: [&str; 5] = ["stm", "wm", "preferences", "semantic", "graph"];
-const PRIVATE_TIERS: [&str; 3] = ["stm", "wm", "preferences"];
-const PRIVILEGED_ROLES: [&str; 3] = ["admin", "system", "service"];
+/// Canonical supported memory tiers (order matches `canonical::CANONICAL_TIERS`).
+const CANONICAL_TIERS: [&str; 3] = canonical::CANONICAL_TIERS;
+/// Private tiers (owner-scoped; strict cross-user isolation).
+const PRIVATE_TIERS: [&str; 2] = ["stm", "preferences"];
+
 #[derive(Clone)]
 pub struct LocalConfig {
     pub file_root: PathBuf,
@@ -563,34 +567,6 @@ impl LocalFileBackend {
         ))
     }
 
-    /// Normalize TTL metadata for WM only, matching Python `_positive_int_or_none`.
-    /// Non-WM tiers pass `ttl_s` through unvalidated and never derive `expires_at_s`.
-    fn normalize_ttl_metadata(
-        &self,
-        metadata: &mut Map<String, Value>,
-        strict_wm: bool,
-    ) -> Result<(), BackendError> {
-        if !strict_wm {
-            return Ok(());
-        }
-        if let Some(ttl) = metadata.get("ttl_s") {
-            if ttl.is_null() || ttl.as_str() == Some("") {
-                return Ok(());
-            }
-            let n = match positive_int_or_none(ttl) {
-                Some(n) => n,
-                None => {
-                    return Err(BackendError::unprocessable(
-                        "ttl_s must be a positive integer",
-                    ));
-                }
-            };
-            metadata.insert("ttl_s".into(), Value::Number(n.into()));
-            metadata.insert("expires_at_s".into(), json!(now_secs_f64() + n as f64));
-        }
-        Ok(())
-    }
-
     fn append_or_overwrite(
         &self,
         ws: &Path,
@@ -716,241 +692,605 @@ impl LocalFileBackend {
             input,
         ))
     }
+}
+
+/// Canonical write normalization: shared `crate::canonical::normalize_write` handles
+/// 422 for removed tiers, tolerant salvage, and private-owner resolution. This wrapper
+/// adds the per-tier storage metadata (mirrored fields, `id`, `stm_summary`) and body text.
+struct PreparedWrite {
+    tier: String,
+    scope: String,
+    content_md: String,
+    index_content: String,
+    metadata: Map<String, Value>,
+    data: Map<String, Value>,
+    supersedes: Vec<String>,
+    auto_supersede: bool,
+    owner: String,
+    key: Option<String>,
+    relation: Option<(String, String, String)>,
+}
+
+fn prepare_write(req: &WriteRequest) -> Result<PreparedWrite, BackendError> {
+    let norm = canonical::normalize_write(req)?;
+    let tier = norm.tier.clone();
+    let mut meta = norm.metadata;
+    let mut data = norm.data;
+
+    // Caller-supplied metadata.id must never overwrite another append-only row.
+    meta.insert(
+        "id".into(),
+        Value::String(Uuid::new_v4().simple().to_string()),
+    );
+    if let Some(task) = req.task_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        meta.entry("task_id".to_string())
+            .or_insert_with(|| Value::String(task.trim().to_string()));
+    }
+    if let Some(u) = &req.user_id {
+        meta.entry("user_id".to_string())
+            .or_insert(Value::String(u.clone()));
+    }
+    // Caller-supplied legacy `expires_at_s` (epoch seconds) is honored when no canonical
+    // `expires_at` ISO was derived by `normalize_write`.
+    let caller_expires_s: Option<i64> = req
+        .metadata
+        .get("expires_at_s")
+        .or_else(|| req.data.as_ref().and_then(|d| d.get("expires_at_s")))
+        .filter(|v| !v.is_null())
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_f64().or_else(|| n.as_i64().map(|x| x as f64)),
+            Value::String(s) => s.trim().parse::<f64>().ok(),
+            _ => None,
+        })
+        .filter(|f| f.is_finite())
+        .map(|f| f.floor() as i64);
+    // Mirror every canonical data field into metadata (except entry_id which is `id`).
+    canonical::mirror_data_into_metadata(&data, &mut meta);
+    let canonical_expires_iso = data
+        .get("expires_at")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    match canonical_expires_iso {
+        Some(iso) => {
+            if let Some((_, ep)) = amf_index::parse_timestamp_value(&json!(iso)) {
+                meta.insert("expires_at_s".into(), json!(ep));
+            }
+        }
+        None => {
+            if let Some(ep) = caller_expires_s {
+                let iso = amf_index::epoch_to_z(ep);
+                data.insert("expires_at".into(), Value::String(iso.clone()));
+                meta.insert("expires_at".into(), Value::String(iso));
+                meta.insert("expires_at_s".into(), json!(ep));
+            } else {
+                meta.remove("expires_at_s");
+            }
+        }
+    }
+    if tier == "stm" {
+        meta.insert("user_id".into(), Value::String(norm.owner.clone()));
+        // Preserve normalized stm_summary mirror (summary/final_answer/content/turns/...).
+        if let Some(ss) = meta.get("stm_summary").cloned().filter(Value::is_object) {
+            meta.insert("stm_summary".into(), ss);
+        }
+    }
+    if tier == "preferences" {
+        meta.insert("user_id".into(), Value::String(norm.owner.clone()));
+    }
+
+    let mut index_content = norm.content.clone();
+    let mut relation = None;
+    if tier == "semantic" || tier == "stm" {
+        if let Some(rel) = data.get("relationship").and_then(Value::as_object) {
+            let s = rel.get("subject").and_then(Value::as_str).unwrap_or("");
+            let r = rel.get("relation").and_then(Value::as_str).unwrap_or("");
+            let o = rel.get("object").and_then(Value::as_str).unwrap_or("");
+            if !s.is_empty() && !r.is_empty() && !o.is_empty() {
+                relation = Some((s.to_string(), r.to_string(), o.to_string()));
+                if tier == "semantic" {
+                    index_content = format!("{} {s} {r} {o}", norm.content);
+                }
+            }
+        }
+    }
+
+    // Ephemeral write response `data.entry_id` is filled by the caller after `make_entry`.
+    if let Some(obj) = data.get_mut("entry_id") {
+        *obj = Value::Null;
+    }
+    // `supersedes` data field: always a string array (falls back to explicit list on non-semantic).
+    if !matches!(tier.as_str(), "preferences") {
+        let sup: Vec<Value> = norm
+            .supersedes
+            .iter()
+            .map(|s| Value::String(s.clone()))
+            .collect();
+        data.insert("supersedes".into(), Value::Array(sup));
+    }
+
+    Ok(PreparedWrite {
+        tier,
+        scope: norm.scope,
+        content_md: norm.content,
+        index_content,
+        metadata: meta,
+        data,
+        supersedes: norm.supersedes,
+        auto_supersede: norm.auto_supersede,
+        owner: norm.owner,
+        key: norm.key,
+        relation,
+    })
+}
+
+fn merge_supersedes_from_data(data: &mut Map<String, Value>, extra_ids: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = data
+        .get("supersedes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    for id in extra_ids {
+        if !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    let val: Vec<Value> = out.iter().map(|s| Value::String(s.clone())).collect();
+    data.insert("supersedes".into(), Value::Array(val));
+    out
+}
+
+impl LocalFileBackend {
+    fn build_doc_input(
+        &self,
+        rel_path: &str,
+        entry: &ParsedEntry,
+        content_override: Option<&str>,
+    ) -> DocInput {
+        let id = entry
+            .metadata
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let content = content_override
+            .map(str::to_string)
+            .unwrap_or_else(|| entry.content.clone());
+        DocInput {
+            doc_key: match &id {
+                Some(i) if !i.is_empty() => format!("{rel_path}:{}", entry.start_line),
+                _ => format!("{rel_path}:{}", entry.start_line),
+            },
+            path: rel_path.to_string(),
+            line: entry.start_line,
+            entry_id: id,
+            tier: entry
+                .metadata
+                .get("tier")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            scope: entry
+                .metadata
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            memory_kind: entry
+                .metadata
+                .get("memory_kind")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            created_at: entry
+                .metadata
+                .get("created_at")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            content,
+            metadata: entry.metadata.clone(),
+            vector: None,
+        }
+    }
+
+    /// Canonical entries on disk (skips legacy `wm/` and `graph/` paths and non-canonical tiers).
+    fn canonical_disk_entries(&self, ws_root: &Path) -> Vec<(String, ParsedEntry)> {
+        let mut out = Vec::new();
+        for file in list_md_files(ws_root) {
+            let Ok(rel) = file
+                .strip_prefix(ws_root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+            else {
+                continue;
+            };
+            if is_removed_tier_path(&rel) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            for entry in iter_entries(&text) {
+                let tier = entry
+                    .metadata
+                    .get("tier")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !tier.is_empty() && !CANONICAL_TIERS.contains(&tier.as_str()) {
+                    continue;
+                }
+                out.push((rel.clone(), entry));
+            }
+        }
+        out
+    }
+
+    /// Find canonical entries on disk whose `metadata.id` is one of `ids`.
+    fn find_entries_by_ids(&self, ws_root: &Path, ids: &[String]) -> Vec<(String, ParsedEntry)> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        self.canonical_disk_entries(ws_root)
+            .into_iter()
+            .filter(|(_, e)| {
+                e.metadata
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| wanted.contains(id))
+            })
+            .collect()
+    }
+
+    /// Rewrite a single canonical Markdown file with updated metadata for some entries.
+    /// Preserves line ordering and untouched entries' bodies.
+    fn rewrite_file_with_updated_meta(
+        rel_path: &str,
+        entries: &[(Map<String, Value>, String)],
+    ) -> String {
+        let mut out = String::new();
+        for (meta, body) in entries {
+            out.push_str(&format_entry(meta, body));
+            out.push('\n');
+        }
+        let _ = rel_path;
+        out
+    }
+
+    /// Mark `targets` (rel_path, entry metadata id) as `superseded_by = new_entry_id`.
+    /// Returns the actual superseded entry ids.
+    async fn mark_superseded(
+        &self,
+        ws_root: &Path,
+        tenant: &str,
+        workspace: &str,
+        target_ids: &[String],
+        new_entry_id: &str,
+    ) -> Vec<String> {
+        let mut superseded: Vec<String> = Vec::new();
+        if target_ids.is_empty() {
+            return superseded;
+        }
+        // Find targets on disk (canonical only).
+        let wanted: HashSet<&str> = target_ids.iter().map(String::as_str).collect();
+        let mut by_file: HashMap<String, Vec<(String, ParsedEntry)>> = HashMap::new();
+        for (rel, entry) in self.canonical_disk_entries(ws_root) {
+            if let Some(id) = entry.metadata.get("id").and_then(Value::as_str) {
+                if wanted.contains(id) {
+                    by_file
+                        .entry(rel)
+                        .or_default()
+                        .push((id.to_string(), entry));
+                }
+            }
+        }
+        for (rel, _target_entries) in by_file {
+            let Ok(abs) = safe_workspace_path(ws_root, &rel) else {
+                continue;
+            };
+            let Ok(text) = read_regular_no_symlink(&abs) else {
+                continue;
+            };
+            let entries = iter_entries(&text);
+            let mut updated_rows: Vec<(Map<String, Value>, String)> = Vec::new();
+            let mut changed = false;
+            for entry in entries {
+                let mut meta = entry.metadata.clone();
+                let id = meta.get("id").and_then(Value::as_str).map(str::to_string);
+                if let Some(id) = id {
+                    if wanted.contains(id.as_str()) {
+                        meta.insert(
+                            "superseded_by".into(),
+                            Value::String(new_entry_id.to_string()),
+                        );
+                        changed = true;
+                        superseded.push(id);
+                    }
+                }
+                updated_rows.push((meta, entry.content));
+            }
+            if !changed {
+                continue;
+            }
+            let new_text = Self::rewrite_file_with_updated_meta(&rel, &updated_rows);
+            if std::fs::write(&abs, new_text.as_bytes()).is_err() {
+                continue;
+            }
+            let key = abs.to_string_lossy().to_string();
+            self.line_counts.remove(&key);
+            let reparsed = iter_entries(&new_text);
+            let docs: Vec<DocInput> = reparsed
+                .iter()
+                .map(|e| self.build_doc_input(&rel, e, None))
+                .collect();
+            self.commit_rebuilt_file(tenant, workspace, ws_root, &rel, docs)
+                .await;
+        }
+        superseded
+    }
+
+    async fn commit_rebuilt_file(
+        &self,
+        tenant: &str,
+        workspace: &str,
+        ws_root: &Path,
+        rel_path: &str,
+        docs: Vec<DocInput>,
+    ) {
+        let Some(index) = self.index_for_write(ws_root) else {
+            return;
+        };
+        let mut docs = docs;
+        for d in docs.iter_mut() {
+            d.vector = self.compute_write_embedding(&d.content).await;
+        }
+        if let Err(e) = self
+            .submit_index_commit(&index, vec![rel_path.to_string()], docs.clone())
+            .await
+        {
+            tracing::warn!(error = %e.detail, "supersede index commit failed; applying directly");
+            let del = vec![rel_path.to_string()];
+            if let Err(e2) = index.apply_batch(&del, &docs) {
+                tracing::warn!(error = %e2, "supersede direct index apply failed");
+                let _ = index.remove_by_path(rel_path);
+                let _ = index.upsert_docs(&docs);
+            } else {
+                index.apply_memory_batch(&del, &docs);
+            }
+        }
+        let _ = (tenant, workspace);
+        // Update pgvector metadata rows when enabled.
+        if self.vector_enabled() {
+            self.upsert_pgvector_best_effort(tenant, workspace, &docs)
+                .await;
+        }
+    }
+
+    /// Find existing active `semantic` entries eligible for `auto_supersede`.
+    fn find_auto_supersede_targets(
+        &self,
+        ws_root: &Path,
+        subject: &str,
+        relation: &str,
+        object: &str,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for (_, entry) in self.canonical_disk_entries(ws_root) {
+            let meta = &entry.metadata;
+            if meta.get("tier").and_then(Value::as_str) != Some("semantic") {
+                continue;
+            }
+            if entry_is_superseded(meta) || entry_ttl_expired(meta) {
+                continue;
+            }
+            let Some(rel) = meta.get("relationship").and_then(Value::as_object) else {
+                continue;
+            };
+            let s = rel.get("subject").and_then(Value::as_str).unwrap_or("");
+            let r = rel.get("relation").and_then(Value::as_str).unwrap_or("");
+            let o = rel.get("object").and_then(Value::as_str).unwrap_or("");
+            if s.eq_ignore_ascii_case(subject) && r == relation && !o.eq_ignore_ascii_case(object) {
+                if let Some(id) = meta.get("id").and_then(Value::as_str) {
+                    if !out.iter().any(|x| x == id) {
+                        out.push(id.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
 
     async fn write_inner(&self, req: WriteRequest) -> Result<Value, BackendError> {
         require_scope(&req.tenant_id, &req.workspace_id)?;
-        let tier = req.tier.trim().to_lowercase();
-        if !CANONICAL_TIERS.contains(&tier.as_str()) {
-            return Err(BackendError::unprocessable(format!(
-                "Unsupported tier: {tier}"
-            )));
-        }
-        let scope = if req.scope.trim().is_empty() {
-            "project".to_string()
-        } else {
-            req.scope.clone()
-        };
-        let target_map = [
-            ("stm", "stm"),
-            ("wm", "wm"),
-            ("preferences", "preferences"),
-            ("semantic", "daily"),
-            ("graph", "graph"),
-        ];
-        if let Some(t) = req
-            .target
-            .as_deref()
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-        {
-            let expected = target_map
-                .iter()
-                .find(|(k, _)| *k == tier)
-                .map(|(_, v)| *v)
-                .unwrap_or("");
-            if t != expected {
-                return Err(BackendError::unprocessable(format!(
-                    "tier {tier:?} must use target {expected:?}"
-                )));
-            }
-        }
+        // Pure, synchronous normalization BEFORE the workspace lock: validates tier/target
+        // (422 on wm/graph) and salvages fields (422 on unsalvageable / 403 cross-user).
+        let mut prepared = prepare_write(&req)?;
         let _guard = self.lock_ws(&req.tenant_id, &req.workspace_id).await;
 
-        let mut metadata = req.metadata.clone();
-        let kind = metadata
-            .get("memory_kind")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                match tier.as_str() {
-                    "stm" => "stm_summary",
-                    "wm" => "working_state",
-                    "preferences" => "preference",
-                    "semantic" => "semantic_fact",
-                    "graph" => "kg_relation",
-                    _ => tier.as_str(),
-                }
-                .to_string()
-            });
-        metadata.insert("memory_kind".into(), Value::String(kind));
-        if let Some(u) = &req.user_id {
-            metadata
-                .entry("user_id".to_string())
-                .or_insert(Value::String(u.clone()));
-        }
-        if let Some(k) = &req.key {
-            metadata
-                .entry("key".to_string())
-                .or_insert(Value::String(k.clone()));
-        }
-        if let Some(v) = &req.value {
-            metadata.entry("value".to_string()).or_insert(v.clone());
-        }
-        if let Some(s) = &req.subject {
-            metadata
-                .entry("subject".to_string())
-                .or_insert(Value::String(s.clone()));
-        }
-        if let Some(r) = &req.relation {
-            metadata
-                .entry("relation".to_string())
-                .or_insert(Value::String(r.clone()));
-        }
-        if let Some(o) = &req.obj {
-            metadata
-                .entry("obj".to_string())
-                .or_insert(Value::String(o.clone()));
-        }
-        if let Some(st) = &req.state {
-            metadata.entry("state".to_string()).or_insert(st.clone());
-        }
-        if let Some(ttl) = req.ttl_s {
-            metadata
-                .entry("ttl_s".to_string())
-                .or_insert(Value::Number(ttl.into()));
-        }
-        if let Some(c) = &req.conversation_id {
-            metadata
-                .entry("conversation_id".to_string())
-                .or_insert(Value::String(c.clone()));
-        }
-        if let Some(t) = &req.task_id {
-            metadata
-                .entry("task_id".to_string())
-                .or_insert(Value::String(t.clone()));
-        }
-        self.normalize_ttl_metadata(&mut metadata, tier == "wm")?;
-
-        let mut content = req.content.trim().to_string();
         let ws_root = self.ws_root(&req.tenant_id, &req.workspace_id)?;
+        let privileged = canonical::is_privileged_role(req.actor_role.as_deref());
+        let actor_user = req
+            .actor_user_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
 
-        match tier.as_str() {
-            "preferences" => {
-                let raw_key = metadata
-                    .get("key")
-                    .and_then(|v| v.as_str())
-                    .or(req.key.as_deref())
+        // ---- Atomic supersedes pre-check (403 BEFORE any mutation) ----
+        let explicit_targets = self.find_entries_by_ids(&ws_root, &prepared.supersedes);
+        for (_rel, target) in &explicit_targets {
+            let target_tier = target
+                .metadata
+                .get("tier")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let private = PRIVATE_TIERS.contains(&target_tier.as_str());
+            if private && !privileged {
+                let owner = target
+                    .metadata
+                    .get("user_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
                     .unwrap_or("");
-                let key = normalize_pref_key(raw_key);
-                if key.is_empty() {
-                    return Err(BackendError::unprocessable(
-                        "preferences write requires key",
-                    ));
+                if owner != actor_user {
+                    return Err(BackendError::forbidden("memory user scope denied"));
                 }
-                let user_id = resolve_private_owner(
-                    &req.actor_user_id,
-                    req.actor_role.as_deref(),
-                    req.user_id
-                        .as_deref()
-                        .or_else(|| metadata.get("user_id").and_then(|v| v.as_str())),
-                    true,
-                )?;
-                metadata.insert("user_id".into(), Value::String(user_id.clone()));
-                let value = metadata
-                    .get("value")
-                    .cloned()
-                    .or_else(|| req.value.clone())
-                    .unwrap_or_else(|| Value::String(content.clone()));
-                // Python `_upsert_ltm_preference` builds exactly 6 metadata keys
-                // (`_write_entry` then adds tier/scope/tenant_id/workspace_id).
-                let mut pref_meta = Map::new();
-                pref_meta.insert(
-                    "id".into(),
-                    Value::String(Uuid::new_v4().simple().to_string()),
-                );
-                pref_meta.insert("created_at".into(), Value::String(now_iso()));
-                pref_meta.insert("key".into(), Value::String(key.clone()));
-                pref_meta.insert("value".into(), value.clone());
-                pref_meta.insert("user_id".into(), Value::String(user_id.clone()));
-                pref_meta.insert("memory_kind".into(), Value::String("preference".into()));
-                let safe_user = safe_pref_path_part(&user_id, "_global");
+            }
+        }
+
+        // ---- auto_supersede: single-valued semantic relations only ----
+        let mut auto_target_ids: Vec<String> = Vec::new();
+        if prepared.tier == "semantic" && prepared.auto_supersede {
+            if let Some((subject, relation, object)) = &prepared.relation {
+                if canonical::SINGLE_VALUED_RELATIONS.contains(&relation.as_str()) {
+                    auto_target_ids =
+                        self.find_auto_supersede_targets(&ws_root, subject, relation, object);
+                }
+            }
+        }
+
+        // Union explicit + auto target ids (dedup).
+        let mut target_ids: Vec<String> = explicit_targets
+            .iter()
+            .filter_map(|(_, e)| {
+                e.metadata
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        for id in auto_target_ids {
+            if !target_ids.contains(&id) {
+                target_ids.push(id);
+            }
+        }
+        // `supersedes` data field (semantic/stm only) = declared explicit + auto targets.
+        let declared_supersedes = if prepared.tier == "preferences" {
+            Vec::new()
+        } else {
+            merge_supersedes_from_data(&mut prepared.data, &target_ids)
+        };
+        if !declared_supersedes.is_empty() {
+            prepared.metadata.insert(
+                "supersedes".into(),
+                Value::Array(
+                    declared_supersedes
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
+
+        let tier = prepared.tier.as_str();
+        let scope = prepared.scope.clone();
+        let now_iso_s = now_iso();
+
+        let (mut out, mut input) = match tier {
+            "preferences" => {
+                let key = prepared
+                    .key
+                    .clone()
+                    .ok_or_else(|| BackendError::unprocessable("preferences write requires key"))?;
+                let owner = prepared.owner.clone();
+                // Preserve first-created created_at / id across upserts.
+                let (prev_created_at, prev_id) =
+                    self.find_existing_pref_identity(&ws_root, &owner, &key);
+                let created_at = prev_created_at.unwrap_or_else(|| now_iso_s.clone());
+                let entry_id = prev_id.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+                prepared
+                    .metadata
+                    .insert("id".into(), Value::String(entry_id));
+                prepared
+                    .metadata
+                    .insert("created_at".into(), Value::String(created_at.clone()));
+                prepared
+                    .metadata
+                    .insert("recorded_at".into(), Value::String(now_iso_s.clone()));
+                prepared
+                    .metadata
+                    .insert("updated_at".into(), Value::String(now_iso_s.clone()));
+                prepared
+                    .data
+                    .insert("created_at".into(), Value::String(created_at));
+                prepared
+                    .data
+                    .insert("recorded_at".into(), Value::String(now_iso_s.clone()));
+                prepared
+                    .data
+                    .insert("updated_at".into(), Value::String(now_iso_s.clone()));
+                let safe_user = safe_pref_path_part(&owner, "_global");
                 let safe_key = safe_pref_path_part(&key, "preference");
                 let rel_path = format!("preferences/{safe_user}/{safe_key}.md");
-                let content_md = format!("- {key}: {}", display_value(&value));
-                let (out, mut input) = self.make_entry(
+                let content_md = prepared.content_md.clone();
+                let mut meta = prepared.metadata.clone();
+                meta.insert("key".into(), Value::String(key.clone()));
+                let entry = self.make_entry(
                     &rel_path,
-                    &tier,
+                    tier,
                     &scope,
                     &content_md,
-                    pref_meta,
+                    meta,
                     &req.tenant_id,
                     &req.workspace_id,
                     true,
                 )?;
-                input.content = content_md;
-                // Remove matching legacy file for this exact owner/key so stale
-                // legacy values never resurface in listing fallback.
-                let legacy_user = legacy_path_part_with_fallback(&user_id, "_global");
+                let mut input = entry.1;
+                let out = entry.0;
+                self.mark_entry_id_in_out(&mut input, &out);
+                // Index the preference key alongside the body so searching by key name or value
+                // finds the entry (`normalize_search_hit` renders clean `{key}: {value}` snippets).
+                input.content = format!("{content_md} {key} {}", key.replace('_', " "));
+                // Cleanup matching legacy path so stale legacy values never resurface.
+                let legacy_user = legacy_path_part_with_fallback(&owner, "_global");
                 let legacy_key = legacy_path_part_with_fallback(&key, "preference");
                 let legacy_rel = format!("preferences/{legacy_user}/{legacy_key}.md");
                 if legacy_rel != rel_path {
-                    self.cleanup_owned_legacy_pref(&ws_root, &legacy_rel, &user_id);
+                    self.cleanup_owned_legacy_pref(&ws_root, &legacy_rel, &owner);
                 }
-                if let Some(index) = self.index_for_write(&ws_root) {
-                    let mut failed = false;
-                    if let Err(e) = index.remove_by_path(&rel_path) {
-                        tracing::warn!(error = %e, "preference index delete_by_path failed");
+                // Preference upsert: replace all rows for this path.
+                let Some(index) = self.index_for_write(&ws_root) else {
+                    return Err(BackendError::internal("search index unavailable"));
+                };
+                let mut failed = false;
+                if let Err(e) = index.remove_by_path(&rel_path) {
+                    tracing::warn!(error = %e, "preference index delete_by_path failed");
+                    failed = true;
+                }
+                if !failed {
+                    if let Err(e) = index.upsert_docs(&[input.clone()]) {
+                        tracing::warn!(error = %e, "preference index upsert failed");
                         failed = true;
                     }
-                    if !failed {
-                        if let Err(e) = index.upsert_docs(&[input.clone()]) {
-                            tracing::warn!(error = %e, "preference index upsert failed");
-                            failed = true;
-                        }
-                    }
-                    if failed {
-                        self.indexes.remove(&ws_root.to_string_lossy().to_string());
-                    } else if self.vector_enabled() {
-                        self.upsert_pgvector_best_effort(
-                            &req.tenant_id,
-                            &req.workspace_id,
-                            std::slice::from_ref(&input),
-                        )
-                        .await;
-                    }
                 }
-                self.invalidate(&req.tenant_id, &req.workspace_id);
-                Ok(out)
+                if failed {
+                    self.indexes.remove(&ws_root.to_string_lossy().to_string());
+                } else if self.vector_enabled() {
+                    self.upsert_pgvector_best_effort(
+                        &req.tenant_id,
+                        &req.workspace_id,
+                        std::slice::from_ref(&input),
+                    )
+                    .await;
+                }
+                (out, input)
             }
             "stm" => {
-                let raw_conv = metadata
+                let raw_conv = prepared
+                    .metadata
                     .get("conversation_id")
-                    .and_then(|v| v.as_str())
-                    .or(req.conversation_id.as_deref())
-                    .unwrap_or("");
-                if raw_conv.trim().is_empty() {
-                    return Err(BackendError::unprocessable(
-                        "stm write requires conversation_id",
-                    ));
-                }
-                let conv_id = validate_private_id(raw_conv, "conversation_id")?;
-                let user_id = resolve_private_owner(
-                    &req.actor_user_id,
-                    req.actor_role.as_deref(),
-                    req.user_id
-                        .as_deref()
-                        .or_else(|| metadata.get("user_id").and_then(|v| v.as_str())),
-                    true,
-                )?;
-                metadata.insert("user_id".into(), Value::String(user_id.clone()));
-                if content.is_empty() {
-                    content = metadata
-                        .get("stm_summary")
-                        .and_then(|v| v.get("final_answer"))
-                        .and_then(|v| v.as_str())
-                        .or_else(|| metadata.get("summary").and_then(|v| v.as_str()))
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                }
-                if content.is_empty() {
-                    return Err(BackendError::unprocessable("stm write requires content"));
-                }
-                metadata.insert("conversation_id".into(), Value::String(conv_id.clone()));
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let conv_id = validate_private_id(&raw_conv, "conversation_id")?;
+                let owner = prepared.owner.clone();
+                let safe_user = safe_pref_path_part(&owner, "_global");
                 let mut rel_path = format!(
                     "stm/{}/{}.md",
-                    safe_pref_path_part(&user_id, "_global"),
+                    safe_user,
                     safe_path_part(&conv_id, "conversation_id", 48)
                 );
                 let legacy_rel = format!("stm/{conv_id}.md");
@@ -967,214 +1307,181 @@ impl LocalFileBackend {
                         }
                     }
                 }
+                let content_md = prepared.content_md.clone();
                 let (out, mut input) = self.make_entry(
                     &rel_path,
-                    &tier,
+                    tier,
                     &scope,
-                    &content,
-                    metadata,
+                    &content_md,
+                    prepared.metadata.clone(),
                     &req.tenant_id,
                     &req.workspace_id,
                     false,
                 )?;
                 input.doc_key = format!("{}::{}", input.doc_key, Uuid::new_v4().simple());
-                input.vector = self.compute_write_embedding(&content).await;
-                if let Some(index) = self.index_for_write(&ws_root) {
-                    if let Err(e) = self
-                        .submit_index_commit(&index, vec![], vec![input.clone()])
-                        .await
-                    {
-                        self.indexes.remove(&ws_root.to_string_lossy().to_string());
-                        tracing::warn!(error = %e.detail, "index update failed; write succeeded but was not indexed");
-                    } else {
-                        self.upsert_pgvector_best_effort(
-                            &req.tenant_id,
-                            &req.workspace_id,
-                            std::slice::from_ref(&input),
-                        )
-                        .await;
-                    }
-                }
-                self.invalidate(&req.tenant_id, &req.workspace_id);
-                Ok(out)
-            }
-            "wm" => {
-                let raw_task = metadata
-                    .get("task_id")
-                    .and_then(|v| v.as_str())
-                    .or(req.task_id.as_deref())
-                    .unwrap_or("");
-                if raw_task.trim().is_empty() {
-                    return Err(BackendError::unprocessable("wm write requires task_id"));
-                }
-                let task_id = validate_private_id(raw_task, "task_id")?;
-                let user_id = resolve_private_owner(
-                    &req.actor_user_id,
-                    req.actor_role.as_deref(),
-                    req.user_id
-                        .as_deref()
-                        .or_else(|| metadata.get("user_id").and_then(|v| v.as_str())),
-                    true,
-                )?;
-                metadata.insert("user_id".into(), Value::String(user_id.clone()));
-                if content.is_empty() {
-                    let state_obj = coerce_wm_state(metadata.get("state"));
-                    content = format!("```json\n{}\n```", Value::Object(state_obj));
-                }
-                metadata.insert("task_id".into(), Value::String(task_id.clone()));
-                let rel_path = format!(
-                    "wm/{}/{}.md",
-                    safe_pref_path_part(&user_id, "_global"),
-                    safe_path_part(&task_id, "task_id", 48)
-                );
-                let (out, mut input) = self.make_entry(
-                    &rel_path,
-                    &tier,
-                    &scope,
-                    &content,
-                    metadata,
+                input.content = prepared.index_content.clone();
+                input.vector = self.compute_write_embedding(&prepared.index_content).await;
+                self.commit_append_entry(
+                    &ws_root,
                     &req.tenant_id,
                     &req.workspace_id,
-                    true,
-                )?;
-                input.vector = self.compute_write_embedding(&content).await;
-                if let Some(index) = self.index_for_write(&ws_root) {
-                    if let Err(e) = self
-                        .submit_index_commit(&index, vec![rel_path.clone()], vec![input.clone()])
-                        .await
-                    {
-                        self.indexes.remove(&ws_root.to_string_lossy().to_string());
-                        tracing::warn!(error = %e.detail, "index update failed; write succeeded but was not indexed");
-                    } else {
-                        self.upsert_pgvector_best_effort(
-                            &req.tenant_id,
-                            &req.workspace_id,
-                            std::slice::from_ref(&input),
-                        )
-                        .await;
-                    }
-                }
-                self.invalidate(&req.tenant_id, &req.workspace_id);
-                Ok(out)
-            }
-            "semantic" => {
-                if content.is_empty() {
-                    return Err(BackendError::unprocessable(
-                        "semantic write requires content",
-                    ));
-                }
-                let rel_path = format!("memory/{}.md", utc_date());
-                let (out, mut input) = self.make_entry(
                     &rel_path,
-                    &tier,
-                    &scope,
-                    &content,
-                    metadata,
-                    &req.tenant_id,
-                    &req.workspace_id,
-                    false,
-                )?;
-                // Append-only tiers must never overwrite another entry's SQLite row
-                // just because callers supplied a colliding metadata.id.
-                input.doc_key = format!("{}::{}", input.doc_key, Uuid::new_v4().simple());
-                input.vector = self.compute_write_embedding(&content).await;
-                if let Some(index) = self.index_for_write(&ws_root) {
-                    if let Err(e) = self
-                        .submit_index_commit(&index, vec![], vec![input.clone()])
-                        .await
-                    {
-                        self.indexes.remove(&ws_root.to_string_lossy().to_string());
-                        tracing::warn!(error = %e.detail, "index update failed; write succeeded but was not indexed");
-                    } else {
-                        self.upsert_pgvector_best_effort(
-                            &req.tenant_id,
-                            &req.workspace_id,
-                            std::slice::from_ref(&input),
-                        )
-                        .await;
-                    }
-                }
-                self.invalidate(&req.tenant_id, &req.workspace_id);
-                Ok(out)
-            }
-            "graph" => {
-                let subject = metadata
-                    .get("subject")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let relation = metadata
-                    .get("relation")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let obj = metadata
-                    .get("obj")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if subject.is_empty() || relation.is_empty() || obj.is_empty() {
-                    return Err(BackendError::unprocessable(
-                        "graph write requires subject/relation/obj",
-                    ));
-                }
-                if content.is_empty() {
-                    content = format!("- ({subject}) -[{relation}]-> ({obj})");
-                }
-                metadata.insert("subject".into(), Value::String(subject.clone()));
-                metadata.insert("relation".into(), Value::String(relation.clone()));
-                metadata.insert("obj".into(), Value::String(obj.clone()));
-                let rel_path = format!("graph/relations/{}.md", utc_date());
-                let (out, mut input) = self.make_entry(
-                    &rel_path,
-                    &tier,
-                    &scope,
-                    &content,
-                    metadata,
-                    &req.tenant_id,
-                    &req.workspace_id,
-                    false,
-                )?;
-                input.doc_key = format!("{}::{}", input.doc_key, Uuid::new_v4().simple());
-                input.vector = self.compute_write_embedding(&content).await;
-                if let Some(index) = self.index_for_write(&ws_root) {
-                    if let Err(e) = self
-                        .submit_index_commit(&index, vec![], vec![input.clone()])
-                        .await
-                    {
-                        self.indexes.remove(&ws_root.to_string_lossy().to_string());
-                        tracing::warn!(error = %e.detail, "index update failed; write succeeded but was not indexed");
-                    } else {
-                        self.upsert_pgvector_best_effort(
-                            &req.tenant_id,
-                            &req.workspace_id,
-                            std::slice::from_ref(&input),
-                        )
-                        .await;
-                    }
-                }
-                self.best_effort_neo4j_upsert(
-                    &req.tenant_id,
-                    &req.workspace_id,
-                    &scope,
-                    &subject,
-                    &relation,
-                    &obj,
-                    out.get("entry_id").and_then(Value::as_str).unwrap_or(""),
-                    &rel_path,
-                    out.get("line_start").and_then(Value::as_i64).unwrap_or(1),
+                    &input,
                 )
                 .await;
-                self.invalidate(&req.tenant_id, &req.workspace_id);
-                Ok(out)
+                (out, input)
+            }
+            "semantic" => {
+                let rel_path = format!("memory/{}.md", utc_date());
+                let content_md = prepared.content_md.clone();
+                let (out, mut input) = self.make_entry(
+                    &rel_path,
+                    tier,
+                    &scope,
+                    &content_md,
+                    prepared.metadata.clone(),
+                    &req.tenant_id,
+                    &req.workspace_id,
+                    false,
+                )?;
+                input.doc_key = format!("{}::{}", input.doc_key, Uuid::new_v4().simple());
+                input.content = prepared.index_content.clone();
+                input.vector = self.compute_write_embedding(&prepared.index_content).await;
+                self.commit_append_entry(
+                    &ws_root,
+                    &req.tenant_id,
+                    &req.workspace_id,
+                    &rel_path,
+                    &input,
+                )
+                .await;
+                (out, input)
             }
             _ => unreachable!(),
+        };
+
+        let new_entry_id = out
+            .get("entry_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        // Mark authorized targets superseded AFTER new entry is persisted.
+        let superseded = self
+            .mark_superseded(
+                &ws_root,
+                &req.tenant_id,
+                &req.workspace_id,
+                &target_ids,
+                &new_entry_id,
+            )
+            .await;
+
+        // Finalize response `data` with the entry id.
+        if let Some(obj) = prepared.data.get_mut("entry_id") {
+            *obj = Value::String(new_entry_id.clone());
+        }
+        // Ensure index metadata `id` present on input (best-effort, already written).
+        let _ = &mut input;
+        let _ = declared_supersedes;
+
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "superseded".into(),
+                Value::Array(superseded.into_iter().map(Value::String).collect()),
+            );
+            obj.insert("data".into(), Value::Object(prepared.data.clone()));
+        }
+
+        self.invalidate(&req.tenant_id, &req.workspace_id);
+        Ok(out)
+    }
+
+    fn mark_entry_id_in_out(&self, _input: &mut DocInput, _out: &Value) {}
+
+    async fn commit_append_entry(
+        &self,
+        ws_root: &Path,
+        tenant: &str,
+        workspace: &str,
+        rel_path: &str,
+        input: &DocInput,
+    ) {
+        let _ = rel_path;
+        if let Some(index) = self.index_for_write(ws_root) {
+            if let Err(e) = self
+                .submit_index_commit(&index, vec![], vec![input.clone()])
+                .await
+            {
+                self.indexes.remove(&ws_root.to_string_lossy().to_string());
+                tracing::warn!(error = %e.detail, "index update failed; write succeeded but was not indexed");
+            } else {
+                self.upsert_pgvector_best_effort(tenant, workspace, std::slice::from_ref(input))
+                    .await;
+            }
         }
     }
 
+    /// Find existing preference row's `(created_at, id)` for `(owner, key)` across hashed + legacy paths.
+    fn find_existing_pref_identity(
+        &self,
+        ws_root: &Path,
+        owner: &str,
+        key: &str,
+    ) -> (Option<String>, Option<String>) {
+        let candidates = [
+            format!(
+                "preferences/{}/{}.md",
+                safe_pref_path_part(owner, "_global"),
+                safe_pref_path_part(key, "preference")
+            ),
+            format!(
+                "preferences/{}/{}.md",
+                legacy_path_part_with_fallback(owner, "_global"),
+                legacy_path_part_with_fallback(key, "preference")
+            ),
+        ];
+        let mut created_at: Option<String> = None;
+        let mut id: Option<String> = None;
+        for rel in candidates {
+            let Ok(abs) = safe_workspace_path(ws_root, &rel) else {
+                continue;
+            };
+            let Ok(text) = read_regular_no_symlink(&abs) else {
+                continue;
+            };
+            for entry in iter_entries(&text) {
+                let meta = &entry.metadata;
+                let meta_owner = meta
+                    .get("user_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if meta_owner != owner {
+                    continue;
+                }
+                if meta.get("key").and_then(Value::as_str) != Some(key) {
+                    continue;
+                }
+                if let Some(c) = meta.get("created_at").and_then(Value::as_str) {
+                    if created_at.as_deref().map(|prev| c < prev).unwrap_or(true) {
+                        created_at = Some(c.to_string());
+                    }
+                }
+                if id.is_none() {
+                    if let Some(i) = meta.get("id").and_then(Value::as_str) {
+                        if !i.is_empty() {
+                            id = Some(i.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        (created_at, id)
+    }
+}
+
+impl LocalFileBackend {
     async fn search_inner(&self, req: SearchRequest) -> Result<Value, BackendError> {
         require_scope(&req.tenant_id, &req.workspace_id)?;
         if !(1..=100).contains(&req.top_k) {
@@ -1182,9 +1489,16 @@ impl LocalFileBackend {
                 "top_k must be between 1 and 100",
             ));
         }
+        // Explicit `tiers` containing removed `wm`/`graph` -> 422 before any search.
+        let tiers_validated = canonical::validate_search_tiers(&req.tiers)?;
+        let time_filters = canonical::TimeFilters::from_search(&req)?;
+        let (entity, relation) =
+            canonical::validate_entity_relation_filters(&req.entity, &req.relation)?;
         let top_k = req.top_k as usize;
         let started = Instant::now();
-        let tiers_clean = clean_filter_list(&req.tiers);
+        let tiers_eff: Vec<String> = tiers_validated
+            .clone()
+            .unwrap_or_else(|| CANONICAL_TIERS.iter().map(|t| (*t).to_string()).collect());
         let scopes_clean = clean_filter_list(&req.scopes);
         let kinds_clean = clean_filter_list(&req.memory_kinds);
         let prefixes_clean = clean_path_prefixes(&req.path_prefixes)?;
@@ -1192,7 +1506,7 @@ impl LocalFileBackend {
             let val = json!({"hits": []});
             self.emit_memory_search_event(
                 &req,
-                &tiers_clean,
+                &tiers_validated,
                 &scopes_clean,
                 &kinds_clean,
                 prefixes_clean.as_deref(),
@@ -1206,10 +1520,11 @@ impl LocalFileBackend {
         let ws_root = self.ws_root(&req.tenant_id, &req.workspace_id)?;
         let viewer = viewer_for(req.actor_user_id.as_deref(), req.actor_role.as_deref());
         self.maybe_rebuild_stale(&ws_root);
+        let index = self.index_for(&ws_root)?;
 
         let prefixes_ref = prefixes_clean.as_deref();
         let filters = SearchFilters {
-            tiers: tiers_clean.as_deref(),
+            tiers: Some(tiers_eff.as_slice()),
             scopes: scopes_clean.as_deref(),
             memory_kinds: kinds_clean.as_deref(),
             path_prefixes: prefixes_ref,
@@ -1223,12 +1538,18 @@ impl LocalFileBackend {
             req.query,
             top_k,
             serde_json::to_string(&json!({
-                "tiers": tiers_clean,
+                "tiers": tiers_eff,
                 "scopes": scopes_clean,
                 "memory_kinds": kinds_clean,
                 "path_prefixes": prefixes_clean,
                 "actor_user_id": req.actor_user_id,
                 "actor_role": req.actor_role,
+                "as_of": req.as_of,
+                "valid_at": req.valid_at,
+                "include_superseded": req.include_superseded,
+                "entity": entity,
+                "relation": relation,
+                "index_gen": index.memory_generation(),
             }))
             .unwrap_or_default()
         );
@@ -1239,7 +1560,7 @@ impl LocalFileBackend {
                 drop(entry);
                 self.emit_memory_search_event(
                     &req,
-                    &tiers_clean,
+                    &tiers_validated,
                     &scopes_clean,
                     &kinds_clean,
                     prefixes_clean.as_deref(),
@@ -1253,15 +1574,26 @@ impl LocalFileBackend {
         }
         amf_metrics::METRICS.inc_cache("negative", false);
 
-        let index = self.index_for(&ws_root)?;
-
         let query_vec = self.query_embedding(&req.query).await;
         let use_pgvector = vector_backend_is_pgvector() && query_vec.is_some();
-        let mut fts_hits = if use_pgvector {
-            index.search(&req.query, top_k, &filters, None)
-        } else {
-            index.search(&req.query, top_k * 3, &filters, query_vec.as_deref())
+        let fetch_k = canonical::overfetch_top_k(req.top_k) as usize;
+        let keep_hit = |h: &LocalHit| -> bool {
+            if !viewer_check_hit(&h.tier, &h.metadata, viewer) {
+                return false;
+            }
+            if !canonical::metadata_passes_filters(&h.metadata, &time_filters) {
+                return false;
+            }
+            let val = h.to_hit_value();
+            canonical::item_matches_entity_relation(&val, &entity, &relation)
         };
+
+        let mut fts_hits = if use_pgvector {
+            index.search(&req.query, fetch_k, &filters, None)
+        } else {
+            index.search(&req.query, fetch_k, &filters, query_vec.as_deref())
+        };
+        fts_hits.retain(&keep_hit);
 
         // If empty, try token-level / compact CJK fallback candidates
         if fts_hits.is_empty() {
@@ -1269,7 +1601,7 @@ impl LocalFileBackend {
                 if cand == req.query {
                     continue;
                 }
-                let batch = index.search(&cand, top_k * 2, &filters, None);
+                let batch = index.search(&cand, fetch_k, &filters, None);
                 for h in batch {
                     if !fts_hits
                         .iter()
@@ -1278,14 +1610,14 @@ impl LocalFileBackend {
                         fts_hits.push(h);
                     }
                 }
+                fts_hits.retain(&keep_hit);
                 if fts_hits.len() >= top_k {
                     break;
                 }
             }
         }
-        fts_hits.retain(|h| viewer_check_hit(&h.tier, &h.metadata, viewer));
-        fts_hits.truncate(top_k);
-        let fts_hit_count = fts_hits.len();
+        fts_hits.truncate(fetch_k);
+        let fts_hit_count = fts_hits.len().min(top_k);
 
         let mut vector_hit_count = 0usize;
         let mut merged_hits = fts_hits.clone();
@@ -1298,8 +1630,8 @@ impl LocalFileBackend {
                     match pg
                         .search(
                             qv,
-                            top_k,
-                            tiers_clean.as_deref(),
+                            fetch_k,
+                            Some(tiers_eff.as_slice()),
                             scopes_clean.as_deref(),
                             kinds_clean.as_deref(),
                             prefixes_clean.as_deref(),
@@ -1311,11 +1643,11 @@ impl LocalFileBackend {
                             let mut vhits: Vec<LocalHit> = vhits
                                 .into_iter()
                                 .map(|h| h.to_local_hit())
-                                .filter(|h| viewer_check_hit(&h.tier, &h.metadata, viewer))
+                                .filter(|h| keep_hit(h))
                                 .collect();
-                            vhits.truncate(top_k);
-                            vector_hit_count = vhits.len();
-                            merged_hits = rrf_merge_hits(&fts_hits, &vhits, top_k);
+                            vhits.truncate(fetch_k);
+                            vector_hit_count = vhits.len().min(top_k);
+                            merged_hits = rrf_merge_hits(&fts_hits, &vhits, fetch_k);
                         }
                         Err(e) => {
                             tracing::warn!(error = %e, "vector search failed; using FTS results only");
@@ -1325,11 +1657,11 @@ impl LocalFileBackend {
             }
         }
 
-        // Filter private tier owners explicitly (belt and suspenders)
+        // Final pass: viewer/lifecycle/entity filters, dedupe, canonical normalization, top_k.
         let mut seen = HashSet::new();
-        let mut final_hits = Vec::new();
+        let mut final_hits: Vec<Value> = Vec::new();
         for h in merged_hits {
-            if !viewer_check_hit(&h.tier, &h.metadata, viewer) {
+            if !keep_hit(&h) {
                 continue;
             }
             let k = (
@@ -1340,26 +1672,37 @@ impl LocalFileBackend {
             if !seen.insert(k) {
                 continue;
             }
-            final_hits.push(h);
+            let raw = h.to_hit_value();
+            let Some(mut normalized) = canonical::normalize_search_hit(&raw) else {
+                continue;
+            };
+            // Guarantee outer entry_id / created_at come from the stored hit.
+            if let Some(obj) = normalized.as_object_mut() {
+                obj.entry("entry_id".to_string())
+                    .or_insert_with(|| raw.get("entry_id").cloned().unwrap_or(Value::Null));
+                obj.entry("created_at".to_string())
+                    .or_insert_with(|| raw.get("created_at").cloned().unwrap_or(Value::Null));
+            }
+            final_hits.push(normalized);
             if final_hits.len() >= top_k {
                 break;
             }
         }
 
-        let val = json!({"hits": final_hits.iter().map(|h| h.to_hit_value()).collect::<Vec<_>>()});
+        let val = json!({"hits": final_hits});
         if final_hits.is_empty() {
             self.negative_cache
                 .insert(negative_key, (Instant::now(), val.clone()));
         }
         self.emit_memory_search_event(
             &req,
-            &tiers_clean,
+            &tiers_validated,
             &scopes_clean,
             &kinds_clean,
             prefixes_clean.as_deref(),
             fts_hit_count,
             vector_hit_count,
-            final_hits.len(),
+            final_hits_count(&val),
             started.elapsed().as_secs_f64() * 1000.0,
         );
         Ok(val)
@@ -1403,12 +1746,8 @@ impl LocalFileBackend {
 
     async fn read_inner(&self, req: ReadRequest) -> Result<Value, BackendError> {
         require_scope(&req.tenant_id, &req.workspace_id)?;
-        let tier = req.tier.trim().to_lowercase();
-        if !CANONICAL_TIERS.contains(&tier.as_str()) {
-            return Err(BackendError::unprocessable(format!(
-                "Unsupported tier: {tier}"
-            )));
-        }
+        let tier = canonical::assert_supported_tier(&req.tier)?;
+        let time_filters = canonical::TimeFilters::from_read(&req)?;
         let ws = self.ws_root(&req.tenant_id, &req.workspace_id)?;
         let requested_user = req
             .user_id
@@ -1416,253 +1755,60 @@ impl LocalFileBackend {
             .map(|s| s.to_string())
             .filter(|s| !s.is_empty());
 
-        if tier == "stm" {
-            let raw_conv = req.conversation_id.as_deref().unwrap_or("");
-            if raw_conv.trim().is_empty() {
-                return Err(BackendError::unprocessable(
-                    "stm read requires conversation_id",
-                ));
-            }
-            let conv_id = validate_private_id(raw_conv, "conversation_id")?;
-            let owner = resolve_private_owner(
-                &req.actor_user_id,
-                req.actor_role.as_deref(),
-                requested_user.as_deref(),
-                false,
-            )?;
-            let last_k = req
-                .limit
-                .filter(|v| *v != 0)
-                .or_else(|| req.top_k.filter(|v| *v != 0))
-                .unwrap_or(15)
-                .max(1) as usize;
-            let mut candidate_rels = Vec::new();
-            if !owner.is_empty() {
-                candidate_rels.push(format!(
-                    "stm/{}/{}.md",
-                    safe_pref_path_part(&owner, "_global"),
-                    safe_path_part(&conv_id, "conversation_id", 48)
-                ));
-            }
-            candidate_rels.push(format!("stm/{conv_id}.md"));
-            let mut items = Vec::new();
-            for rel in candidate_rels {
-                if let Ok(text) = std::fs::read_to_string(safe_workspace_path(&ws, &rel)?) {
-                    for entry in iter_entries(&text) {
-                        let meta_owner = entry
-                            .metadata
-                            .get("user_id")
-                            .map(value_as_python_str)
-                            .unwrap_or_default();
-                        if (!owner.is_empty() && meta_owner != owner)
-                            || !actor_can_read_private(
-                                &req.actor_user_id,
-                                req.actor_role.as_deref(),
-                                meta_owner.trim(),
-                            )
-                        {
-                            continue;
-                        }
-                        let raw_summary = entry
-                            .metadata
-                            .get("stm_summary")
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        let summary_val = if python_truthy(&raw_summary) {
-                            raw_summary
-                        } else {
-                            json!({})
-                        };
-                        if let Some(summary) = summary_val.as_object() {
-                            items.push(Value::Object(summary.clone()));
-                        }
-                    }
-                    if !items.is_empty() {
-                        break;
-                    }
+        match tier.as_str() {
+            "stm" => {
+                let raw_conv = req.conversation_id.as_deref().unwrap_or("");
+                if raw_conv.trim().is_empty() {
+                    return Err(BackendError::unprocessable(
+                        "stm read requires conversation_id",
+                    ));
                 }
-            }
-            let start = items.len().saturating_sub(last_k);
-            return Ok(Value::Array(items.split_off(start)));
-        }
-
-        if tier == "wm" {
-            let raw_task = req.task_id.as_deref().unwrap_or("");
-            if raw_task.trim().is_empty() {
-                return Err(BackendError::unprocessable("wm read requires task_id"));
-            }
-            let task_id = validate_private_id(raw_task, "task_id")?;
-            let owner = resolve_private_owner(
-                &req.actor_user_id,
-                req.actor_role.as_deref(),
-                requested_user.as_deref(),
-                false,
-            )?;
-            let mut candidate_rels = Vec::new();
-            if !owner.is_empty() {
-                candidate_rels.push(format!(
-                    "wm/{}/{}.md",
-                    safe_pref_path_part(&owner, "_global"),
-                    safe_path_part(&task_id, "task_id", 48)
-                ));
-            }
-            candidate_rels.push(format!("wm/{task_id}.md"));
-            let mut found: Option<(PathBuf, String, String)> = None;
-            for rel in candidate_rels {
-                let abs = safe_workspace_path(&ws, &rel)?;
-                if let Ok(text) = std::fs::read_to_string(&abs) {
-                    found = Some((abs, rel, text));
-                    break;
+                let conv_id = validate_private_id(raw_conv, "conversation_id")?;
+                let owner = canonical::resolve_private_owner(
+                    &req.actor_user_id,
+                    req.actor_role.as_deref(),
+                    requested_user.as_deref(),
+                    false,
+                )?;
+                let last_k = req
+                    .limit
+                    .filter(|v| *v != 0)
+                    .or_else(|| req.top_k.filter(|v| *v != 0))
+                    .unwrap_or(15)
+                    .max(1) as usize;
+                let mut candidate_rels = Vec::new();
+                if !owner.is_empty() {
+                    candidate_rels.push(format!(
+                        "stm/{}/{}.md",
+                        safe_pref_path_part(&owner, "_global"),
+                        safe_path_part(&conv_id, "conversation_id", 48)
+                    ));
                 }
-            }
-            let Some((abs, rel, text)) = found else {
-                return Ok(Value::Null);
-            };
-            let entries = iter_entries(&text);
-            if let Some(latest) = entries.last() {
-                let meta_owner = latest
-                    .metadata
-                    .get("user_id")
-                    .map(value_as_python_str)
-                    .unwrap_or_default();
-                if (!owner.is_empty() && meta_owner.trim() != owner)
-                    || !actor_can_read_private(
-                        &req.actor_user_id,
-                        req.actor_role.as_deref(),
-                        meta_owner.trim(),
-                    )
-                {
-                    return Err(BackendError::forbidden("memory user scope denied"));
-                }
-                if wm_expires_at_s_elapsed(&latest.metadata) {
-                    let _ = std::fs::remove_file(&abs);
-                    if let Ok(index) = self.index_for(&ws) {
-                        let _ = index.remove_by_path(&rel);
-                    } else {
-                        self.invalidate(&req.tenant_id, &req.workspace_id);
-                    }
-                    self.invalidate(&req.tenant_id, &req.workspace_id);
-                    return Ok(Value::Null);
-                }
-                if let Some(state) = latest.metadata.get("state") {
-                    if state.is_object() {
-                        return Ok(state.clone());
-                    }
-                }
-            }
-            for entry in entries.iter().rev() {
-                if let Some(block) = first_json_code_block(&entry.content) {
-                    return Ok(Value::Object(block));
-                }
-            }
-            return Ok(Value::Null);
-        }
-
-        if tier == "preferences" {
-            let user_id = resolve_private_owner(
-                &req.actor_user_id,
-                req.actor_role.as_deref(),
-                requested_user.as_deref(),
-                false,
-            )?;
-            let key = normalize_pref_key(req.key.as_deref().unwrap_or(""));
-            if !key.is_empty() {
-                if user_id.is_empty() {
-                    return Ok(Value::Null);
-                }
-                let candidates = [
-                    format!(
-                        "preferences/{}/{}.md",
-                        safe_pref_path_part(&user_id, "_global"),
-                        safe_pref_path_part(&key, "preference")
-                    ),
-                    format!(
-                        "preferences/{}/{}.md",
-                        legacy_path_part_with_fallback(&user_id, "_global"),
-                        legacy_path_part_with_fallback(&key, "preference")
-                    ),
-                ];
-                for rel in candidates {
-                    if let Ok(text) = std::fs::read_to_string(safe_workspace_path(&ws, &rel)?) {
-                        let mut best: Option<Value> = None;
-                        let mut found = false;
+                candidate_rels.push(format!("stm/{conv_id}.md"));
+                let mut items = Vec::new();
+                for rel in candidate_rels {
+                    let Ok(abs) = safe_workspace_path(&ws, &rel) else {
+                        continue;
+                    };
+                    if let Ok(text) = std::fs::read_to_string(abs) {
                         for entry in iter_entries(&text) {
-                            let meta = entry.metadata;
-                            let owner = meta
+                            let meta_tier = entry
+                                .metadata
+                                .get("tier")
+                                .and_then(Value::as_str)
+                                .unwrap_or("stm")
+                                .to_ascii_lowercase();
+                            if meta_tier != "stm" {
+                                continue;
+                            }
+                            let meta_owner = entry
+                                .metadata
                                 .get("user_id")
                                 .map(value_as_python_str)
                                 .unwrap_or_default()
                                 .trim()
                                 .to_string();
-                            if owner != user_id
-                                || !actor_can_read_private(
-                                    &req.actor_user_id,
-                                    req.actor_role.as_deref(),
-                                    &owner,
-                                )
-                            {
-                                continue;
-                            }
-                            if meta.get("tier").and_then(|v| v.as_str()) != Some("preferences") {
-                                continue;
-                            }
-                            if meta.get("key").and_then(|v| v.as_str()) != Some(key.as_str()) {
-                                continue;
-                            }
-                            best = meta.get("value").cloned();
-                            found = true;
-                        }
-                        if found {
-                            return Ok(best.unwrap_or(Value::Null));
-                        }
-                    }
-                }
-                return Ok(Value::Null);
-            }
-            let cap = req.limit.filter(|v| *v != 0).unwrap_or(50).max(1) as usize;
-            let pref_root = ws.join("preferences");
-            let roots: Vec<PathBuf> = if !user_id.is_empty() {
-                vec![
-                    pref_root.join(safe_pref_path_part(&user_id, "_global")),
-                    pref_root.join(legacy_path_part_with_fallback(&user_id, "_global")),
-                ]
-            } else if is_privileged(&req.actor_user_id, req.actor_role.as_deref()) {
-                vec![pref_root]
-            } else {
-                return Ok(json!({}));
-            };
-            // Python `latest: dict[str, Any] = {}` preserves insertion position on
-            // key overwrite; Rust's Map is preserve_order but `insert` also preserves
-            // existing key position, so we track keys in a Vec and rebuild explicitly.
-            let mut latest: Vec<(String, Value)> = Vec::new();
-            for root in roots {
-                if !root.exists() {
-                    continue;
-                }
-                let mut files = list_md_files(&root);
-                files.sort_by(|a, b| {
-                    let ra = a.strip_prefix(&root).unwrap_or(a);
-                    let rb = b.strip_prefix(&root).unwrap_or(b);
-                    path_components_cmp(ra, rb)
-                });
-                for p in files {
-                    if let Ok(text) = std::fs::read_to_string(&p) {
-                        for entry in iter_entries(&text) {
-                            let meta = entry.metadata;
-                            if meta.get("tier").and_then(|v| v.as_str()) != Some("preferences") {
-                                continue;
-                            }
-                            let meta_owner = meta
-                                .get("user_id")
-                                .map(value_as_python_str)
-                                .unwrap_or_default()
-                                .trim()
-                                .to_string();
-                            if !user_id.is_empty() {
-                                if meta_owner != user_id {
-                                    continue;
-                                }
-                            } else if meta_owner.is_empty()
+                            if (!owner.is_empty() && meta_owner != owner)
                                 || !actor_can_read_private(
                                     &req.actor_user_id,
                                     req.actor_role.as_deref(),
@@ -1671,63 +1817,195 @@ impl LocalFileBackend {
                             {
                                 continue;
                             }
-                            let k = meta
-                                .get("key")
-                                .map(value_as_python_str)
-                                .unwrap_or_default()
-                                .trim()
-                                .to_string();
-                            if !k.is_empty() {
-                                let val = meta.get("value").cloned().unwrap_or(Value::Null);
-                                if let Some(existing) = latest.iter_mut().find(|(ek, _)| *ek == k) {
-                                    existing.1 = val;
-                                } else {
-                                    latest.push((k, val));
+                            if !canonical::metadata_passes_filters(&entry.metadata, &time_filters) {
+                                continue;
+                            }
+                            let entry_id = entry.metadata.get("id").cloned().unwrap_or(Value::Null);
+                            let view = json!({
+                                "metadata": entry.metadata,
+                                "content": entry.content,
+                                "entry_id": entry_id,
+                            });
+                            items.push(canonical::stm_read_item_normalized(&view));
+                        }
+                        if !items.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                // Chronological order oldest -> newest.
+                sort_stm_items_chronological(&mut items);
+                let items = canonical::apply_exclude_recent_turns(items, req.exclude_recent_turns);
+                let start = items.len().saturating_sub(last_k);
+                let mut tail = items;
+                Ok(Value::Array(tail.split_off(start)))
+            }
+            "preferences" => {
+                let user_id = canonical::resolve_private_owner(
+                    &req.actor_user_id,
+                    req.actor_role.as_deref(),
+                    requested_user.as_deref(),
+                    false,
+                )?;
+                let key = normalize_pref_key(req.key.as_deref().unwrap_or(""));
+                if !key.is_empty() {
+                    if user_id.is_empty() {
+                        return Ok(Value::Null);
+                    }
+                    let candidates = [
+                        format!(
+                            "preferences/{}/{}.md",
+                            safe_pref_path_part(&user_id, "_global"),
+                            safe_pref_path_part(&key, "preference")
+                        ),
+                        format!(
+                            "preferences/{}/{}.md",
+                            legacy_path_part_with_fallback(&user_id, "_global"),
+                            legacy_path_part_with_fallback(&key, "preference")
+                        ),
+                    ];
+                    for rel in candidates {
+                        let Ok(abs) = safe_workspace_path(&ws, &rel) else {
+                            continue;
+                        };
+                        if let Ok(text) = std::fs::read_to_string(abs) {
+                            let mut best: Option<Value> = None;
+                            let mut found = false;
+                            for entry in iter_entries(&text) {
+                                let meta = entry.metadata;
+                                let owner = meta
+                                    .get("user_id")
+                                    .map(value_as_python_str)
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .to_string();
+                                if owner != user_id
+                                    || !actor_can_read_private(
+                                        &req.actor_user_id,
+                                        req.actor_role.as_deref(),
+                                        &owner,
+                                    )
+                                {
+                                    continue;
+                                }
+                                if meta.get("tier").and_then(|v| v.as_str()) != Some("preferences")
+                                {
+                                    continue;
+                                }
+                                if meta.get("key").and_then(|v| v.as_str()) != Some(key.as_str()) {
+                                    continue;
+                                }
+                                if !canonical::metadata_passes_filters(&meta, &time_filters) {
+                                    continue;
+                                }
+                                best = Some(meta.get("value").cloned().unwrap_or(Value::Null));
+                                found = true;
+                            }
+                            if found {
+                                return Ok(best.unwrap_or(Value::Null));
+                            }
+                        }
+                    }
+                    return Ok(Value::Null);
+                }
+                let cap = req.limit.filter(|v| *v != 0).unwrap_or(50).max(1) as usize;
+                let pref_root = ws.join("preferences");
+                let roots: Vec<PathBuf> = if !user_id.is_empty() {
+                    vec![
+                        pref_root.join(safe_pref_path_part(&user_id, "_global")),
+                        pref_root.join(legacy_path_part_with_fallback(&user_id, "_global")),
+                    ]
+                } else if is_privileged(&req.actor_user_id, req.actor_role.as_deref()) {
+                    vec![pref_root]
+                } else {
+                    return Ok(json!({}));
+                };
+                let mut latest: Vec<(String, Value)> = Vec::new();
+                for root in roots {
+                    if !root.exists() {
+                        continue;
+                    }
+                    let mut files = list_md_files(&root);
+                    files.sort_by(|a, b| {
+                        let ra = a.strip_prefix(&root).unwrap_or(a);
+                        let rb = b.strip_prefix(&root).unwrap_or(b);
+                        path_components_cmp(ra, rb)
+                    });
+                    for p in files {
+                        if let Ok(text) = std::fs::read_to_string(&p) {
+                            for entry in iter_entries(&text) {
+                                let meta = entry.metadata;
+                                if meta.get("tier").and_then(|v| v.as_str()) != Some("preferences")
+                                {
+                                    continue;
+                                }
+                                let meta_owner = meta
+                                    .get("user_id")
+                                    .map(value_as_python_str)
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .to_string();
+                                if !user_id.is_empty() {
+                                    if meta_owner != user_id {
+                                        continue;
+                                    }
+                                } else if meta_owner.is_empty()
+                                    || !actor_can_read_private(
+                                        &req.actor_user_id,
+                                        req.actor_role.as_deref(),
+                                        &meta_owner,
+                                    )
+                                {
+                                    continue;
+                                }
+                                if !canonical::metadata_passes_filters(&meta, &time_filters) {
+                                    continue;
+                                }
+                                let k = meta
+                                    .get("key")
+                                    .map(value_as_python_str)
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .to_string();
+                                if !k.is_empty() {
+                                    let val = meta.get("value").cloned().unwrap_or(Value::Null);
+                                    if let Some(existing) =
+                                        latest.iter_mut().find(|(ek, _)| *ek == k)
+                                    {
+                                        existing.1 = val;
+                                    } else {
+                                        latest.push((k, val));
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                if latest.len() > cap {
+                    latest = latest.split_off(latest.len() - cap);
+                }
+                let mut out = Map::new();
+                for (k, v) in latest {
+                    out.insert(k, v);
+                }
+                Ok(Value::Object(out))
             }
-            if latest.len() > cap {
-                latest = latest.split_off(latest.len() - cap);
-            }
-            let mut out = Map::new();
-            for (k, v) in latest {
-                out.insert(k, v);
-            }
-            return Ok(Value::Object(out));
+            "semantic" => Err(BackendError::unprocessable(
+                "semantic memories are read through search",
+            )),
+            _ => Err(BackendError::unprocessable(format!(
+                "Unsupported tier: {tier}"
+            ))),
         }
-
-        if tier == "graph" {
-            let query = req.query.as_deref().unwrap_or("").trim();
-            if query.is_empty() {
-                return Err(BackendError::unprocessable("graph read requires query"));
-            }
-            return self
-                .search_inner(SearchRequest {
-                    tenant_id: req.tenant_id,
-                    workspace_id: req.workspace_id,
-                    query: query.to_string(),
-                    top_k: req.top_k.or(req.limit).unwrap_or(5),
-                    tiers: Some(vec!["graph".into()]),
-                    scopes: req.scopes,
-                    memory_kinds: Some(vec!["kg_relation".into()]),
-                    path_prefixes: Some(vec!["graph/relations/".into()]),
-                    actor_user_id: None,
-                    actor_role: None,
-                })
-                .await;
-        }
-        Err(BackendError::unprocessable(
-            "semantic memories are read through search",
-        ))
     }
 
     fn get_inner(&self, req: GetRequest) -> Result<Value, BackendError> {
         require_scope(&req.tenant_id, &req.workspace_id)?;
         let ws = self.ws_root(&req.tenant_id, &req.workspace_id)?;
         let rel = req.path.trim().trim_start_matches('/').replace('\\', "/");
+        if is_removed_tier_path(&rel) {
+            return Err(BackendError::not_found("Not found"));
+        }
         let abs = safe_workspace_path(&ws, &rel)?;
         let text = read_regular_no_symlink(&abs)?;
         let tier = rel.split('/').next().unwrap_or("").to_lowercase();
@@ -1740,13 +2018,43 @@ impl LocalFileBackend {
         ) {
             return Err(BackendError::forbidden("memory user scope denied"));
         }
+        // Filter out any non-canonical (legacy wm/graph) entries inside canonical files.
+        let canonical_idx: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                let t = e
+                    .metadata
+                    .get("tier")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_ascii_lowercase());
+                match t.as_deref() {
+                    Some(t) if !t.is_empty() => CANONICAL_TIERS.contains(&t),
+                    _ => true,
+                }
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if canonical_idx.is_empty() {
+            return Err(BackendError::not_found("Not found"));
+        }
+        let filtered_text = if canonical_idx.len() == entries.len() {
+            None
+        } else {
+            let mut rebuilt = String::new();
+            for i in canonical_idx {
+                rebuilt.push_str(&format_entry(&entries[i].metadata, &entries[i].content));
+            }
+            Some(rebuilt)
+        };
+        let text_for_out = filtered_text.as_deref().unwrap_or(&text);
         let out_text = if req.start_line.is_some() || req.max_lines.is_some() {
             let s = req.start_line.unwrap_or(1);
             let m = req.max_lines.unwrap_or(200);
             if s <= 0 || m <= 0 {
                 return Err(BackendError::unprocessable("Invalid start_line/max_lines"));
             }
-            let lines: Vec<&str> = text.lines().collect();
+            let lines: Vec<&str> = text_for_out.lines().collect();
             let start = (s - 1).max(0) as usize;
             let end = start.saturating_add(m as usize);
             if start >= lines.len() {
@@ -1755,7 +2063,7 @@ impl LocalFileBackend {
                 lines[start..end.min(lines.len())].join("\n")
             }
         } else {
-            text
+            text_for_out.to_string()
         };
         Ok(json!({"path": req.path, "content": out_text}))
     }
@@ -1880,97 +2188,153 @@ impl LocalFileBackend {
             tracing::warn!(error = %e, "pgvector upsert failed; continuing");
         }
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    async fn best_effort_neo4j_upsert(
-        &self,
-        tenant_id: &str,
-        workspace_id: &str,
-        scope: &str,
-        subject: &str,
-        relation: &str,
-        obj: &str,
-        entry_id: &str,
-        source_path: &str,
-        source_line: i64,
-    ) {
-        if !graph_flag_enabled() {
-            return;
+fn final_hits_count(val: &Value) -> usize {
+    val.get("hits")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0)
+}
+
+fn is_removed_tier_path(rel: &str) -> bool {
+    let first = rel.trim_start_matches('/').split('/').next().unwrap_or("");
+    let lc = first.to_ascii_lowercase();
+    lc == "wm" || lc == "graph"
+}
+
+fn sort_stm_items_chronological(items: &mut [Value]) {
+    items.sort_by(|a, b| {
+        let af = a.get("covers_from_turn").and_then(Value::as_i64);
+        let bf = b.get("covers_from_turn").and_then(Value::as_i64);
+        let k = |v: &Value, f: &str| v.get(f).and_then(Value::as_str).unwrap_or("").to_string();
+        (
+            af.is_none(),
+            af.unwrap_or(0),
+            k(a, "recorded_at"),
+            k(a, "created_at"),
+        )
+            .cmp(&(
+                bf.is_none(),
+                bf.unwrap_or(0),
+                k(b, "recorded_at"),
+                k(b, "created_at"),
+            ))
+    });
+}
+
+fn q_extra_str(q: &RetrieveQuery, key: &str) -> Option<String> {
+    q.extra
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn q_extra_i64(q: &RetrieveQuery, key: &str) -> Option<i64> {
+    q.extra.get(key).and_then(Value::as_i64)
+}
+
+fn q_extra_value(q: &RetrieveQuery, key: &str) -> Option<Value> {
+    q.extra.get(key).filter(|v| !v.is_null()).cloned()
+}
+
+fn q_extra_bool(q: &RetrieveQuery, key: &str) -> Option<bool> {
+    q.extra.get(key).and_then(Value::as_bool)
+}
+
+fn build_read_body_for_query(req: &RetrieveRequest, q: &RetrieveQuery) -> ReadRequest {
+    let q_actor = q
+        .extra
+        .get("actor_user_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let q_role = q
+        .extra
+        .get("actor_role")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let eff_actor = req.actor_user_id.clone().or(q_actor);
+    let eff_role = req
+        .actor_role
+        .clone()
+        .or(q_role)
+        .or_else(|| eff_actor.as_ref().map(|_| "user".to_string()));
+    ReadRequest {
+        tenant_id: req.tenant_id.clone(),
+        workspace_id: req.workspace_id.clone(),
+        tier: q.tier.clone().unwrap_or_else(|| "semantic".into()),
+        conversation_id: q.conversation_id.clone(),
+        task_id: q.task_id.clone(),
+        user_id: q.user_id.clone(),
+        key: q.key.clone(),
+        query: q.query.clone(),
+        limit: q.limit,
+        top_k: q.top_k,
+        scopes: q.scopes.clone(),
+        exclude_recent_turns: q
+            .exclude_recent_turns
+            .or_else(|| q_extra_i64(q, "exclude_recent_turns")),
+        as_of: q.as_of.clone().or_else(|| q_extra_value(q, "as_of")),
+        valid_at: q.valid_at.clone().or_else(|| q_extra_value(q, "valid_at")),
+        include_superseded: q
+            .include_superseded
+            .or_else(|| q_extra_bool(q, "include_superseded"))
+            .unwrap_or(false),
+        actor_user_id: eff_actor,
+        actor_role: eff_role,
+        extra: Map::new(),
+    }
+}
+
+fn build_search_body_for_query(req: &RetrieveRequest, q: &RetrieveQuery) -> SearchRequest {
+    let q_actor = q
+        .extra
+        .get("actor_user_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let q_role = q
+        .extra
+        .get("actor_role")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let eff_actor = req.actor_user_id.clone().or(q_actor);
+    let eff_role = req.actor_role.clone().or(q_role);
+    let tiers = q.tiers.clone().or_else(|| q.tier.clone().map(|t| vec![t]));
+    let mut extra = Map::new();
+    if let Some(v) = q_extra_value(q, "as_of") {
+        if q.as_of.is_none() {
+            extra.insert("as_of".into(), v);
         }
-        let Some(stmt) = build_neo4j_graph_statement(
-            tenant_id,
-            workspace_id,
-            scope,
-            subject,
-            relation,
-            obj,
-            entry_id,
-            source_path,
-            source_line,
-        ) else {
-            return;
-        };
-        let uri = std::env::var("NEO4J_URI")
-            .or_else(|_| std::env::var("NEO4J_HTTP_BASE_URL"))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let user = std::env::var("NEO4J_USER")
-            .unwrap_or_else(|_| "neo4j".to_string())
-            .trim()
-            .to_string();
-        let password = std::env::var("NEO4J_PASSWORD")
-            .unwrap_or_else(|_| "password".to_string())
-            .trim()
-            .to_string();
-        if uri.is_empty() || user.is_empty() || password.is_empty() {
-            tracing::warn!("graph enabled but neo4j config missing; skipping");
-            return;
+    }
+    if let Some(v) = q_extra_value(q, "valid_at") {
+        if q.valid_at.is_none() {
+            extra.insert("valid_at".into(), v);
         }
-        let http_base = match neo4j_http_base_url() {
-            Some(b) => b,
-            None => {
-                tracing::warn!("graph enabled but neo4j HTTP base could not be derived; skipping");
-                return;
-            }
-        };
-        let client = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(6))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, "neo4j client build failed");
-                return;
-            }
-        };
-        let body = json!({"statements": [stmt]});
-        match client
-            .post(&http_base)
-            .basic_auth(&user, Some(&password))
-            .json(&body)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(val) = resp.json::<Value>().await {
-                    if val
-                        .get("errors")
-                        .and_then(Value::as_array)
-                        .is_some_and(|a| !a.is_empty())
-                    {
-                        tracing::warn!(errors = %val["errors"], "neo4j cypher error; continuing");
-                    }
-                }
-            }
-            Ok(resp) => {
-                tracing::warn!(status = %resp.status(), "neo4j upsert HTTP error; continuing (derived index)");
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "neo4j upsert failed; continuing (derived index)");
-            }
-        }
+    }
+    SearchRequest {
+        tenant_id: req.tenant_id.clone(),
+        workspace_id: req.workspace_id.clone(),
+        query: q.query.clone().unwrap_or_default(),
+        top_k: q.top_k.unwrap_or(5).max(1),
+        tiers,
+        scopes: q.scopes.clone(),
+        memory_kinds: q.memory_kinds.clone(),
+        path_prefixes: q.path_prefixes.clone(),
+        as_of: q.as_of.clone().or_else(|| q_extra_value(q, "as_of")),
+        valid_at: q.valid_at.clone().or_else(|| q_extra_value(q, "valid_at")),
+        include_superseded: q
+            .include_superseded
+            .or_else(|| q_extra_bool(q, "include_superseded"))
+            .unwrap_or(false),
+        entity: q.entity.clone().or_else(|| q_extra_str(q, "entity")),
+        relation: q.relation.clone().or_else(|| q_extra_str(q, "relation")),
+        actor_user_id: eff_actor,
+        actor_role: eff_role,
+        extra,
     }
 }
 
@@ -2015,24 +2379,33 @@ impl MemoryBackend for LocalFileBackend {
                 .and_then(|index| index.path_for_entry_id(id));
             rel = from_index
                 .filter(|p| {
-                    safe_workspace_path(&ws, p)
-                        .map(|abs| {
-                            if !abs.exists() {
-                                return false;
-                            }
-                            std::fs::read_to_string(&abs)
-                                .ok()
-                                .map(|t| {
-                                    iter_entries(&t).iter().any(|e| {
-                                        e.metadata.get("id").and_then(|v| v.as_str()) == Some(id)
+                    !is_removed_tier_path(p)
+                        && safe_workspace_path(&ws, p)
+                            .map(|abs| {
+                                if !abs.exists() {
+                                    return false;
+                                }
+                                std::fs::read_to_string(&abs)
+                                    .ok()
+                                    .map(|t| {
+                                        iter_entries(&t).iter().any(|e| {
+                                            e.metadata.get("id").and_then(|v| v.as_str())
+                                                == Some(id)
+                                        })
                                     })
-                                })
-                                .unwrap_or(false)
-                        })
-                        .unwrap_or(false)
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false)
                 })
                 .or_else(|| {
                     for file in list_md_files(&ws) {
+                        let Ok(r) = file.strip_prefix(&ws) else {
+                            continue;
+                        };
+                        let rel_candidate = r.to_string_lossy().replace('\\', "/");
+                        if is_removed_tier_path(&rel_candidate) {
+                            continue;
+                        }
                         let Ok(text) = std::fs::read_to_string(&file) else {
                             continue;
                         };
@@ -2040,9 +2413,7 @@ impl MemoryBackend for LocalFileBackend {
                             .iter()
                             .any(|e| e.metadata.get("id").and_then(|v| v.as_str()) == Some(id))
                         {
-                            if let Ok(r) = file.strip_prefix(&ws) {
-                                return Some(r.to_string_lossy().replace('\\', "/"));
-                            }
+                            return Some(rel_candidate);
                         }
                     }
                     None
@@ -2102,8 +2473,7 @@ impl MemoryBackend for LocalFileBackend {
                     removed_any = true;
                     continue;
                 }
-                let meta_s = serde_json::to_string(&e.metadata).unwrap_or_default();
-                keep.push(format!("<!-- am:entry {meta_s} -->\n{}\n", e.content));
+                keep.push(format_entry(&e.metadata, &e.content));
             }
             if !removed_any {
                 return Err(BackendError::not_found("Not found"));
@@ -2125,45 +2495,8 @@ impl MemoryBackend for LocalFileBackend {
                 self.line_counts.remove(&abs.to_string_lossy().to_string());
                 let mut docs = Vec::new();
                 for entry in iter_entries(&joined) {
-                    let id = entry
-                        .metadata
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let mut input = DocInput {
-                        doc_key: if id.is_empty() {
-                            format!("{rel}:{}", entry.start_line)
-                        } else {
-                            format!("{id}::{}", Uuid::new_v4().simple())
-                        },
-                        path: rel.clone(),
-                        line: entry.start_line,
-                        entry_id: if id.is_empty() { None } else { Some(id) },
-                        tier: entry
-                            .metadata
-                            .get("tier")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string),
-                        scope: entry
-                            .metadata
-                            .get("scope")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string),
-                        memory_kind: entry
-                            .metadata
-                            .get("memory_kind")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string),
-                        created_at: entry
-                            .metadata
-                            .get("created_at")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string),
-                        content: entry.content,
-                        metadata: entry.metadata,
-                        vector: None,
-                    };
+                    let mut input = self.build_doc_input(&rel, &entry, None);
+                    input.doc_key = format!("{rel}:{}", entry.start_line);
                     input.vector = self.compute_write_embedding(&input.content).await;
                     docs.push(input);
                 }
@@ -2177,6 +2510,8 @@ impl MemoryBackend for LocalFileBackend {
                             tracing::warn!(error = %e2, "partial delete direct index apply failed");
                             let _ = index.remove_by_path(&rel);
                             let _ = index.upsert_docs(&docs);
+                        } else {
+                            index.apply_memory_batch(&[rel.clone()], &docs);
                         }
                     }
                 }
@@ -2208,28 +2543,35 @@ impl MemoryBackend for LocalFileBackend {
             return Ok(val);
         }
         let ws = self.ws_root(tenant_id, workspace_id)?;
-        let all_files = list_md_files(&ws);
+        let all_files: Vec<PathBuf> = list_md_files(&ws)
+            .into_iter()
+            .filter(|p| {
+                p.strip_prefix(&ws)
+                    .map(|r| !is_removed_tier_path(&r.to_string_lossy().replace('\\', "/")))
+                    .unwrap_or(false)
+            })
+            .collect();
         let size_of = |files: &[PathBuf]| -> u64 {
             files
                 .iter()
                 .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
                 .sum()
         };
-        let count_entries = |files: &[PathBuf]| -> usize {
+        let count_canonical_entries = |files: &[PathBuf], tier: &str| -> usize {
             files
                 .iter()
                 .filter_map(|p| std::fs::read_to_string(p).ok())
-                .map(|t| iter_entries(&t).len())
+                .map(|t| {
+                    iter_entries(&t)
+                        .iter()
+                        .filter(|e| e.metadata.get("tier").and_then(Value::as_str) == Some(tier))
+                        .count()
+                })
                 .sum()
         };
         let stm: Vec<_> = all_files
             .iter()
             .filter(|p| p.starts_with(ws.join("stm")))
-            .cloned()
-            .collect();
-        let wm: Vec<_> = all_files
-            .iter()
-            .filter(|p| p.starts_with(ws.join("wm")))
             .cloned()
             .collect();
         let prefs: Vec<_> = all_files
@@ -2242,35 +2584,12 @@ impl MemoryBackend for LocalFileBackend {
             .filter(|p| p.starts_with(ws.join("memory")))
             .cloned()
             .collect();
-        let graph: Vec<_> = all_files
-            .iter()
-            .filter(|p| p.starts_with(ws.join("graph/relations")))
-            .cloned()
-            .collect();
-        let mut nodes = HashSet::new();
-        let mut edges = 0usize;
-        for p in &graph {
-            if let Ok(text) = std::fs::read_to_string(p) {
-                for e in iter_entries(&text) {
-                    let s = e
-                        .metadata
-                        .get("subject")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let r = e
-                        .metadata
-                        .get("relation")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let o = e.metadata.get("obj").and_then(|v| v.as_str()).unwrap_or("");
-                    if !s.is_empty() && !r.is_empty() && !o.is_empty() {
-                        edges += 1;
-                        nodes.insert(s.to_string());
-                        nodes.insert(o.to_string());
-                    }
-                }
-            }
-        }
+        let pref_count = count_canonical_entries(&prefs, "preferences");
+        let sem_count = count_canonical_entries(&daily, "semantic");
+        let stm_count = count_canonical_entries(&stm, "stm");
+        let pref_size = size_of(&prefs);
+        let sem_size = size_of(&daily);
+        let stm_size = size_of(&stm);
         let index_path = ws.join(".index/index.sqlite");
         let index_mtime = |p: &Path| -> Option<f64> {
             std::fs::metadata(p)
@@ -2286,14 +2605,11 @@ impl MemoryBackend for LocalFileBackend {
             .map(|idx| idx.index_is_stale(&ws))
             .unwrap_or_else(|| amf_index::index_is_stale(&ws, &index_path));
         let val = json!({
-            "stm": {"count": count_entries(&stm), "size_bytes": size_of(&stm)},
-            "wm": {"count": wm.len(), "size_bytes": size_of(&wm)},
-            "ltm": {"count": count_entries(&prefs) + count_entries(&daily), "size_bytes": size_of(&prefs) + size_of(&daily)},
-            "knowledge_graph": {"nodes": nodes.len(), "edges": edges, "size_bytes": size_of(&graph)},
-            "graph_enabled": std::env::var("AGENT_MEMORY_GRAPH_ENABLED")
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
+            "preferences": {"count": pref_count, "size_bytes": pref_size},
+            "semantic": {"count": sem_count, "size_bytes": sem_size},
+            "stm": {"count": stm_count, "size_bytes": stm_size},
+            "ltm": {"count": pref_count + sem_count, "size_bytes": pref_size + sem_size},
+            "entries": pref_count + sem_count + stm_count,
             "file_first": {
                 "files": all_files.len(), "size_bytes": size_of(&all_files), "root": ws.to_string_lossy(),
                 "index": {"path": index_path.to_string_lossy(), "mtime_s": mtime, "stale": stale}
@@ -2348,10 +2664,6 @@ impl MemoryBackend for LocalFileBackend {
             "vector_enabled": vector_enabled,
             "upstream": Value::Null,
             "file_root": self.config.file_root.to_string_lossy(),
-            "graph_enabled": std::env::var("AGENT_MEMORY_GRAPH_ENABLED")
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
             "index_rebuild_required": false,
             "storage_profile_dual_configured": dual_profile_configured(),
         })
@@ -2373,46 +2685,16 @@ impl MemoryBackend for LocalFileBackend {
                 let req_c = shared_req.clone();
                 async move {
                     let q = &req_c.queries[idx];
-                    let tenant_id = req_c.tenant_id.clone();
-                    let workspace_id = req_c.workspace_id.clone();
-                    let actor_user_id = req_c.actor_user_id.clone();
-                    let actor_role = req_c.actor_role.clone();
                     let started = std::time::Instant::now();
                     let kind = q.kind.trim().to_lowercase();
                     let out: Result<Value, BackendError> = match kind.as_str() {
                         "read" => {
-                            self.read(ReadRequest {
-                                tenant_id,
-                                workspace_id,
-                                tier: q.tier.clone().unwrap_or_else(|| "semantic".into()),
-                                conversation_id: q.conversation_id.clone(),
-                                task_id: q.task_id.clone(),
-                                user_id: q.user_id.clone(),
-                                key: q.key.clone(),
-                                query: q.query.clone(),
-                                limit: q.limit,
-                                top_k: q.top_k,
-                                scopes: q.scopes.clone(),
-                                actor_user_id,
-                                actor_role,
-                            })
-                            .await
+                            let body = build_read_body_for_query(&req_c, q);
+                            self.read(body).await
                         }
                         "search" => {
-                            let tiers = q.tiers.clone().or_else(|| q.tier.clone().map(|t| vec![t]));
-                            self.search(SearchRequest {
-                                tenant_id,
-                                workspace_id,
-                                query: q.query.clone().unwrap_or_default(),
-                                top_k: q.top_k.unwrap_or(5).max(1),
-                                tiers,
-                                scopes: q.scopes.clone(),
-                                memory_kinds: q.memory_kinds.clone(),
-                                path_prefixes: q.path_prefixes.clone(),
-                                actor_user_id,
-                                actor_role,
-                            })
-                            .await
+                            let body = build_search_body_for_query(&req_c, q);
+                            self.search(body).await
                         }
                         other => Err(BackendError::bad_request(format!(
                             "unsupported retrieve kind {other:?}; expected read or search"
@@ -2475,7 +2757,6 @@ impl MemoryBackend for LocalFileBackend {
         })
     }
 }
-
 pub fn safe_scope_part(value: &str) -> String {
     static SCOPE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-zA-Z0-9_.-]+").unwrap());
     let text = value.trim();
@@ -2560,63 +2841,18 @@ fn value_as_python_str(v: &Value) -> String {
     }
 }
 
-fn python_truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64() != Some(0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
-}
-
-fn positive_int_or_none(v: &Value) -> Option<i64> {
-    let out = match v {
-        Value::Null => return None,
-        Value::Bool(b) => {
-            if *b {
-                1
-            } else {
-                0
-            }
-        }
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i
-            } else {
-                let f = n.as_f64()?;
-                if !f.is_finite() || f.trunc() > i64::MAX as f64 || f.trunc() < i64::MIN as f64 {
-                    return None;
-                }
-                f.trunc() as i64
-            }
-        }
-        Value::String(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                return None;
-            }
-            t.parse::<i64>().ok()?
-        }
-        _ => return None,
-    };
-    if out <= 0 {
-        None
-    } else {
-        Some(out)
-    }
-}
-
+/// Validate a private-tier identifier (`conversation_id`, `user_id`). Allows dotted names
+/// and emails like `alice@example.com`; rejects path traversal, control characters, and
+/// over-long values.
 fn validate_private_id(value: &str, field: &str) -> Result<String, BackendError> {
     let text = value.trim();
     if text.is_empty()
-        || text.len() > 200
-        || text == "."
-        || text == ".."
+        || text.len() > 256
+        || text.starts_with('.')
+        || text.contains("..")
         || text
             .chars()
-            .any(|c| matches!(c, '/' | '\\' | '\0' | '\r' | '\n'))
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '\0'))
     {
         return Err(BackendError::unprocessable(format!("Invalid {field}")));
     }
@@ -2770,8 +3006,7 @@ pub fn normalize_pref_key(key: &str) -> String {
 
 fn is_privileged(actor_user_id: &Option<String>, role: Option<&str>) -> bool {
     let _ = actor_user_id;
-    let r = role.unwrap_or("user").trim().to_lowercase();
-    PRIVILEGED_ROLES.contains(&r.as_str())
+    canonical::is_privileged_role(role)
 }
 
 fn actor_can_read_private(actor_user_id: &Option<String>, role: Option<&str>, owner: &str) -> bool {
@@ -2779,33 +3014,6 @@ fn actor_can_read_private(actor_user_id: &Option<String>, role: Option<&str>, ow
         return true;
     }
     !actor_user_id.as_deref().unwrap_or("").is_empty() && actor_user_id.as_deref() == Some(owner)
-}
-
-fn resolve_private_owner(
-    actor_user_id: &Option<String>,
-    role: Option<&str>,
-    requested: Option<&str>,
-    for_write: bool,
-) -> Result<String, BackendError> {
-    let requested = requested.unwrap_or("").trim();
-    let actor = actor_user_id.as_deref().unwrap_or("").trim();
-    if !is_privileged(actor_user_id, role) {
-        if actor.is_empty() || (!requested.is_empty() && requested != actor) {
-            return Err(BackendError::forbidden("memory user scope denied"));
-        }
-        return Ok(actor.to_string());
-    }
-    let owner = if !requested.is_empty() {
-        requested
-    } else {
-        actor
-    };
-    if owner.is_empty() && for_write {
-        return Err(BackendError::unprocessable(
-            "user_id required for private memory",
-        ));
-    }
-    Ok(owner.to_string())
 }
 
 fn viewer_for<'a>(actor_user_id: Option<&'a str>, role: Option<&str>) -> Option<Option<&'a str>> {
@@ -2826,37 +3034,6 @@ fn viewer_check_hit(
     amf_index::tier_visible(tier.as_deref().unwrap_or(""), meta, viewer)
 }
 
-fn coerce_wm_state(state: Option<&Value>) -> Map<String, Value> {
-    match state {
-        Some(Value::Object(m)) => m.clone(),
-        Some(Value::String(s)) => {
-            let t = s.trim();
-            if t.is_empty() {
-                return Map::new();
-            }
-            match serde_json::from_str::<Value>(t) {
-                Ok(Value::Object(m)) => m,
-                Ok(other) => {
-                    let mut m = Map::new();
-                    m.insert("value".into(), other);
-                    m
-                }
-                Err(_) => {
-                    let mut m = Map::new();
-                    m.insert("raw".into(), Value::String(s.clone()));
-                    m
-                }
-            }
-        }
-        Some(other) => {
-            let mut m = Map::new();
-            m.insert("value".into(), other.clone());
-            m
-        }
-        None => Map::new(),
-    }
-}
-
 fn count_lines(file: &mut std::fs::File, len: u64) -> i64 {
     use std::io::{Read, Seek, SeekFrom};
     if len == 0 {
@@ -2871,13 +3048,6 @@ fn count_lines(file: &mut std::fs::File, len: u64) -> i64 {
         (buf.iter().filter(|&&b| b == b'\n').count() as i64) + 1
     } else {
         1
-    }
-}
-
-fn display_value(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
     }
 }
 
@@ -2926,31 +3096,10 @@ fn now_secs_f64() -> f64 {
         .as_secs_f64()
 }
 
-/// True when a WM entry's `expires_at_s` has elapsed.
-/// Python `file_first.py` only inspects `expires_at_s` for `tier == "wm"` reads
-/// (never on `ttl_s` directly, never for non-WM tiers).
+/// True when an entry's TTL has elapsed (`expires_at_s` epoch seconds or `expires_at` ISO
+/// timestamp). Applies to ALL canonical tiers (`preferences`, `semantic`, `stm`).
 pub fn entry_expired(metadata: &Map<String, Value>) -> bool {
-    if metadata.get("tier").and_then(Value::as_str) != Some("wm") {
-        return false;
-    }
-    wm_expires_at_s_elapsed(metadata)
-}
-
-fn wm_expires_at_s_elapsed(metadata: &Map<String, Value>) -> bool {
-    if let Some(raw_exp) = metadata.get("expires_at_s").filter(|v| !v.is_null()) {
-        let exp = match raw_exp {
-            Value::Number(n) => n.as_f64(),
-            Value::String(s) => s.trim().parse::<f64>().ok(),
-            Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-            _ => None,
-        };
-        if let Some(exp) = exp {
-            return now_secs_f64() >= exp;
-        }
-        // Python `except Exception: expired = False` for non-numeric expires_at_s.
-        return false;
-    }
-    false
+    canonical::entry_ttl_expired(metadata)
 }
 
 fn clean_filter_list(value: &Option<Vec<String>>) -> Option<Vec<String>> {
@@ -3033,18 +3182,6 @@ fn auto_rebuild_enabled_on_failure() -> bool {
 fn auto_rebuild_enabled_on_stale() -> bool {
     env_flag("AGENT_MEMORY_INDEX_AUTO_REBUILD")
         || env_flag("AGENT_MEMORY_INDEX_AUTO_REBUILD_ON_STALE")
-}
-
-fn graph_flag_enabled() -> bool {
-    std::env::var("AGENT_MEMORY_GRAPH_ENABLED")
-        .ok()
-        .map(|s| {
-            matches!(
-                s.trim().to_lowercase().as_str(),
-                "1" | "true" | "yes" | "y" | "on"
-            )
-        })
-        .unwrap_or(false)
 }
 
 fn is_corruption_message(msg: &str) -> bool {
@@ -3240,156 +3377,6 @@ async fn azure_embed_texts(texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
 }
 
 /// Pure-Rust SHA-1 (FIPS 180-4) returning lowercase hex.
-fn sha1_hex(data: &[u8]) -> String {
-    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 80];
-        for (i, bytes) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
-                _ => (b ^ c ^ d, 0xCA62C1D6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-    let mut out = String::with_capacity(40);
-    for v in h {
-        out.push_str(&format!("{v:08x}"));
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn build_neo4j_graph_statement(
-    tenant_id: &str,
-    workspace_id: &str,
-    scope: &str,
-    subject: &str,
-    relation: &str,
-    obj: &str,
-    entry_id: &str,
-    source_path: &str,
-    source_line: i64,
-) -> Option<Value> {
-    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let subject = norm(subject);
-    let relation = norm(relation);
-    let obj = norm(obj);
-    let source_path = norm(source_path).replace('\\', "/");
-    if subject.is_empty() || relation.is_empty() || obj.is_empty() {
-        return None;
-    }
-    for value in [&subject, &relation, &obj] {
-        if value.contains('\n') || value.contains('\r') || value.chars().count() > 512 {
-            return None;
-        }
-    }
-    if source_path.is_empty() {
-        return None;
-    }
-    let raw = format!(
-        "{tenant_id}|{workspace_id}|{scope}|{subject}|{relation}|{obj}|{source_path}|{source_line}|{entry_id}"
-    );
-    let rel_id = sha1_hex(raw.as_bytes());
-    let cypher = "\n        MERGE (s:Entity {tenant_id:$tenant_id, workspace_id:$workspace_id, scope:$scope, name:$subject})\n        MERGE (o:Entity {tenant_id:$tenant_id, workspace_id:$workspace_id, scope:$scope, name:$obj})\n        MERGE (s)-[r:REL {tenant_id:$tenant_id, workspace_id:$workspace_id, scope:$scope, rel_id:$rel_id}]->(o)\n        SET r.predicate=$relation, r.entry_id=$entry_id, r.source_path=$source_path, r.source_line=$source_line\n        ";
-    Some(json!({
-        "statement": cypher,
-        "parameters": {
-            "tenant_id": tenant_id,
-            "workspace_id": workspace_id,
-            "scope": scope,
-            "subject": subject,
-            "relation": relation,
-            "obj": obj,
-            "entry_id": entry_id,
-            "source_path": source_path,
-            "source_line": source_line,
-            "rel_id": rel_id,
-        }
-    }))
-}
-
-/// Resolve Neo4j HTTP transactional commit URL.
-/// - `NEO4J_HTTP_BASE_URL` is used verbatim (minus trailing `/`) as base; if it
-///   already ends in `/tx/commit` it is used directly, otherwise `/db/neo4j/tx/commit`
-///   is appended (or `/neo4j/db/neo4j/tx/commit` when base has no `/db/neo4j` and came
-///   from a bare host root? No: explicit `/db/neo4j/tx/commit` is standard Neo4j HTTP API).
-fn neo4j_http_base_url() -> Option<String> {
-    if let Ok(raw) = std::env::var("NEO4J_HTTP_BASE_URL") {
-        let trimmed = raw.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
-            if trimmed.ends_with("/tx/commit") {
-                return Some(trimmed.to_string());
-            }
-            if trimmed.ends_with("/db/neo4j") {
-                return Some(format!("{trimmed}/tx/commit"));
-            }
-            if trimmed.ends_with("/neo4j") {
-                return Some(format!("{trimmed}/db/neo4j/tx/commit"));
-            }
-            return Some(format!("{trimmed}/db/neo4j/tx/commit"));
-        }
-    }
-    let uri = std::env::var("NEO4J_URI").ok()?;
-    let t = uri.trim().trim_end_matches('/');
-    if t.is_empty() {
-        return None;
-    }
-    if let Some(rest) = t.strip_prefix("http://") {
-        let host_port = rest.split('/').next().unwrap_or(rest);
-        let host_only = host_port.split(':').next().unwrap_or(host_port);
-        return Some(format!("http://{host_only}:7474/db/neo4j/tx/commit"));
-    }
-    if let Some(rest) = t.strip_prefix("https://") {
-        let host_port = rest.split('/').next().unwrap_or(rest);
-        let host_only = host_port.split(':').next().unwrap_or(host_port);
-        return Some(format!("https://{host_only}:7473/db/neo4j/tx/commit"));
-    }
-    let without_scheme = t
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(t.as_ref());
-    let host_only = without_scheme
-        .split('/')
-        .next()
-        .unwrap_or(without_scheme)
-        .split(':')
-        .next()
-        .unwrap_or("127.0.0.1");
-    Some(format!("http://{host_only}:7474/db/neo4j/tx/commit"))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn format_memory_search_event(
     tenant_id: &str,
@@ -3511,50 +3498,40 @@ mod parity_unit_tests {
     use super::*;
 
     #[test]
-    fn sha1_known_vector() {
-        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
-        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    fn entry_expired_checks_all_canonical_tiers_via_expires_at_s_or_iso() {
+        let past = json!(now_secs_f64() - 10.0);
+        let future = json!(now_secs_f64() + 3600.0);
+        for tier in ["preferences", "semantic", "stm"] {
+            let mut m = Map::new();
+            m.insert("tier".into(), json!(tier));
+            assert!(!entry_expired(&m));
+            m.insert("expires_at_s".into(), past.clone());
+            assert!(
+                entry_expired(&m),
+                "{tier} past expires_at_s must be expired"
+            );
+            m.insert("expires_at_s".into(), future.clone());
+            assert!(
+                !entry_expired(&m),
+                "{tier} future expires_at_s must not be expired"
+            );
+        }
+        let mut iso = Map::new();
+        iso.insert("tier".into(), json!("semantic"));
+        iso.insert("expires_at".into(), json!("2001-01-01T00:00:00Z"));
+        assert!(entry_expired(&iso));
+        iso.insert("expires_at".into(), json!("2999-01-01T00:00:00Z"));
+        assert!(!entry_expired(&iso));
     }
 
     #[test]
-    fn neo4j_statement_and_rel_id_match_python_reference() {
-        let stmt = build_neo4j_graph_statement(
-            "t",
-            "w",
-            "project",
-            "  Alice  ",
-            "works at",
-            "Acme Corp",
-            "e123",
-            "memory\\2027-01-01.md",
-            5,
-        )
-        .unwrap();
+    fn normalize_pref_key_matches_python_rules() {
+        assert_eq!(normalize_pref_key("  Favorite-Color  "), "favorite_color");
         assert_eq!(
-            stmt["parameters"]["rel_id"],
-            json!("14d5134745496865157d6134ecf18dec7e9648a0")
+            normalize_pref_key("output_language_pref"),
+            "output_language"
         );
-        assert_eq!(
-            stmt["parameters"]["source_path"],
-            json!("memory/2027-01-01.md")
-        );
-        assert_eq!(stmt["parameters"]["subject"], json!("Alice"));
-        assert_eq!(stmt["parameters"]["source_line"], json!(5));
-        assert!(stmt["statement"]
-            .as_str()
-            .unwrap()
-            .contains("MERGE (s:Entity {tenant_id:$tenant_id, workspace_id:$workspace_id, scope:$scope, name:$subject})"));
-        assert!(build_neo4j_graph_statement("t", "w", "s", "", "r", "o", "e", "p.md", 1).is_none());
-        assert!(
-            build_neo4j_graph_statement("t", "w", "s", "a", "r", "b", "e", "p.md", 1)
-                .map(|v| v["parameters"]["rel_id"].as_str().unwrap().len())
-                .unwrap_or(0)
-                == 40
-        );
-        let long_s = "a".repeat(513);
-        assert!(
-            build_neo4j_graph_statement("t", "w", "s", &long_s, "r", "b", "e", "p.md", 1).is_none()
-        );
+        assert_eq!(normalize_pref_key(""), "");
     }
 
     #[test]
@@ -3684,6 +3661,7 @@ mod parity_unit_tests {
                 path_prefixes: None,
                 actor_user_id: Some("svc".into()),
                 actor_role: Some("service".into()),
+                ..Default::default()
             })
             .await
             .unwrap();

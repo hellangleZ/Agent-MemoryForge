@@ -16,7 +16,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
-const TIERS: [&str; 5] = ["stm", "wm", "preferences", "semantic", "graph"];
+const TIERS: [&str; 3] = ["preferences", "semantic", "stm"];
 
 /// Identity values injected into tool arguments when omitted by the caller.
 #[derive(Debug, Clone, Default)]
@@ -196,18 +196,25 @@ impl McpServer {
         json!([
             tool_def(
                 "memory_context",
-                "Build scoped memory context for a query",
+                "Build scoped memory context for a query from the 3 canonical tiers: `preferences` (cache-stable key->JSON value block returned as `stable_prefix`), `semantic` (query-ranked text facts/constraints/decisions/contracts in `dynamic_context`), and `stm` (chronological conversation summary chunks in `dynamic_context`). Supports bitemporal filters `as_of`/`valid_at`/`include_superseded` and `exclude_recent_turns` for STM non-overlap.",
                 json!({
                     "query": str_prop("Search/context query"),
-                    "conversation_id": str_prop("Conversation scope (defaults to MEMORY_CONVERSATION_ID)"),
-                    "task_id": str_prop("Task scope required to include Working Memory (WM)"),
+                    "conversation_id": str_prop("Conversation scope (defaults to MEMORY_CONVERSATION_ID); STM summaries are scoped to it"),
+                    "task_id": str_prop("Optional legacy metadata tag (accepted for compatibility; the wm memory tier was removed)"),
                     "user_id": str_prop("User scope (defaults to MEMORY_USER_ID)"),
                     "max_chars": int_prop("Maximum characters in returned context"),
-                    "top_k": int_prop("Maximum number of retrieved items"),
+                    "top_k": int_prop("Maximum number of retrieved semantic items"),
                     "tiers": tiers_array_prop(),
                     "scopes": string_array_prop("Scopes to include"),
                     "memory_kinds": string_array_prop("Memory kinds to include"),
                     "path_prefixes": string_array_prop("Path prefixes to include"),
+                    "include_preferences": {"type": "boolean", "description": "Include the preferences lane in stable_prefix"},
+                    "include_semantic": {"type": "boolean", "description": "Include the semantic lane in dynamic_context"},
+                    "include_stm": {"type": "boolean", "description": "Include the STM conversation summary lane in dynamic_context"},
+                    "exclude_recent_turns": int_prop("For STM: keep only summaries covering turns at or before (latest turn - N) so the model's recent window does not duplicate them"),
+                    "as_of": timestamp_prop("Record-time point-in-time filter (recorded_at <= as_of); ISO-8601 string or epoch seconds"),
+                    "valid_at": timestamp_prop("Event/valid-time filter (occurred_* and valid_from/valid_until window); ISO-8601 string or epoch seconds"),
+                    "include_superseded": {"type": "boolean", "description": "Include superseded entries in results"},
                     "tenant_id": str_prop("Tenant ID"),
                     "workspace_id": str_prop("Workspace ID"),
                 }),
@@ -215,20 +222,36 @@ impl McpServer {
             ),
             tool_def(
                 "memory_write",
-                "Write a memory entry to a tier through the AMF gateway",
+                "Write a memory entry to one of the 3 canonical tiers. `preferences`: key->native JSON value (key/value or data {key, value, valid_from, valid_until}); `semantic`: text fact/constraint/decision/contract with optional category/tags/importance and a relationship {subject, relation, object}; `stm`: conversation summary chunk with summary/covers_from_turn/covers_to_turn.",
                 json!({
                     "tier": tier_prop(),
-                    "content": str_prop("Text content to store"),
+                    "content": str_prop("Text content to store (fallback when data is not supplied)"),
                     "scope": str_prop("Memory scope (e.g. project, user)"),
-                    "key": str_prop("Memory key"),
-                    "value": {},
+                    "key": str_prop("Preference key (preferences tier)"),
+                    "value": {"description": "Preference value as native JSON (string, number, boolean, object, or array)"},
+                    "data": {"description": "Canonical per-tier JSON payload (object or string; alias `json`): preferences {key,value,valid_from,valid_until}, semantic {text,category,tags,importance,relationship,occurred_at,valid_from,valid_until,supersedes}, stm {summary,content,covers_from_turn,covers_to_turn,round_id,key_points,occurred_at,occurred_from,occurred_to}. Nullable time fields inside take precedence over top-level fields."},
                     "metadata": {"type": "object"},
-                    "subject": str_prop("Relation triple subject"),
-                    "relation": str_prop("Relation triple predicate"),
-                    "obj": str_prop("Relation triple object"),
-                    "conversation_id": str_prop("Conversation scope"),
-                    "task_id": str_prop("Task scope"),
-                    "user_id": str_prop("User scope"),
+                    "category": str_prop("Semantic category: fact | decision | constraint | contract"),
+                    "tags": string_array_prop("Semantic tags"),
+                    "importance": {"type": "number", "description": "Semantic importance in [0, 1]"},
+                    "relationship": {"type": "object", "description": "Semantic relationship {subject, relation, object, ...}"},
+                    "occurred_at": timestamp_prop("Event time (ISO-8601 string or epoch seconds); semantic facts and stm summary end time"),
+                    "occurred_from": timestamp_prop("Event window start (stm chunks); ISO-8601 string or epoch seconds"),
+                    "occurred_to": timestamp_prop("Event window end (stm chunks); ISO-8601 string or epoch seconds"),
+                    "valid_from": timestamp_prop("Validity window start (preferences/semantic); ISO-8601 string or epoch seconds"),
+                    "valid_until": timestamp_prop("Validity window end (preferences/semantic); ISO-8601 string or epoch seconds"),
+                    "expires_at": timestamp_prop("Hard expiry time (ISO-8601 string or epoch seconds); expired entries are hidden from reads/searches"),
+                    "supersedes": string_array_prop("Entry ids this write supersedes"),
+                    "auto_supersede": {"type": "boolean", "description": "Automatically supersede prior single-valued semantic relationship entries (hosted_in, deployed_in, reports_to, belongs_to)"},
+                    "subject": str_prop("Legacy relation triple subject (semantic tier; folded into metadata.subject)"),
+                    "relation": str_prop("Legacy relation triple predicate (semantic tier; folded into metadata.relation)"),
+                    "obj": str_prop("Legacy relation triple object (semantic tier; folded into metadata.obj)"),
+                    "covers_from_turn": int_prop("STM chunk: first conversation turn covered"),
+                    "covers_to_turn": int_prop("STM chunk: last conversation turn covered"),
+                    "round_id": str_prop("STM chunk: round/conversation-round identifier"),
+                    "conversation_id": str_prop("Conversation scope (stm)"),
+                    "task_id": str_prop("Optional legacy metadata tag (accepted for compatibility; the wm memory tier was removed)"),
+                    "user_id": str_prop("User scope (private tier owner)"),
                     "tenant_id": str_prop("Tenant ID"),
                     "workspace_id": str_prop("Workspace ID"),
                 }),
@@ -236,7 +259,7 @@ impl McpServer {
             ),
             tool_def(
                 "memory_search",
-                "Search memories across tiers and scopes",
+                "Search memories across the 3 canonical tiers (preferences, semantic, stm) and scopes. Supports bitemporal `as_of`/`valid_at`/`include_superseded` filters and semantic relationship filters `entity`/`relation`.",
                 json!({
                     "query": str_prop("Search query"),
                     "top_k": int_prop("Maximum results"),
@@ -244,8 +267,13 @@ impl McpServer {
                     "scopes": string_array_prop("Scopes to search"),
                     "memory_kinds": string_array_prop("Memory kinds to search"),
                     "path_prefixes": string_array_prop("Path prefixes to search"),
+                    "as_of": timestamp_prop("Record-time point-in-time filter (recorded_at <= as_of); ISO-8601 string or epoch seconds"),
+                    "valid_at": timestamp_prop("Event/valid-time filter (occurred_* and valid_from/valid_until window); ISO-8601 string or epoch seconds"),
+                    "include_superseded": {"type": "boolean", "description": "Include superseded entries in hits"},
+                    "entity": str_prop("Filter semantic hits whose relationship subject or object equals this entity (ASCII case-insensitive)"),
+                    "relation": str_prop("Filter semantic hits whose relationship relation equals this predicate"),
                     "conversation_id": str_prop("Conversation filter"),
-                    "task_id": str_prop("Task filter"),
+                    "task_id": str_prop("Optional legacy metadata tag filter (accepted for compatibility; the wm memory tier was removed)"),
                     "user_id": str_prop("User filter"),
                     "tenant_id": str_prop("Tenant ID"),
                     "workspace_id": str_prop("Workspace ID"),
@@ -254,16 +282,20 @@ impl McpServer {
             ),
             tool_def(
                 "memory_read",
-                "Read entries from a specific memory tier",
+                "Read entries from one of the 3 canonical tiers: `preferences` (key->JSON map), `semantic` (text facts with optional bitemporal as_of/valid_at/include_superseded filters), or `stm` (conversation summary chunks with optional exclude_recent_turns non-overlap).",
                 json!({
                     "tier": tier_prop(),
                     "query": str_prop("Optional query"),
-                    "key": str_prop("Optional key"),
+                    "key": str_prop("Optional preference key"),
                     "scopes": string_array_prop("Scopes to read"),
                     "limit": int_prop("Item cap for the tier"),
                     "top_k": int_prop("Maximum results"),
-                    "conversation_id": str_prop("Conversation scope"),
-                    "task_id": str_prop("Task scope"),
+                    "exclude_recent_turns": int_prop("STM: keep only summaries covering turns at or before (latest turn - N)"),
+                    "as_of": timestamp_prop("Record-time point-in-time filter (recorded_at <= as_of); ISO-8601 string or epoch seconds"),
+                    "valid_at": timestamp_prop("Event/valid-time filter (occurred_* and valid_from/valid_until window); ISO-8601 string or epoch seconds"),
+                    "include_superseded": {"type": "boolean", "description": "Include superseded entries"},
+                    "conversation_id": str_prop("Conversation scope (stm)"),
+                    "task_id": str_prop("Optional legacy metadata tag (accepted for compatibility; the wm memory tier was removed)"),
                     "user_id": str_prop("User scope"),
                     "tenant_id": str_prop("Tenant ID"),
                     "workspace_id": str_prop("Workspace ID"),
@@ -407,13 +439,22 @@ impl McpServer {
         if name == "memory_write" && args.get("scope").map(|v| v.is_null()).unwrap_or(true) {
             args.insert("scope".into(), Value::String("project".into()));
         }
+        // `json` is the documented alias for `data` on writes; normalize to the canonical key.
+        if name == "memory_write" && !args.contains_key("data") {
+            if let Some(j) = args.remove("json") {
+                args.insert("data".into(), j);
+            }
+        }
         validate_args(name, &args)?;
+        // All validated arguments (including 3-tier canonical fields such as `data`, `entity`,
+        // `exclude_recent_turns`, `as_of`, `valid_at`, ...) are forwarded verbatim to the gateway.
+        let args_value = Value::Object(args);
 
         let url = format!("{}{}", self.gateway_url, route.path);
         let mut req = if route.method == Method::GET {
             self.client.request(Method::GET, url)
         } else {
-            self.client.post(url).json(&Value::Object(args))
+            self.client.post(url).json(&args_value)
         };
         req = self.credentials.apply(req);
 
@@ -640,6 +681,11 @@ fn int_prop(desc: &str) -> Value {
     json!({"type": "integer", "description": desc})
 }
 
+/// ISO-8601 string or epoch (seconds) integer accepted by `as_of`/`valid_at` and write timestamps.
+fn timestamp_prop(desc: &str) -> Value {
+    json!({"type": ["string", "integer"], "description": desc})
+}
+
 fn tier_prop() -> Value {
     json!({"type": "string", "enum": TIERS})
 }
@@ -707,6 +753,12 @@ fn validate_args(name: &str, args: &Map<String, Value>) -> Result<(), String> {
         "conversation_id",
         "task_id",
         "user_id",
+        "entity",
+        "relation",
+        "covers_from_turn",
+        "covers_to_turn",
+        "round_id",
+        "category",
     ] {
         if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
             let ok = match key {
@@ -714,11 +766,71 @@ fn validate_args(name: &str, args: &Map<String, Value>) -> Result<(), String> {
                     v.as_i64().map(|n| n >= 0).unwrap_or(false)
                 }
                 "start_line" => v.as_i64().map(|n| n >= 1).unwrap_or(false),
+                "exclude_recent_turns" => v.as_i64().map(|n| n >= 0).unwrap_or(false),
+                "covers_from_turn" | "covers_to_turn" => v.as_i64().is_some(),
                 _ => v.is_string(),
             };
             if !ok {
                 return Err(format!("invalid type for field `{key}`"));
             }
+        }
+    }
+    if let Some(v) = args.get("include_superseded").filter(|v| !v.is_null()) {
+        if !v.is_boolean() {
+            return Err("invalid type for field `include_superseded`".into());
+        }
+    }
+    if let Some(v) = args.get("auto_supersede").filter(|v| !v.is_null()) {
+        if !v.is_boolean() {
+            return Err("invalid type for field `auto_supersede`".into());
+        }
+    }
+    if let Some(v) = args.get("supersedes").filter(|v| !v.is_null()) {
+        let ok = v
+            .as_array()
+            .is_some_and(|arr| arr.iter().all(Value::is_string));
+        if !ok {
+            return Err("`supersedes` must be an array of entry id strings".into());
+        }
+    }
+    if let Some(v) = args.get("tags").filter(|v| !v.is_null()) {
+        let ok = v
+            .as_array()
+            .is_some_and(|arr| arr.iter().all(Value::is_string));
+        if !ok {
+            return Err("`tags` must be an array of strings".into());
+        }
+    }
+    if let Some(v) = args.get("importance").filter(|v| !v.is_null()) {
+        if !v.is_number() {
+            return Err("invalid type for field `importance`".into());
+        }
+    }
+    if let Some(v) = args.get("relationship").filter(|v| !v.is_null()) {
+        if !v.is_object() {
+            return Err("`relationship` must be an object".into());
+        }
+    }
+    for key in [
+        "occurred_at",
+        "occurred_from",
+        "occurred_to",
+        "valid_from",
+        "valid_until",
+        "expires_at",
+        "as_of",
+        "valid_at",
+    ] {
+        if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
+            let ok = v.is_string() || v.is_i64() || v.is_u64();
+            if !ok {
+                return Err(format!("invalid type for field `{key}`"));
+            }
+        }
+    }
+    if let Some(v) = args.get("data").filter(|v| !v.is_null()) {
+        if !(v.is_object() || v.is_string()) {
+            return Err("`data` must be an object or string".into());
         }
     }
     if name == "memory_write"

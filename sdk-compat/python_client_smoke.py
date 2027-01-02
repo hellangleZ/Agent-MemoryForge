@@ -70,6 +70,19 @@ def make_jwt(sub: str, tenant_id: str, workspace_id: str | None = None, role: st
     return f"{header}.{payload}.{sig}"
 
 
+def _status_of(fn: Callable[[], Any]) -> int:
+    """Return the HTTP status code produced by a MemoryClient call (200 on success)
+    or the error status code (e.g. 422 / MemoryServiceError.status_code) on rejection."""
+    try:
+        fn()
+        return 200
+    except Exception as exc:
+        code = getattr(exc, "status_code", None)
+        if code is None:
+            code = getattr(getattr(exc, "response", None), "status_code", None)
+        return int(code or 0)
+
+
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -311,18 +324,114 @@ def main() -> int:
                 lambda r: any(
                     "Saturn checkpoint" in json.dumps(x, ensure_ascii=False)
                     for x in (r.get("data") or [])
+                )
+                and all(
+                    isinstance(x, dict)
+                    and {
+                        "summary", "content", "covers_from_turn", "covers_to_turn",
+                        "round_id", "conversation_id", "key_points", "occurred_at",
+                        "occurred_from", "occurred_to", "recorded_at", "created_at",
+                        "expires_at", "relationship", "entry_id",
+                    }
+                    <= set(x.keys())
+                    for x in (r.get("data") or [])
                 ),
             )
+            def _raw_stm_exclude_recent():
+                # Python MemoryClient.memory_read has no exclude_recent_turns kwarg; exercise the
+                # server-side 3-tier parameter directly via HTTP with Alice's service-key actor headers.
+                url = f"{server.base_url.rstrip('/')}/v1/memory/read"
+                payload = {
+                    "tenant_id": "tenant_smoke",
+                    "workspace_id": "ws_smoke",
+                    "tier": "stm",
+                    "conversation_id": conv_id,
+                    "user_id": "alice",
+                    "actor_user_id": "alice",
+                    "actor_role": "user",
+                    "exclude_recent_turns": 1,
+                }
+                resp = requests.post(
+                    url,
+                    json=payload,
+                    headers={"x-agent-memory-service-key": SERVICE_KEY, "x-workspace-id": "ws_smoke"},
+                    timeout=10,
+                )
+                if resp.status_code != 200:
+                    raise MemoryServiceError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                return resp.json()
 
             check(
-                "store_wm",
-                lambda: alice.store_wm("alice", wm_task, {"step": 1, "status": "running"}, ttl_s=300),
-                lambda r: r.get("status") == "success",
+                "stm_exclude_recent_turns_read",
+                _raw_stm_exclude_recent,
+                lambda r: r.get("status") == "success" and isinstance(r.get("data"), list),
+            )
+
+            # The removed `wm` tier: SDK helpers now fail with HTTP 422 (no wm memory tier).
+            check(
+                "store_wm_rejected_422",
+                lambda: _status_of(
+                    lambda: alice.store_wm("alice", wm_task, {"step": 1, "status": "running"}, ttl_s=300)
+                ),
+                lambda code: code == 422,
             )
             check(
-                "retrieve_wm",
-                lambda: alice.retrieve_wm("alice", wm_task),
-                lambda r: isinstance(r.get("data"), dict) and r["data"].get("step") == 1,
+                "retrieve_wm_rejected_422",
+                lambda: _status_of(lambda: alice.retrieve_wm("alice", wm_task)),
+                lambda code: code == 422,
+            )
+
+            # 3-tier canonical semantic `data` input via generic memory_write.
+            def _write_canonical_semantic() -> Any:
+                return alice.memory_write(
+                    tier="semantic",
+                    scope="project",
+                    target="daily",
+                    content="Canonical JSON semantic fact: release train every Thursday",
+                    metadata={"source": "sdk_smoke", "tags": ["release"], "importance": 0.85},
+                )
+
+            check(
+                "canonical_semantic_write",
+                _write_canonical_semantic,
+                lambda r: isinstance(r, dict) and r.get("status") == "success",
+            )
+            canonical_hits = (
+                (check(
+                    "canonical_semantic_search",
+                    lambda: alice.memory_search(query="release train every Thursday", top_k=5, tiers=["semantic"]),
+                    lambda r: len(r.get("data", {}).get("hits", [])) >= 1,
+                ) or {}).get("data", {}).get("hits", [])
+            )
+            if canonical_hits:
+                hit_data = canonical_hits[0].get("data") or {}
+                check(
+                    "canonical_semantic_data_keys",
+                    lambda: hit_data,
+                    lambda d: isinstance(d, dict)
+                    and {
+                        "text", "category", "tags", "importance", "source", "user_id",
+                        "occurred_at", "valid_from", "valid_until", "recorded_at",
+                        "created_at", "expires_at", "supersedes", "relationship", "entry_id",
+                    }
+                    <= set(d.keys()),
+                )
+            check(
+                "removed_graph_tier_rejected_422",
+                lambda: _status_of(
+                    lambda: alice.memory_write(
+                        tier="graph",
+                        scope="project",
+                        content="service_graph_node uses db",
+                        metadata={"subject": "service_graph_node", "relation": "uses", "obj": "db"},
+                    )
+                ),
+                lambda code: code == 422,
+            )
+            check(
+                "removed_graph_search_rejected_422",
+                lambda: _status_of(lambda: alice.memory_search(query="service_graph_node", top_k=5, tiers=["graph"])),
+                lambda code: code == 422,
             )
 
             check(
@@ -395,7 +504,11 @@ def main() -> int:
             check(
                 "stats",
                 lambda: admin.stats(),
-                lambda r: isinstance(r.get("data"), dict),
+                lambda r: isinstance(r.get("data"), dict)
+                and {"preferences", "semantic", "stm", "ltm", "entries", "file_first"}
+                <= set(r["data"].keys())
+                and "wm" not in r["data"]
+                and "knowledge_graph" not in r["data"],
             )
             check(
                 "build_context",

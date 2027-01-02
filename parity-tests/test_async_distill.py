@@ -347,9 +347,34 @@ def test_worker_processes_mock_llm_job_writes_tiers_acks_and_records_result(
     sem_hits = sem.get("data", {}).get("hits", sem.get("hits", [])) if isinstance(sem, dict) else []
     assert sem_hits, f"semantic fact not searchable: {sem}"
 
-    graph = _read("graph", query="project_alpha")
-    g_hits = graph.get("hits", []) if isinstance(graph, dict) else []
-    assert g_hits, f"graph relation not readable: {graph}"
+    # Removed `graph`/`wm` tiers are rejected with 422; `written` has only 3 canonical tier keys
+    # even though the mock LLM output below still includes a legacy `kg_relations` list.
+    for tier in ("graph", "wm"):
+        r_removed = server.client(service_key=server.service_key).post(
+            "/v1/memory/read",
+            json_body={
+                "tenant_id": "t_distill",
+                "workspace_id": "ws_distill",
+                "tier": tier,
+                "user_id": "u_distill",
+                "actor_user_id": "u_distill",
+                "actor_role": "admin",
+            },
+        )
+        assert r_removed.status == 422, (tier, r_removed.status, r_removed.text)
+    result_payload = result_doc.get("result", result_doc) if isinstance(result_doc, dict) else {}
+    if isinstance(result_payload, dict) and isinstance(result_payload.get("store_summary"), dict):
+        result_payload = result_payload["store_summary"]
+    written = result_payload.get("written") or {}
+    candidate_counts = result_payload.get("candidate_counts") or {}
+    assert written, f"distill result missing written counts: {result_doc}"
+    assert set(written.keys()) == {"stm", "semantic", "preferences"}, written
+    assert "graph" not in written and "wm" not in written, written
+    if candidate_counts:
+        assert set(candidate_counts.keys()) <= {"stm", "semantic", "preferences"}, candidate_counts
+    assert written.get("stm", 0) >= 1 and written.get("semantic", 0) >= 1 and written.get("preferences", 0) >= 1, written
+    # Semantic hit carries the canonical relationship-shaped data schema (no `kg_relation` tier).
+    assert all(h.get("tier") == "semantic" for h in sem_hits), sem_hits
 
 
 @skip_no_worker
@@ -496,12 +521,15 @@ def test_worker_safety_and_grounding_filters(server, fake_redis, mock_llm, tmp_p
                 "actor_user_id": "u_filter",
                 "actor_role": "admin",
             },
-        ).json()
+        )
+        # Removed graph tier: always rejected (proves the distiller has no graph read/write lane).
+        assert graph_r.status == 422, f"graph tier must be removed: {graph_r.status} {graph_r.text}"
+        # Also search the semantic tier for relation-style content: kg_relations from the LLM must
+        # never leak into durable semantic facts (no graph tier exists to hold them).
         return {
             "stm": stm_r.get("data") or [],
             "preferences": pref_r.get("data") or {},
             "semantic": sem_r.get("data", {}).get("hits", []),
-            "graph": graph_r.get("data", {}).get("hits", []),
         }
 
     # Case A: response-style preference must NOT leak to workspace semantic/graph
@@ -518,7 +546,7 @@ def test_worker_safety_and_grounding_filters(server, fake_redis, mock_llm, tmp_p
         },
     )
     assert not res_a["semantic"], f"response-style preference leaked to semantic: {res_a['semantic']}"
-    assert not res_a["graph"], f"response-style preference leaked to graph: {res_a['graph']}"
+    assert all("prefers_response_style" not in json.dumps(h, ensure_ascii=False) for h in res_a["semantic"]), res_a["semantic"]
     assert res_a["preferences"].get("answer_style") == "中文短句", (
         f"grounded normalized preference key missing: {res_a['preferences']}"
     )
@@ -539,7 +567,130 @@ def test_worker_safety_and_grounding_filters(server, fake_redis, mock_llm, tmp_p
         },
     )
     assert not res_b["semantic"], f"synthetic/ungrounded facts persisted: {res_b['semantic']}"
-    assert not res_b["graph"], f"synthetic/ungrounded graph persisted: {res_b['graph']}"
+    assert all("is_working_on" not in json.dumps(h, ensure_ascii=False) for h in res_b["semantic"]), res_b["semantic"]
+
+
+@skip_no_worker
+def test_worker_ignores_extra_graph_and_wm_keys_from_mock_llm(server, fake_redis, mock_llm, tmp_path) -> None:
+    """Even when the mock LLM emits stray `kg_relations` and `wm` lists, the Rust distiller MUST
+    never write any `tier="graph"` or `tier="wm"` entries and `written` has only
+    stm/semantic/preferences keys."""
+    env = _queue_env(
+        fake_redis,
+        MEMORY_SERVICE_URL=server.base_url,
+        MEMORY_SERVICE_API_KEY=server.service_key,
+        AGENT_MEMORY_SERVICE_API_KEY=server.service_key,
+        MEMORY_DISTILL_STORE_PREFERENCES="1",
+        MEMORY_DISTILL_PREFERENCE_REQUIRE_CONFIRMATION="0",
+        MEMORY_DISTILL_SEMANTIC_MIN_IMPORTANCE="0.6",
+        MEMORY_DISTILL_REQUIRE_USER_GROUNDING="0",
+    )
+    env.update(mock_llm.env_for_distill())
+
+    user_text = "Please remember this: project_beta uses ledger_service and my language is fr"
+    raw = json.dumps(
+        {
+            "stm_summary": {
+                "user_request": "remember project_beta stack",
+                "final_answer": "User asked to remember project_beta uses ledger_service.",
+            },
+            "semantic_facts": [
+                {"text": "project_beta uses ledger_service", "importance": 0.9, "tags": ["architecture"]}
+            ],
+            "preferences": [{"key": "lang_extra", "value": "fr", "confidence": 0.95}],
+            # Deliberately stale/extraneous fields a legacy LLM might still emit:
+            "kg_relations": [
+                {"subject": "project_beta", "relation": "uses", "obj": "ledger_service", "confidence": 0.99}
+            ],
+            "wm": [
+                {"task_id": "legacy_task", "state": {"step": 2}, "content": "should never be written"}
+            ],
+        },
+        ensure_ascii=False,
+    )
+    mock_llm.distill_response = raw
+    mock_llm.default_answer = raw
+    job = make_distill_job(
+        tenant_id="t_extra",
+        workspace_id="ws_extra",
+        user_id="u_extra",
+        conversation_id="conv_extra_keys",
+        round_id=1,
+        messages=[{"role": "user", "content": user_text}, {"role": "assistant", "content": "ok"}],
+        last_user=user_text,
+        assistant_answer="ok",
+    )
+    push_distill_job(fake_redis, DEFAULT_QUEUE, job)
+
+    res = run_distill_worker(
+        binary=WORKER_BIN,
+        once=True,
+        memory_service_url=server.base_url,
+        env=env,
+        cwd=tmp_path,
+        timeout=40.0,
+    )
+    assert res.returncode == 0, f"worker failed: {res.stderr[-1500:]}"
+
+    result_doc = fake_redis.get_json_key(f"{DEFAULT_RESULT_PREFIX}{job['job_id']}")
+    assert result_doc and result_doc.get("ok") is True, result_doc
+    payload = result_doc.get("result") or result_doc
+    if isinstance(payload, dict) and isinstance(payload.get("store_summary"), dict):
+        payload = payload["store_summary"]
+    written = payload.get("written") or {}
+    candidate_counts = payload.get("candidate_counts") or {}
+    assert set(written.keys()) == {"stm", "semantic", "preferences"}, written
+    assert set(candidate_counts.keys()) == {"stm", "semantic", "preferences"}, candidate_counts
+    assert written.get("stm", 0) >= 1 and written.get("semantic", 0) >= 1, {"written": written, "skipped": payload.get("skipped"), "candidates": candidate_counts}
+
+    sc = server.client(service_key=server.service_key)
+    scope = {"tenant_id": "t_extra", "workspace_id": "ws_extra"}
+    actor = {"actor_user_id": "u_extra", "actor_role": "user"}
+
+    # No graph/wm entries exist: explicit tiers are rejected with 422.
+    for tier in ("graph", "wm"):
+        r_bad = sc.post(
+            "/v1/memory/search",
+            json_body={**scope, "query": "project_beta", "tiers": [tier], "top_k": 10, **actor},
+        )
+        assert r_bad.status == 422, (tier, r_bad.status, r_bad.text)
+        r_bad_read = sc.post(
+            "/v1/memory/read",
+            json_body={**scope, "tier": tier, "user_id": "u_extra", **actor},
+        )
+        assert r_bad_read.status == 422, (tier, r_bad_read.status, r_bad_read.text)
+
+    # Default (no tiers) semantic search never returns any graph/wm/kg_relation hit and the
+    # stray kg_relations triple did not create a semantic fact with a kg memory_kind.
+    r_sem = sc.post(
+        "/v1/memory/search",
+        json_body={**scope, "query": "project_beta", "top_k": 20, **actor},
+    )
+    assert r_sem.status == 200, r_sem.text
+    hits = (r_sem.json().get("data") or {}).get("hits") or []
+    assert all(h.get("tier") in {"preferences", "semantic", "stm"} for h in hits), hits
+    assert all(h.get("memory_kind") != "kg_relation" for h in hits), hits
+    # No lease/task-state content from the stray `wm` list was persisted anywhere.
+    r_wm_leak = sc.post(
+        "/v1/memory/search",
+        json_body={**scope, "query": "should never be written legacy_task", "top_k": 10, **actor},
+    )
+    leak_hits = (r_wm_leak.json().get("data") or {}).get("hits") or []
+    assert not [h for h in leak_hits if "legacy_task" in json.dumps(h, ensure_ascii=False)], leak_hits
+
+    # Canonical STM/preferences still persisted from the same response.
+    r_stm = sc.post(
+        "/v1/memory/read",
+        json_body={**scope, "tier": "stm", "conversation_id": "conv_extra_keys", "user_id": "u_extra", **actor},
+    )
+    assert r_stm.status == 200 and isinstance(r_stm.json().get("data"), list) and r_stm.json()["data"], r_stm.text
+    for item in r_stm.json()["data"]:
+        assert "user_id" not in item and "summary" in item and "content" in item, item
+    r_pref = sc.post(
+        "/v1/memory/read",
+        json_body={**scope, "tier": "preferences", "key": "lang_extra", "user_id": "u_extra", **actor},
+    )
+    assert r_pref.status == 200 and r_pref.json().get("data") == "fr", r_pref.text
 
 
 @skip_no_worker
@@ -965,13 +1116,20 @@ def test_rust_worker_writes_all_four_tiers_to_original_python_memory_service(tmp
                 "conversation_id": "conv_xdist_1", "user_id": "alice", **scope_actor,
             })
             assert sc == 200 and isinstance(stm.get("data"), list) and stm["data"], (sc, stm)
-            for tier in ("semantic", "graph"):
-                sc, sr = _post("/v1/memory/search", {
+            # semantic IS persisted; graph must NEVER be written even to legacy Python services (worker ignores kg_relations).
+            sc, sr = _post("/v1/memory/search", {
+                "tenant_id": "t_xdist", "workspace_id": "ws_xdist", "query": "project_alpha",
+                "tiers": ["semantic"], "top_k": 10, **scope_actor,
+            })
+            sem_hits = (sr.get("data") or {}).get("hits") if isinstance(sr, dict) else None
+            assert sc == 200 and sem_hits, f"semantic missing on Python memory: {sc} {sr}"
+            for removed_tier in ("graph", "wm"):
+                sc, sr_g = _post("/v1/memory/search", {
                     "tenant_id": "t_xdist", "workspace_id": "ws_xdist", "query": "project_alpha",
-                    "tiers": [tier], "top_k": 10, **scope_actor,
+                    "tiers": [removed_tier], "top_k": 10, **scope_actor,
                 })
-                hits = (sr.get("data") or {}).get("hits") if isinstance(sr, dict) else None
-                assert sc == 200 and hits, f"{tier} missing on Python memory: {sc} {sr}"
+                g_hits = (sr_g.get("data") or {}).get("hits") if isinstance(sr_g, dict) else None
+                assert sc == 200 and not g_hits, f"worker must NOT write {removed_tier} to memory: {g_hits}"
         finally:
             fr.stop()
             llm.stop()

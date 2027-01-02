@@ -262,17 +262,134 @@ pub struct SearchFilters<'a> {
     pub viewer_user_id: Option<Option<&'a str>>,
 }
 
-pub const PRIVATE_TIERS: [&str; 3] = ["stm", "wm", "preferences"];
+pub const PRIVATE_TIERS: [&str; 2] = ["stm", "preferences"];
+pub const CANONICAL_TIERS: [&str; 3] = ["preferences", "semantic", "stm"];
+
+/// True only for the 3 supported memory tiers (`preferences`, `semantic`, `stm`).
+pub fn is_canonical_tier(tier: &str) -> bool {
+    CANONICAL_TIERS.contains(&tier.trim().to_ascii_lowercase().as_str())
+}
+
+/// Deterministic canonical storage target per supported memory tier.
+pub fn canonical_target_for_tier(tier: &str) -> Option<&'static str> {
+    match tier.trim().to_ascii_lowercase().as_str() {
+        "preferences" => Some("preferences"),
+        "semantic" => Some("daily"),
+        "stm" => Some("stm"),
+        _ => None,
+    }
+}
+
+/// True when an entry's TTL has elapsed (`expires_at_s` epoch seconds or `expires_at` ISO string).
+pub fn entry_ttl_expired(metadata: &Map<String, Value>) -> bool {
+    entry_ttl_expired_at(metadata, chrono::Utc::now().timestamp())
+}
+
+/// Timestamp-parameterized variant of `entry_ttl_expired` (seconds since UNIX epoch).
+pub fn entry_ttl_expired_at(metadata: &Map<String, Value>, now_epoch_s: i64) -> bool {
+    if let Some(raw) = metadata.get("expires_at_s").filter(|v| !v.is_null()) {
+        let exp = match raw {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) => s.trim().parse::<f64>().ok(),
+            _ => None,
+        };
+        if let Some(exp) = exp {
+            return (now_epoch_s as f64) >= exp;
+        }
+    }
+    if let Some(raw) = metadata.get("expires_at").filter(|v| !v.is_null()) {
+        if let Some(s) = raw.as_str() {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s.trim()) {
+                return now_epoch_s >= dt.timestamp();
+            }
+        }
+    }
+    false
+}
+
+/// True when entry `metadata` is superseded and `include_superseded` is not set.
+pub fn entry_is_superseded(metadata: &Map<String, Value>) -> bool {
+    metadata
+        .get("superseded_by")
+        .map(|v| match v {
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Bool(b) => *b,
+            _ => true,
+        })
+        .unwrap_or(false)
+}
+
+/// Parse a time value (RFC3339/ISO8601 string with `Z` or offset, or positive epoch seconds)
+/// into `(utc_z_string, epoch_seconds)`.
+pub fn parse_timestamp_value(v: &Value) -> Option<(String, i64)> {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            let dt = chrono::DateTime::parse_from_rfc3339(t).ok()?;
+            if dt.timestamp() <= 0 {
+                return None;
+            }
+            Some((
+                dt.with_timezone(&chrono::Utc)
+                    .format("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string(),
+                dt.timestamp(),
+            ))
+        }
+        Value::Number(n) => {
+            if n.as_u64().is_some() {
+                let secs = n.as_u64()?;
+                if secs == 0 || secs > 253_402_300_799 {
+                    return None;
+                }
+                let dt = chrono::DateTime::from_timestamp(secs as i64, 0)?;
+                Some((dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(), secs as i64))
+            } else {
+                let f = n.as_f64()?;
+                if !f.is_finite() || f <= 0.0 || f > 253_402_300_799.0 {
+                    return None;
+                }
+                let secs = f.floor() as i64;
+                let dt = chrono::DateTime::from_timestamp(secs, 0)?;
+                Some((dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(), secs))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Normalize any accepted timestamp to strict `YYYY-MM-DDTHH:MM:SSZ`, returning `Err` on bad input.
+pub fn normalize_timestamp_z(v: &Value, field: &str) -> Result<(String, i64), String> {
+    parse_timestamp_value(v).ok_or_else(|| {
+        format!("Invalid timestamp field '{field}'; expected ISO 8601 or unix epoch seconds")
+    })
+}
+
+/// Format epoch seconds as strict `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn epoch_to_z(secs: i64) -> String {
+    chrono::DateTime::from_timestamp(secs, 0)
+        .unwrap_or_else(chrono::Utc::now)
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+}
 
 pub fn tier_visible(
     tier: &str,
     metadata: &Map<String, Value>,
     viewer: Option<Option<&str>>,
 ) -> bool {
+    let tier_lc = tier.trim().to_ascii_lowercase();
+    if !is_canonical_tier(&tier_lc) {
+        return false;
+    }
     let Some(viewer) = viewer else {
         return true;
     };
-    if !PRIVATE_TIERS.contains(&tier) {
+    if !PRIVATE_TIERS.contains(&tier_lc.as_str()) {
         return true;
     }
     let Some(owner) = viewer else {
@@ -600,16 +717,23 @@ impl WorkspaceIndex {
                 continue;
             };
             for entry in iter_entries(&text) {
+                let raw_tier = entry
+                    .metadata
+                    .get("tier")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !raw_tier.is_empty() && !is_canonical_tier(raw_tier) {
+                    continue;
+                }
+                if rel.starts_with("wm/") || rel.starts_with("graph/") {
+                    continue;
+                }
                 let content = entry.content;
                 if content.is_empty() {
                     continue;
                 }
                 let meta = entry.metadata;
-                let key = meta
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("{rel}:{}", entry.start_line));
+                let key = format!("{rel}:{}", entry.start_line);
                 let vector = vectors_by_key.get(&key).cloned().or_else(|| {
                     vectors_by_path_line
                         .get(&(rel.clone(), entry.start_line))
@@ -981,6 +1105,12 @@ fn cosine_norm(a: &[f32], b: &[f32]) -> f32 {
 
 fn doc_matches(doc: &StoredDoc, filters: &SearchFilters<'_>) -> bool {
     let tier = doc.input.tier.as_deref().unwrap_or("");
+    if !is_canonical_tier(tier) {
+        return false;
+    }
+    if doc.input.path.starts_with("wm/") || doc.input.path.starts_with("graph/") {
+        return false;
+    }
     if let Some(allowed) = filters.tiers {
         if !tier.is_empty() && !allowed.iter().any(|t| t == tier) {
             return false;
@@ -1201,7 +1331,7 @@ mod tests {
             serde_json::from_value(json!({"user_id": "bob"})).unwrap();
 
         // Case 1: privileged viewer (`None`) sees all tiers including private.
-        for tier in ["preferences", "stm", "wm", "semantic", "graph"] {
+        for tier in ["preferences", "stm", "semantic"] {
             assert!(tier_visible(tier, &owner_meta, None));
             assert!(tier_visible(tier, &missing_meta, None));
             assert!(tier_visible(tier, &null_meta, None));
@@ -1211,24 +1341,30 @@ mod tests {
         let alice_viewer = Some(Some("alice"));
         assert!(tier_visible("preferences", &owner_meta, alice_viewer));
         assert!(tier_visible("stm", &owner_meta, alice_viewer));
-        assert!(tier_visible("wm", &owner_meta, alice_viewer));
         assert!(tier_visible("semantic", &owner_meta, alice_viewer));
         assert!(!tier_visible("preferences", &bob_meta, alice_viewer));
         assert!(!tier_visible("stm", &missing_meta, alice_viewer));
-        assert!(!tier_visible("wm", &null_meta, alice_viewer));
         assert!(!tier_visible("preferences", &empty_meta, alice_viewer));
 
         // Case 3: anonymous non-privileged `Some(None)` sees non-private only.
         // Private entries with missing/empty/null user_id must NEVER leak to anonymous viewers.
-        for private in ["preferences", "stm", "wm"] {
+        for private in ["preferences", "stm"] {
             assert!(!tier_visible(private, &owner_meta, Some(None)));
             assert!(!tier_visible(private, &missing_meta, Some(None)));
             assert!(!tier_visible(private, &null_meta, Some(None)));
             assert!(!tier_visible(private, &empty_meta, Some(None)));
         }
-        for shared in ["semantic", "graph", "unknown"] {
-            assert!(tier_visible(shared, &owner_meta, Some(None)));
-            assert!(tier_visible(shared, &missing_meta, Some(None)));
+        for (meta, expected) in [
+            (&owner_meta, true),
+            (&missing_meta, true),
+            (&null_meta, true),
+        ] {
+            assert_eq!(tier_visible("semantic", meta, Some(None)), expected);
+        }
+        for removed in ["wm", "graph", "unknown", ""] {
+            assert!(!tier_visible(removed, &owner_meta, Some(None)));
+            assert!(!tier_visible(removed, &missing_meta, Some(None)));
+            assert!(!tier_visible(removed, &null_meta, Some(None)));
         }
 
         // Case 2b: empty-string inner owner (`Some(Some(""))`) also hides private.

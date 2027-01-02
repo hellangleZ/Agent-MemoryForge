@@ -15,11 +15,10 @@ use crate::tools::{tool_policy_allows, ToolDefinition};
 use crate::util::env_bool;
 use std::time::{Duration, Instant};
 
-pub const CORE_MEMORY_TOOL_NAMES: [&str; 4] = [
+pub const CORE_MEMORY_TOOL_NAMES: [&str; 3] = [
     "retrieve_stm_summaries",
     "retrieve_ltm_preferences",
     "search_semantic_memories",
-    "search_graph_memories",
 ];
 
 pub const WORKING_MEMORY_TOOL_NAME: &str = "manage_working_memory";
@@ -116,19 +115,6 @@ pub fn core_memory_tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "search_semantic_memories".into(),
             description: "Search durable semantic facts only when the user explicitly asks about remembered facts, decisions, requirements, or project knowledge. Do not call for greetings or general chat.".into(),
-            input_schema: serde_json::from_value(json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string"},
-                    "top_k": {"type": "integer", "default": 5}
-                },
-                "required": ["query"]
-            })).unwrap(),
-            namespace: "memory".into(),
-        },
-        ToolDefinition {
-            name: "search_graph_memories".into(),
-            description: "Search knowledge graph relations only when the user explicitly asks about remembered entity relationships or graph facts. Do not call for greetings or general chat.".into(),
             input_schema: serde_json::from_value(json!({
                 "type": "object",
                 "properties": {
@@ -766,6 +752,7 @@ pub async fn execute_core_memory_tool(
                     scopes: None,
                     actor_user_id: Some(actor_user_id.into()),
                     actor_role: Some(actor_role.into()),
+                    ..Default::default()
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e.detail))?;
@@ -797,6 +784,7 @@ pub async fn execute_core_memory_tool(
                     scopes: None,
                     actor_user_id: Some(actor_user_id.into()),
                     actor_role: Some(actor_role.into()),
+                    ..Default::default()
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e.detail))?;
@@ -808,30 +796,26 @@ pub async fn execute_core_memory_tool(
                 Ok(json!({"status": "success", "data": res}))
             }
         }
-        "search_semantic_memories" | "search_graph_memories" => {
+        "search_semantic_memories" => {
             let query = args.get("query").and_then(Value::as_str).unwrap_or("");
             let top_k = args
                 .get("top_k")
                 .and_then(Value::as_i64)
                 .unwrap_or(5)
                 .clamp(1, 100);
-            let tier = if name == "search_graph_memories" {
-                "graph"
-            } else {
-                "semantic"
-            };
             let res = backend
                 .search(SearchRequest {
                     tenant_id: tenant_id.into(),
                     workspace_id: workspace_id.into(),
                     query: query.into(),
                     top_k,
-                    tiers: Some(vec![tier.into()]),
+                    tiers: Some(vec!["semantic".into()]),
                     scopes: Some(vec!["project".into()]),
                     memory_kinds: None,
                     path_prefixes: None,
                     actor_user_id: Some(actor_user_id.into()),
                     actor_role: Some(actor_role.into()),
+                    ..Default::default()
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e.detail))?;
@@ -879,22 +863,34 @@ pub async fn execute_core_memory_tool(
                     ttl_s: None,
                     actor_user_id: Some(actor_user_id.into()),
                     actor_role: Some(actor_role.into()),
+                    ..Default::default()
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e.detail))?;
             Ok(json!({"status": "success", "data": res}))
         }
-        WORKING_MEMORY_TOOL_NAME => Ok(crate::wm::manage_working_memory(
-            backend,
-            tenant_id,
-            workspace_id,
-            actor_user_id,
-            actor_user_id,
-            actor_role,
-            conversation_id,
-            args,
-        )
-        .await),
+        // Step-mode state is conversation metadata (session state); this tool
+        // never touches the memory tiers. Returns a clear error when invoked
+        // without the session step-state callback wired in by `turn_loop`.
+        WORKING_MEMORY_TOOL_NAME => Ok(json!({
+            "status": "error",
+            "message": "manage_working_memory requires conversation session state and is not available through memory tool execution",
+        })),
+        "search_graph_memories" => Ok(json!({
+            "status": "error",
+            "message": "Unsupported tier: graph",
+        })),
         _ => Err(anyhow::anyhow!("Unknown memory tool: {name}")),
     }
+}
+
+/// Execute the `manage_working_memory` step-mode state machine against the
+/// conversation-scoped state object (session metadata, never a memory tier).
+pub fn execute_working_memory_tool(
+    conversation_id: &str,
+    user_id: &str,
+    current_state: Option<&Value>,
+    args: &Value,
+) -> crate::wm::WmTransition {
+    crate::wm::apply_wm_action(conversation_id, user_id, current_state, args)
 }

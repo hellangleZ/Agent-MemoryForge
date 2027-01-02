@@ -135,6 +135,7 @@ name = "amf-distill"
 version = "0.1.0"
 dependencies = [
  "amf-contract",
+ "amf-memory-core",
  "anyhow",
  "async-trait",
  "chrono",
@@ -158,6 +159,8 @@ dependencies = [
 name = "amf-index"
 version = "0.1.0"
 dependencies = [
+ "amf-contract",
+ "chrono",
  "once_cell",
  "parking_lot",
  "regex",

@@ -37,8 +37,10 @@ impl ContextAssemblyHook for DefaultContextAssembler {
         req: &ChatRequest,
         _extra: &Map<String, serde_json::Value>,
     ) -> anyhow::Result<ContextData> {
-        // Delegate full multi-lane assembly (WM, prefs, STM, semantic fallback queries, graph)
-        // to the Python-compatible context_builder.
+        // Three-tier assembly only (`preferences`, `semantic`, `stm`): there is
+        // no `wm` or `graph` memory tier, and step-mode state lives in
+        // conversation metadata. Cache-friendly order: `[persona, rules,
+        // stable preferences] + [volatile semantic facts]`.
         let actor_role = _extra
             .get("actor_role")
             .and_then(|v| v.as_str())
@@ -58,15 +60,29 @@ impl ContextAssemblyHook for DefaultContextAssembler {
         };
         let cfg = serde_json::json!({});
         let history_before_last: Vec<serde_json::Value> = Vec::new();
-        let mut messages = crate::context_builder::build_enhanced_context(
+        // The hook has no conversation history: always the `initial` recall
+        // phase (preferences + query-ranked semantic, no STM read).
+        let plan = crate::context_planner::ChatContextPlan {
+            include_wm: false,
+            include_preferences: scope.effective_include_preferences(&cfg),
+            preference_keys: Vec::new(),
+            stm_last_k: scope.stm_max_summaries,
+            semantic_top_k: scope.semantic_top_k,
+            notes: String::new(),
+        };
+        let assembled = crate::context_builder::build_enhanced_context_cache_friendly(
             backend.as_ref(),
             &scope,
             last_user,
             &history_before_last,
             req.system_prompt.as_deref().unwrap_or(""),
             &cfg,
+            &plan,
+            crate::context_builder::TurnMemoryPhase::Initial,
+            0,
         )
         .await;
+        let mut messages = assembled.messages;
         messages.push(serde_json::json!({"role": "user", "content": last_user}));
         let content = messages
             .iter()
@@ -82,10 +98,12 @@ impl ContextAssemblyHook for DefaultContextAssembler {
             messages,
             content,
             backend_calls: 0,
-            prefix_stable: false,
+            prefix_stable: true,
             prompt_chars: 0,
             degraded: false,
             state: "ok".into(),
+            stable_prefix: assembled.stable_prefix,
+            dynamic_context: assembled.dynamic_context,
         })
     }
 }
