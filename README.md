@@ -1,5 +1,7 @@
 # Agent-MemoryForge
 
+[中文产品与企业接入指南](README.zh-CN.md) · [BY_RAG on GitHub](https://github.com/hellangleZ/BY_RAG_V2) · [Document retrieval and ontology](https://github.com/hellangleZ/BY_RAG_V2/blob/main/docs/FACT_SCHEMA.zh-CN.md)
+
 **Agent-MemoryForge helps agents carry decisions and personal preferences across conversations.** It resolves whose memory applies, which version is effective and what the caller actually received. The console lets you connect an agent, inspect a call, correct its source and retry the question.
 
 Start standalone with the Rust `simple` profile. Select `byrag` to use `byrag-mem` with optional vector retrieval and reranking. Either profile can independently enable document evidence or publish explicitly approved relationships against a BY_RAG tenant ontology. Memory retrieval never traverses a graph. A graph match can help locate a document passage.
@@ -212,149 +214,41 @@ Production customers can use their own agent runtime instead.
 ## Product Architecture
 
 ```mermaid
-flowchart LR
-    subgraph Customer["Customer Agent Stack"]
-        LC["LangChain / LangGraph"]
-        OA["OpenAI Agents SDK"]
-        Custom["Custom Agent Loop"]
-        Tools["Customer Business Tools"]
-        LLM["Customer LLM"]
-    end
-
-    subgraph Forge["Agent-MemoryForge"]
-        SDK["Python SDK"]
-        GW["Product Gateway"]
-        Portal["Admin Portal"]
-        Runtime["Reference Runtime"]
-        Worker["Async Distill Worker"]
-        MS["Memory Service"]
-    end
-
-    subgraph Stores["Storage and Indexes"]
-        MD["Markdown Truth"]
-        FTS["SQLite FTS"]
-        PG["Postgres + pgvector"]
-        Neo["Neo4j"]
-        Redis["Redis"]
-    end
-
-    subgraph MCP["Workspace MCP"]
-        Context7["Context7"]
-        Neon["Neon"]
-        Supabase["Supabase"]
-        CustomMCP["Custom HTTPS MCP"]
-    end
-
-    LC --> SDK
-    OA --> SDK
-    Custom --> SDK
-    SDK --> GW
-    Portal --> GW
-    Runtime --> GW
-    GW --> MS
-    GW --> Worker
-    Worker --> MS
-    MS --> MD
-    MS --> FTS
-    MS --> PG
-    MS --> Neo
-    GW --> Redis
-    Worker --> Redis
-    GW --> MCP
-    LC --> LLM
-    OA --> LLM
-    Custom --> LLM
-    LC --> Tools
-    OA --> Tools
-    Custom --> Tools
+flowchart TD
+    A[Agent] --> G[AMF gateway • verified scope and context budget]
+    G --> M{Memory profile}
+    M --> S[simple • local storage]
+    M --> B[byrag-mem • optional vectors and reranking]
+    G -->|Optional document request| D[BY_RAG document retrieval]
+    O[Graph neighbors] -->|Locate relevant passages| D
+    P[Reviewed project fact] -->|Separate approval and schema validation| O
 ```
 
----
+Choose one memory profile. Document lookup and fact publication have separate switches. A graph neighbor can suggest a passage to read. It never grants access or selects a memory.
 
 ## Code Architecture
 
-```mermaid
-flowchart TB
-    Root["Repository"]
-
-    Root --> SDKLib["agent_memory_lib"]
-    SDKLib --> Client["client.py - MemoryClient"]
-    SDKLib --> Text["text_processing.py"]
-    SDKLib --> EmbClient["embedding_client.py"]
-
-    Root --> Framework["agent_memory_framework"]
-    Framework --> Agent["agent.py / runtime.py"]
-    Framework --> Loop["execution_loop.py"]
-    Framework --> Tools["tools.py"]
-    Framework --> MCPClient["mcp_http_client.py / mcp_stdio_client.py"]
-    Framework --> MemoryRuntime["memory_runtime"]
-    MemoryRuntime --> ContextBuilder["context_builder.py"]
-    MemoryRuntime --> Planner["context_planner.py"]
-    MemoryRuntime --> Safety["memory_safety.py"]
-    Framework --> DistillCore["memory_distill"]
-
-    Root --> MemoryService["agent_memory_service"]
-    MemoryService --> App["app.py - FastAPI"]
-    MemoryService --> Orchestrator["orchestrator.py"]
-    MemoryService --> Backends["backends/file_first.py"]
-    Backends --> Entries["file_first/entries.py"]
-    Backends --> SQLite["file_first/index_sqlite.py"]
-    Backends --> Pgvector["file_first/index_pgvector.py"]
-    MemoryService -. legacy Python only .-> Graph["derived/graph_neo4j.py (kg_relation, removed memory tier)"]
-
-    Root --> Product["agent_runtime/product"]
-    Product --> Gateway["gateway/core_routes.py"]
-    Product --> PortalRoutes["gateway/portal_routes.py"]
-    Product --> PortalHelpers["gateway/portal_helpers.py"]
-    Product --> Auth["auth_store.py / auth_tokens.py"]
-    Product --> Usage["usage_store.py"]
-    Product --> Obs["observability.py"]
-    Product --> DistillQueue["memory_distill/queue.py"]
-
-    Root --> Scripts["scripts"]
-    Scripts --> Worker["memory_distill_worker.py"]
-    Scripts --> Services["services.sh"]
-    Scripts --> ProviderCheck["check_providers.py"]
-
-    Root --> PortalUI["portal-ui"]
-    PortalUI --> Next["Next.js control plane"]
-```
-
----
+The [Rust implementation](rust/README.md) is the current runtime. The Python examples below describe the SDK and earlier integration paths. Use [the current agent contract](docs/AGENT_EVIDENCE.zh-CN.md) for route selection, receipts and evidence.
 
 ## Memory Logic
 
 ```mermaid
 sequenceDiagram
-    participant User
-    participant Agent as Customer Agent
-    participant SDK as Official Python SDK
-    participant GW as Product Gateway
-    participant MS as Memory Service
-    participant Store as Markdown + Derived Indexes
-    participant LLM as Customer LLM
-    participant Worker as Distill Worker
-
-    User->>Agent: Ask a question or start a task
-    Agent->>SDK: build_context(query, user_id, conversation_id)
-    SDK->>GW: Authenticated memory search/read
-    GW->>MS: Scoped memory proxy
-    MS->>Store: Retrieve preferences, semantic, STM summaries
-    Store-->>MS: Hits with canonical data
-    MS-->>GW: Scoped memory response
-    GW-->>SDK: Memory context (stable_prefix + dynamic_context)
-    SDK-->>Agent: System/context messages
-    Agent->>LLM: User request + memory context
-    LLM-->>Agent: Answer and actions
-    Agent->>SDK: write useful memory
-    SDK->>GW: /v1/memory/write
-    GW->>MS: Persist scoped memory
-    MS->>Store: Write canonical JSON record and update indexes
-    GW->>Worker: Enqueue async distillation after reference chat turns
-    Worker->>MS: Write distilled STM chunk summary, semantic facts, preferences
+    participant A as Agent
+    participant G as AMF
+    participant M as Memory store
+    participant D as BY_RAG documents
+    A->>G: Question and authenticated scope
+    G->>M: Visible and effective records
+    opt Document lookup enabled and requested
+        G->>D: Find passages within the remaining budget
+        D-->>G: Sources, revisions and channel status
+    end
+    G-->>A: Selected memories and separate evidence
+    opt Caller reports use
+        A->>G: Receipt for items sent to the model
+    end
 ```
-
----
 
 ## Memory Tiers
 
@@ -967,50 +861,9 @@ See:
 
 ## Portal
 
-The portal is an admin/developer control plane. It is not the primary customer
-agent runtime.
+Start with an isolated example, inspect a specific call, then correct its source in the memory library. A missing receipt leaves model input unconfirmed. Administrators manage accounts and workspace roles separately. [Screenshot walkthrough and tenant checks](README.zh-CN.md)
 
-Use it to:
-
-- manage users and workspace membership
-- inspect quotas and usage
-- configure workspace MCP servers and secrets
-- manage workspace tool policy
-- inspect memory and traces
-- validate reference chat behavior
-- debug distillation and recall
-
-The portal frontend lives in `portal-ui/` and is built with Next.js.
-
-### What The Portal Is For
-
-| Area | Purpose |
-| --- | --- |
-| Admin Overview | Tenant-level accounts, usage, quota, and operational shortcuts |
-| Users | Create employees, reset passwords, update roles, delete accounts, and inspect tenant scope |
-| Workspaces | Manage workspace records and membership |
-| Tools | Configure HTTPS MCP servers, workspace secrets, allowlists, denylists, and discovery |
-| Memory | Inspect memory counts, rebuild derived indexes, and search memory tiers |
-| Runs | Inspect reference-runtime traces |
-| Monitoring | Review audit events, token usage, quota enforcement, and operational metrics |
-| Profile | Change the current user's password and inspect session identity |
-| Debug Chat | Validate the reference runtime; not the primary production integration surface |
-
-### Portal Screenshots
-
-The screenshots below use local demo data only.
-
-Admin overview:
-
-![Agent-MemoryForge admin overview](docs/assets/portal-admin-overview.png)
-
-Workspace MCP configuration and redacted secrets:
-
-![Agent-MemoryForge workspace MCP configuration](docs/assets/portal-tools-mcp.png)
-
-Memory inspection and search:
-
-![Agent-MemoryForge memory search](docs/assets/portal-memory-search.png)
+[![Call detail in a synthetic workspace](docs/assets/console-calls.png)](docs/assets/console-calls.png)
 
 ### Portal Development
 
@@ -1287,11 +1140,12 @@ the Gateway memory API plus the official Python SDK.
 
 ### BY_RAG Integration: Memory Backend, Document Fanout & Enterprise Account Sync
 
-AMF integrates with BY_RAG in three opt-in layers (each disabled by default, so default `simple` deployments are 100% unchanged):
+AMF integrates with BY_RAG in four opt-in layers (each disabled by default, so default `simple` deployments are 100% unchanged):
 
 1. **Memory backend (`profile=byrag`)**: delegates memory storage/recall to BY_RAG's `byrag-mem` (`AGENT_MEMORY_BYRAG_BASE_URL` + `AGENT_MEMORY_BYRAG_SERVICE_KEY`), keeping `tenant_id`/`workspace_id`/`actor_user_id` isolation end-to-end.
 2. **Document-RAG fanout (`AGENT_MEMORY_BYRAG_DOCS_*`)**: optionally fuses `byrag-rag` document evidence (`/api/retrieve` with optional `/api/passage` verification) into `/v1/memory/context` and `/v1/memory/retrieve` under a separate `data.documents` field.
-3. **Enterprise account sync bridge (`AGENT_MEMORY_BYRAG_USER_SYNC_*`)**: propagates AMF admin user disable/enable (`is_active: false/true`) and bulk user sync to `byrag-rag` `/api/tenant/sync/users`, so offboarded users are also blocked from BY_RAG projected access (provided the bridge ran successfully).
+3. **Fact publication** requires an approved project fact, separate sharing consent and a saved BY_RAG ontology. See the [schema contract](https://github.com/hellangleZ/BY_RAG_V2/blob/main/docs/FACT_SCHEMA.zh-CN.md).
+4. **Enterprise account sync bridge (`AGENT_MEMORY_BYRAG_USER_SYNC_*`)**: propagates AMF admin user disable/enable (`is_active: false/true`) and bulk user sync to `byrag-rag` `/api/tenant/sync/users`, so offboarded users are also blocked from BY_RAG projected access (provided the bridge ran successfully).
 
 ```
 Enterprise users / IAM scripts

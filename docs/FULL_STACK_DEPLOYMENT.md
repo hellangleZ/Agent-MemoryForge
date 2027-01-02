@@ -3,13 +3,13 @@
 AMF 有两种后端模式：
 
 1. **`simple` / `file_first`（本地记忆存储）**：直接用本仓库自带的 `docker-compose.rust.yml` 或 `docker-compose.rust.prod.yml` 即可，启动 `memory` + `gateway` + `distill_worker`，不依赖 `byrag-mem`。
-2. **`byrag`（接 BY_RAG 的 `byrag-mem` 向量+图谱记忆）**：使用 BY_RAG 仓库里维护的**全家桶编排**（包含 `byrag-api` + `byrag-worker` + **`byrag-mem`** + AMF `gateway` + `distill_worker` + Redis + Qdrant + Neo4j）。
+2. **`byrag`（接 BY_RAG 的 `byrag-mem` 可选向量与重排，图谱仅辅助文档发现）**：使用 BY_RAG 仓库里维护的**全家桶编排**（包含 `byrag-api` + `byrag-worker` + **`byrag-mem`** + AMF `gateway` + `distill_worker` + Redis + Qdrant + Neo4j）。
 
 ## 方式 2 一键部署（把两个仓库克隆到同一父目录）
 
 ```bash
-git clone <BY_RAG_V2_REPO_URL>
-git clone <Agent-MemoryForge_REPO_URL>
+git clone https://github.com/hellangleZ/BY_RAG_V2.git
+git clone https://github.com/hellangleZ/Agent-MemoryForge.git
 cd BY_RAG_V2
 
 ./scripts/init-full-stack-env.sh      # 自动生成 .env.full-stack 和所有随机密码
@@ -26,6 +26,12 @@ AMF 侧关键连接参数（编排已默认配好）：
 完整说明、跨机分角色启动步骤和常见坑见 BY_RAG 仓库的 `docs/FULL_STACK_DEPLOYMENT.md`。
 
 ---
+
+网关运行后，可在 BY_RAG_V2 目录单独启动控制台。默认访问 http://127.0.0.1:18085 。企业身份映射和停用验收见[中文指南](../README.zh-CN.md)。
+
+```sh
+docker compose --env-file .env.full-stack -f docker-compose.full-stack.yml --profile portal up -d --build --no-deps amf-portal
+```
 
 ## Integrating with BY_RAG (Multi-tenant Account Projection & Document Retrieval)
 
@@ -79,6 +85,6 @@ For cross-machine deployments set `AGENT_MEMORY_BYRAG_BASE_URL` and `AGENT_MEMOR
 
 ### Deactivation & account lifecycle semantics (honest tradeoffs)
 
-- **Inside AMF**: disabling a user via `POST /portal/v1/admin/users/disable` blocks them immediately — existing access JWTs fail (`401`) on all `/v1/memory/*` and `/portal/v1/*` routes, login fails, and refresh tokens are revoked in the same transaction. `enable` restores local active status for subsequent logins.
+- **Inside AMF**: disabling a user via `POST /portal/v1/admin/users/disable` blocks them immediately — existing access JWTs fail (`401`) on all `/v1/memory/*` and `/portal/v1/*` routes, login fails, and refresh-token revocation runs as a separate best-effort step. `enable` restores local active status for subsequent logins.
 - **Inside BY_RAG (via sync bridge)**: when `AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED=true` and the sync call succeeds (`byrag_sync.ok == true`), `byrag-rag` sets the projected user mapping `is_active = false`, so that user's BY_RAG projection requests (`X-Tenant-Id` + `X-Actor-User-Id`, including `byrag-mcp` `context_pack` doc fanout) return **403**.
 - **What is NOT automatically guaranteed**: if a user hits BY_RAG **directly without AMF**, they are protected against AMF offboarding **only if** the BY_RAG sync bridge successfully ran (check `byrag_sync.ok` in the admin response or periodically call `POST /portal/v1/admin/byrag/sync-users` — or use `"strict_byrag_sync": true` to make local offboarding conditional on BY_RAG acknowledging). Users authenticating directly to BY_RAG through an external OIDC IdP that BY_RAG trusts are governed by that IdP unless BY_RAG's OIDC mapping also checks synced `is_active` mappings. Local `byrag-mem` service-key access is governed by `byrag-mem`'s `actor_user_id`/`actor_role` and tenant allow-list, which are per-request body fields from internal callers — never hand `byrag-mem`'s service key to untrusted external users.
