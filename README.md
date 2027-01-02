@@ -1,6 +1,6 @@
 # Agent-MemoryForge
 
-[中文产品与企业接入指南](README.zh-CN.md) · [BY_RAG on GitHub](https://github.com/hellangleZ/BY_RAG_V2) · [Document retrieval and ontology](https://github.com/hellangleZ/BY_RAG_V2/blob/main/docs/FACT_SCHEMA.zh-CN.md)
+[中文产品与企业接入指南](README.zh-CN.md) · [BY_RAG on GitHub](https://github.com/hellangleZ/BY_RAG_V2) · [Document retrieval and ontology](https://github.com/hellangleZ/BY_RAG_V2/blob/main/docs/FACT_SCHEMA.zh-CN.md) · [Business use cases and implementation guide (中文)](docs/ENTERPRISE_MEMORY.zh-CN.md)
 
 **Agent-MemoryForge (AMF) gives agents a memory they can correct and reuse across sessions.** Connect an existing agent through REST or MCP. AMF selects the current user's preferences, relevant conversation summaries and effective project decisions for the next turn.
 
