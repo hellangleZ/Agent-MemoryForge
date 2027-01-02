@@ -1,6 +1,6 @@
 # Agent-MemoryForge · 让 Agent 在下一次对话里沿用正确的决定
 
-[English](README.md) · [Rust 启动说明](rust/README.md) · [调用示例与字段](docs/AGENT_EVIDENCE.zh-CN.md) · [BY_RAG](https://github.com/hellangleZ/BY_RAG_V2)
+[English](README.md) · [Rust 启动说明](rust/README.md) · [调用示例与字段](docs/AGENT_EVIDENCE.zh-CN.md) · [BY_RAG](https://github.com/hellangleZ/BY_RAG_V2) · [业务价值、演示案例与技术边界](docs/ENTERPRISE_MEMORY.zh-CN.md)
 
 **Agent-MemoryForge（AMF）让 Agent 跨会话记住用户习惯、接续未完成的任务，并沿用团队当前的决定。** 开发者通过 REST 或 MCP 接入已有 Agent。业务负责人可以追查回答用了哪些记忆，更正后用原问题复测。
 
