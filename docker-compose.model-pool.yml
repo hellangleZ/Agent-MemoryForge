@@ -1,0 +1,19 @@
+services:
+  model-pool:
+    image: caddy:2.11.9-alpine@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/data, /config, /tmp]
+    volumes:
+      - ./deploy/model-pool/Caddyfile:/etc/caddy/Caddyfile:ro
+    networks: [internal]
+    environment:
+      MODEL_MAX_INFLIGHT: ${MODEL_MAX_INFLIGHT:-32}
+      LLM_UPSTREAMS: ${LLM_UPSTREAMS:-127.0.0.1:1}
+      DISTILL_UPSTREAMS: ${DISTILL_UPSTREAMS:-127.0.0.1:1}
+
+  distill_worker:
+    deploy:
+      replicas: ${DISTILL_WORKER_REPLICAS:-1}
