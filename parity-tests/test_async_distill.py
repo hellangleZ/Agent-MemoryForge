@@ -230,6 +230,33 @@ def test_worker_exits_2_when_distill_disabled(fake_redis, tmp_path) -> None:
     )
 
 
+def _approve_distilled_semantic(client, scope, user, query):
+    identity = {**scope, "actor_user_id": user, "actor_role": "user"}
+
+    def search():
+        response = client.post(
+            "/v1/memory/search",
+            json_body={**identity, "query": query, "tiers": ["semantic"], "top_k": 10},
+        )
+        assert response.status == 200, response.text
+        return response.json()["data"]["hits"]
+
+    assert not search()
+    pending = client.post("/v1/memory/observations", json_body=identity)
+    assert pending.status == 200, pending.text
+    candidate, = [item for item in pending.json()["data"]["items"] if item["tier"] == "semantic"]
+    assert candidate["state"] == "awaiting_confirmation"
+    review = {**identity, "job_id": candidate["job_id"], "action": "approve"}
+    assert client.post("/v1/memory/review", json_body=review).status == 422
+    assert not search()
+    approved = client.post("/v1/memory/review", json_body={**review, "confirm_share": True})
+    assert approved.status == 200, approved.text
+    assert approved.json()["data"]["state"] == "written"
+    hits = search()
+    assert hits and all(hit["tier"] == "semantic" for hit in hits), hits
+    return hits
+
+
 @skip_no_worker
 def test_worker_processes_mock_llm_job_writes_tiers_acks_and_records_result(
     server, fake_redis, mock_llm, tmp_path
@@ -334,18 +361,12 @@ def test_worker_processes_mock_llm_job_writes_tiers_acks_and_records_result(
     pref = _read("preferences", key="lang", user_id="u_distill")
     assert pref == "en", f"grounded preference not stored/readable: {pref!r}"
 
-    sem = server.client(service_key=server.service_key).post(
-        "/v1/memory/search",
-        json_body={
-            "tenant_id": "t_distill",
-            "workspace_id": "ws_distill",
-            "query": "service_contract",
-            "tiers": ["semantic"],
-            "top_k": 10,
-        },
-    ).json()
-    sem_hits = sem.get("data", {}).get("hits", sem.get("hits", [])) if isinstance(sem, dict) else []
-    assert sem_hits, f"semantic fact not searchable: {sem}"
+    sem_hits = _approve_distilled_semantic(
+        server.client(service_key=server.service_key),
+        {"tenant_id": "t_distill", "workspace_id": "ws_distill"},
+        "u_distill",
+        "service_contract",
+    )
 
     # Removed `graph`/`wm` tiers are rejected with 422; `written` has only 3 canonical tier keys
     # even though the mock LLM output below still includes a legacy `kg_relations` list.
@@ -372,7 +393,8 @@ def test_worker_processes_mock_llm_job_writes_tiers_acks_and_records_result(
     assert "graph" not in written and "wm" not in written, written
     if candidate_counts:
         assert set(candidate_counts.keys()) <= {"stm", "semantic", "preferences"}, candidate_counts
-    assert written.get("stm", 0) >= 1 and written.get("semantic", 0) >= 1 and written.get("preferences", 0) >= 1, written
+    assert written["stm"] >= 1 and written["preferences"] >= 1
+    assert written["semantic"] == 0 and result_payload["skipped"]["semantic.awaiting_confirmation"] == 1
     # Semantic hit carries the canonical relationship-shaped data schema (no `kg_relation` tier).
     assert all(h.get("tier") == "semantic" for h in sem_hits), sem_hits
 
@@ -641,11 +663,15 @@ def test_worker_ignores_extra_graph_and_wm_keys_from_mock_llm(server, fake_redis
     candidate_counts = payload.get("candidate_counts") or {}
     assert set(written.keys()) == {"stm", "semantic", "preferences"}, written
     assert set(candidate_counts.keys()) == {"stm", "semantic", "preferences"}, candidate_counts
-    assert written.get("stm", 0) >= 1 and written.get("semantic", 0) >= 1, {"written": written, "skipped": payload.get("skipped"), "candidates": candidate_counts}
+    assert written["stm"] >= 1 and written["semantic"] == 0
+    assert payload["skipped"]["semantic.awaiting_confirmation"] == 1
+
 
     sc = server.client(service_key=server.service_key)
     scope = {"tenant_id": "t_extra", "workspace_id": "ws_extra"}
     actor = {"actor_user_id": "u_extra", "actor_role": "user"}
+
+    _approve_distilled_semantic(sc, scope, "u_extra", "project_beta")
 
     # No graph/wm entries exist: explicit tiers are rejected with 422.
     for tier in ("graph", "wm"):

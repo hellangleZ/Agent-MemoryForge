@@ -1,0 +1,27 @@
+{
+    admin off
+    auto_https off
+    persist_config off
+}
+
+# One capacity and failure budget per replica. Never replay a submitted generation.
+(pool) {
+    reverse_proxy {args[:]} {
+        lb_policy round_robin
+        fail_duration 15s
+        max_fails 1
+        unhealthy_status 429 500 502 503 504
+        unhealthy_request_count {$MODEL_MAX_INFLIGHT:32}
+        transport http {
+            dial_timeout 3s
+        }
+    }
+}
+
+:9101 {
+    import pool {$LLM_UPSTREAMS:127.0.0.1:1}
+}
+
+:9105 {
+    import pool {$DISTILL_UPSTREAMS:127.0.0.1:1}
+}

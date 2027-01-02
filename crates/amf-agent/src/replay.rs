@@ -342,9 +342,9 @@ mod tests {
             }))
             .unwrap(),
         );
-        let expected_hash = recorder.to_bundle().content_hash();
         let out_path = dir.join("bundle.json");
-        recorder.write_json(&out_path).unwrap();
+        let written = recorder.write_json(&out_path).unwrap();
+        let expected_hash = recorder.to_bundle_at(written.created_at_s).content_hash();
         let text = std::fs::read_to_string(&out_path).unwrap();
         assert!(text.ends_with('\n'));
         let payload: Value = serde_json::from_str(&text).unwrap();
@@ -421,9 +421,9 @@ mod tests {
             }))
             .unwrap(),
         );
-        let expected_hash = recorder.to_bundle().content_hash();
         let path = dir.join("replay_bundle.json");
-        recorder.write_json(&path).unwrap();
+        let written = recorder.write_json(&path).unwrap();
+        let expected_hash = recorder.to_bundle_at(written.created_at_s).content_hash();
         let payload: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(payload["content_hash"], expected_hash);

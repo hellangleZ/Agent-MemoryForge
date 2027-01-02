@@ -156,11 +156,23 @@ def test_context_policy_parameters_honor_overrides_and_defaults(server) -> None:
 
     r_zero = c.post(
         "/v1/memory/context",
-        json_body={"query": "STM summary", "user_id": "policyuser", "max_chars": 100},
+        json_body={
+            "query": "STM summary",
+            "user_id": "policyuser",
+            "conversation_id": "conv_policy_ctx",
+            "include_preferences": False,
+            "include_semantic": False,
+            "stm_last_k": 2,
+            "max_chars": 100,
+        },
     )
     assert r_zero.status == 200
-    assert len(r_zero.json()["data"]["content"]) <= 104
-    assert r_zero.json()["data"]["content"].endswith("\n...")
+    # A budget below the prompt overhead must drop entire memories.
+    limited = r_zero.json()["data"]
+    assert limited["truncated"] is True
+    assert limited["content"] == "" and limited["prompt_chars"] == 0
+    assert limited["messages"] == [{"role": "system", "content": ""}]
+    assert [item["reason"] for item in limited["selections"]] == ["budget", "budget"]
 
     # Original test_memory_manager_context_builder.py:92,203,316-318: last_k=0 skips STM retrieval.
     r_stm0 = c.post(

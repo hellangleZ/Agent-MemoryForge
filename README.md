@@ -1235,3 +1235,7 @@ AMF can optionally fuse document evidence from `byrag-rag` `/api/retrieve` (retr
 | `AGENT_MEMORY_BYRAG_DOCS_TOP_K` | `5` | `top_k` sent to `/api/retrieve` (1–20). |
 
 AMF sends `X-Tenant-Id`, `X-Workspace-Id` and `X-Actor-User-Id` from the **authenticated principal** for JWT callers (body overrides are ignored). If document retrieval fails, the default response preserves available memory and reports the document error. `require_documents=true` returns 424 unless `document_state` is `complete`. Requests stay within the authorized tenant.
+
+## Scaling model and worker capacity
+
+Give interactive generation and background distillation separate model pools. Add Redis distillation workers for independent conversations. The optional [deployment overlay](deploy/model-pool/README.md) adds round robin, per-replica overload thresholds and temporary removal of failing endpoints. Keep one writer per local state partition.
