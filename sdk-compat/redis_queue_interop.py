@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Two-way Redis queue interoperability test: Python queue.py <-> Rust RedisDistillQueue.
 
-Uses FakeRedisServer from bonefish parity-tests (copied locally as untracked parity-tests/)
+Uses FakeRedisServer from parity-tests
 so no external Redis is required, and runs Python's real redis-py client against it.
 """
 from __future__ import annotations
@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 spec = importlib.util.spec_from_file_location("_amf_parity_helpers", ROOT / "parity-tests" / "_helpers.py")
 helpers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helpers)
+sys.path.insert(0, str(helpers.python_reference_root()))
 
 from agent_runtime.memory_distill import queue as pyq  # noqa: E402
 from agent_runtime.memory_distill.distill_settings import MemoryDistillSettings  # noqa: E402

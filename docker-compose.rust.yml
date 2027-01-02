@@ -1,7 +1,6 @@
 name: amf-rust-parity
 
 # Development / local full-stack Compose for the Rust implementation.
-# Python `docker-compose.yml` and `docker-compose.prod.yml` are untouched.
 #
 # Default topology:
 # - redis: Redis 7 with AOF persistence (queue + conversation store + optional audit store).
@@ -264,7 +263,7 @@ services:
   embedding:
     profiles: ["vector"]
     build:
-      context: .
+      context: ./deploy/embedding
       dockerfile: Dockerfile
     command: ["python", "-m", "uvicorn", "embedding_service:app", "--host", "0.0.0.0", "--port", "7999"]
     environment:

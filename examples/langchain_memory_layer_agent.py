@@ -35,16 +35,6 @@ EXPECTED_FACTS = ["09:00", "Alice", "raw_invoices", "raw_payments"]
 DEFAULT_QUESTION = "请用我们的记忆回答：finance_mrr 的刷新 SLA、owner、上游依赖是什么？"
 
 
-def _mint_dev_token(*, tenant_id: str, user_id: str, secret_file: str | None) -> str:
-    if secret_file and not os.getenv("AUTH_JWT_SECRET"):
-        with open(secret_file, "r", encoding="utf-8") as handle:
-            os.environ["AUTH_JWT_SECRET"] = handle.read().strip()
-
-    from agent_runtime.product.auth_tokens import create_access_token
-
-    return create_access_token(sub=user_id, tenant_id=tenant_id, expires_in_s=900)
-
-
 def _ms_since(started: float) -> float:
     return round((time.perf_counter() - started) * 1000, 3)
 
@@ -261,19 +251,11 @@ def main() -> int:
     parser.add_argument("--load-requests", type=int, default=20)
     parser.add_argument("--concurrency", type=int, default=5)
     parser.add_argument("--skip-seed", action="store_true")
-    parser.add_argument("--mint-dev-token", action="store_true")
-    parser.add_argument("--jwt-secret-file", default=".runtime/dev_auth_jwt_secret")
     args = parser.parse_args()
 
     token = os.getenv("AGENT_MEMORY_ACCESS_TOKEN")
-    if not token and args.mint_dev_token:
-        token = _mint_dev_token(
-            tenant_id=args.tenant_id,
-            user_id=args.user_id,
-            secret_file=args.jwt_secret_file,
-        )
     if not token:
-        raise SystemExit("Set AGENT_MEMORY_ACCESS_TOKEN or pass --mint-dev-token")
+        raise SystemExit("Set AGENT_MEMORY_ACCESS_TOKEN")
 
     run_id = f"lc_mem_{uuid.uuid4().hex[:12]}"
     memory = _client(args, token=token)

@@ -42,7 +42,7 @@ fn python_written_bundle_hashes_identically_in_rust() {
     let script = r#"
 import sys, json
 sys.path.insert(0, sys.argv[2])
-from agent_memory_framework.replay import RunRecorder, RepoContext
+from replay import RunRecorder, RepoContext
 rec = RunRecorder(
     name="cross-lang-你好😀",
     request={"tenant_id": "t1", "query": "查询 memory: café", "count": 3},
@@ -55,7 +55,7 @@ rec.write_json(sys.argv[1])
         .arg("-c")
         .arg(script)
         .arg(&out_file)
-        .arg(repo_root())
+        .arg(repo_root().join("sdk-compat/fixtures"))
         .output()
         .expect("run python");
     assert!(
@@ -116,7 +116,7 @@ fn rust_written_bundle_hashes_identically_in_python() {
     let script = r#"
 import sys, json, hashlib
 sys.path.insert(0, sys.argv[2])
-from agent_memory_framework.replay import ReplayBundle, RepoContext
+from replay import ReplayBundle, RepoContext
 payload = json.loads(open(sys.argv[1], encoding="utf-8").read())
 repo = RepoContext(**payload["repo"])
 b = ReplayBundle(name=payload["name"], created_at_s=payload["created_at_s"], request=payload["request"], result=payload["result"], repo=repo)
@@ -127,7 +127,7 @@ print("OK")
         .arg("-c")
         .arg(script)
         .arg(&out_file)
-        .arg(repo_root())
+        .arg(repo_root().join("sdk-compat/fixtures"))
         .output()
         .expect("run python");
     assert!(

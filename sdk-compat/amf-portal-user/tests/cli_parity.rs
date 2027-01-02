@@ -89,7 +89,7 @@ if rec is not None:
     out["created_at"] = rec.created_at
 print(json.dumps(out))
 "#;
-    let auth_file = repo_root().join("agent_runtime/product/auth_store.py");
+    let auth_file = repo_root().join("sdk-compat/fixtures/auth_store.py");
     let out = Command::new(&py_bin)
         .arg("-c")
         .arg(code)
@@ -314,7 +314,7 @@ spec.loader.exec_module(mod)
 store = mod.SQLiteAuthStore(db_path=sys.argv[2])
 store.create_user(username="pyuser", password="pypassword123", tenant_id="t_py", role="user")
 "#;
-    let auth_file = repo_root().join("agent_runtime/product/auth_store.py");
+    let auth_file = repo_root().join("sdk-compat/fixtures/auth_store.py");
     let st = Command::new(python_bin())
         .arg("-c")
         .arg(code)

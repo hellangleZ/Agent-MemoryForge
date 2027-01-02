@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Tuple
 
 import pytest
 
+from _helpers import python_reference_root
 from _helpers import DEFAULT_SERVICE_KEY, REPO_ROOT, AmfServer, HttpClient, find_binary
 
 pytestmark = [pytest.mark.parity, pytest.mark.hermetic]
@@ -361,7 +362,7 @@ class _SpawnedPythonMemory:
         env.pop("DOTENV_PATH", None)
         env.update(
             {
-                "PYTHONPATH": str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", ""),
+                "PYTHONPATH": str(python_reference_root()) + os.pathsep + env.get("PYTHONPATH", ""),
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "AGENT_MEMORY_FILE_ROOT": str(self.file_root),
                 "AGENT_MEMORY_BACKEND": "file_first",

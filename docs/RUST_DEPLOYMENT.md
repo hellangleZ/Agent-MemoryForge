@@ -2,8 +2,7 @@
 
 This guide covers running the Rust implementation (`amf` and `amf-distill-worker`) in Docker Compose,
 as a local multi-process stack (`FullChainManager` / `/v1/full-chain/*`), or behind Caddy with HTTPS.
-The original Python deployment files (`Dockerfile`, `docker-compose.yml`, `docker-compose.prod.yml`,
-`deploy/Caddyfile`) are unchanged.
+The default Dockerfile builds the Rust runtime. The optional ONNX runner has its own [build context](../deploy/embedding/).
 
 ## 1. Artifacts and Binaries
 
@@ -33,7 +32,7 @@ Default runtime env in the image: `AMF_HOST=0.0.0.0`, `AMF_PORT=8001`, `AGENT_ME
 
 ## 2. Compose Topologies
 
-Two Rust compose files are provided; neither modifies Python compose files.
+Two Rust Compose files are provided.
 
 ### A. Local development: `docker-compose.rust.yml`
 
@@ -69,7 +68,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 ### B. Production: `docker-compose.rust.prod.yml`
 
-Mirrors the standalone service topology of `docker-compose.prod.yml` using Rust binaries:
+Production services run in separate containers.
 
 ```
 internet ──> caddy (80/443, TLS termination, Let's Encrypt via CADDY_SITE_ADDRESS)
@@ -209,7 +208,7 @@ supplied, the caller is **not** privileged: omitted `actor_role` fails closed to
     is only needed if you want to self-host the ONNX model from `MODEL_PATH` (`HOST_MODEL_PATH`).
   - Local ONNX service: enable profile `vector` (`docker compose --profile vector ... up -d`) with
     `HOST_MODEL_PATH` pointing to a folder containing model subdirectories. Exposes `GET /health` and
-    `POST /v1/embeddings` on port `7999`. (This optional model-runner container uses the Python `Dockerfile`
+    `POST /v1/embeddings` on port `7999`. (This optional model-runner container uses `deploy/embedding/Dockerfile`
     solely for `embedding_service.py`, since Rust does not bundle the ONNX runtime; all AMF services run Rust.)
 
 ## 5. Full-Chain Process Management (`/v1/full-chain/*`)

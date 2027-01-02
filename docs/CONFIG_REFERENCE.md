@@ -1,21 +1,6 @@
 # Configuration Reference
 
-This document is the authoritative reference for environment variables and
-runtime feature flags.
-
-If you are just trying to run the system locally, start with:
-
-- `docs/SERVICE_OPERATIONS.md`
-
----
-
-## Conventions
-
-- **Gateway** = `agent_runtime/product/agent_gateway.py`
-- **Memory service** = `agent_memory_service/app.py`
-- **SDK/framework flags** = `agent_memory_framework/feature_flags.py`
-
----
+See [Rust deployment](RUST_DEPLOYMENT.md) and the [environment template](../.env.rust.example) for local setup.
 
 ## Ports and default URLs
 
@@ -24,14 +9,6 @@ Recommended local defaults:
 - Gateway: `http://127.0.0.1:8080`
 - Memory service: `http://127.0.0.1:8001`
 - Embedding service: `http://127.0.0.1:7999`
-
-Notes:
-
-- `config/constants.py` contains older constant defaults (e.g. port 8000) and is
-  kept as a low-level constants module for integration tests. Prefer the service
-  app defaults and docs.
-
----
 
 ## Portal UI
 
@@ -67,12 +44,11 @@ Notes:
 ### Conversation retention
 
 - `AGENT_CONVERSATION_TTL_SECONDS` (default: `86400`)
-  - TTL for gateway conversation store (Redis). Used by
-    `agent_runtime/product/agent_gateway.py`.
+  - TTL for gateway conversation store (Redis).
 
 ### Memory service URL
 
-The gateway uses `config/agent_config.py` (`MEMORY_SERVICE_URL`, default
+The gateway uses `MEMORY_SERVICE_URL` (default
 `http://127.0.0.1:8001`).
 
 ### Customer SDK / Gateway token
@@ -324,7 +300,7 @@ API style:
   - Optional fleet-wide fallback for components that do not have a more specific
     API-style override.
 
-See `docs/USER_GUIDE.md` for wiring examples.
+See `docs/RUST_DEPLOYMENT.md` for wiring examples.
 
 ### Context planner LLM
 
@@ -357,16 +333,16 @@ existing behavior (LLM planner, then static defaults; or the regex guardrails).
 
 Decision points that use it:
 
-- **Context planner** (`agent_memory_framework/memory_runtime/context_planner_typesafe.py`):
+- **Context planner**:
   evaluates which memory tiers to include (Choice) and how much STM/semantic to
   retrieve (Score), in one parallel call. Falls back to the LLM planner, then to
   static defaults, when unavailable or below the confidence threshold.
   - `CONTEXT_PLANNER_TYPESAFE_MIN_CONFIDENCE` (default: `0.6`)
 
-- **Distill persistence guardrail** (`agent_memory_framework/memory_runtime/memory_safety_typesafe.py`):
+- **Distill persistence guardrail**:
   answers Noul questions (is the memory durable, is it uncertain, is it grounded
   in the user's evidence) to decide whether a distilled memory may persist.
-  Falls back to the regex heuristics in `memory_safety.py`.
+  Falls back to the regex heuristics.
   - `MEMORY_SAFETY_TYPESAFE_ENABLED` (`1`/`0`, default: `0`)
   - `MEMORY_SAFETY_TYPESAFE_PERSIST_MIN` (default: `0.8`)
   - `MEMORY_SAFETY_TYPESAFE_UNCERTAIN_MIN` (default: `0.7`)
@@ -425,7 +401,7 @@ Use these only for trusted operator-managed runtimes.
 
 ## Async Memory Distillation
 
-The gateway does not run automatic memory distillation inside `/v1/chat`. After a successful assistant turn it only enqueues a Redis job; the Rust `amf-distill-worker` binary (and, in the frozen Python original, `scripts/memory_distill_worker.py`) consumes that job and writes durable `stm` chunk summaries, `semantic` facts, and `preferences`. This keeps user-visible latency isolated from extraction, LLM validation, and memory-store failures.
+The gateway does not run automatic memory distillation inside `/v1/chat`. After a successful assistant turn it only enqueues a Redis job; the Rust `amf-distill-worker` binary consumes that job and writes durable `stm` chunk summaries, `semantic` facts, and `preferences`. This keeps user-visible latency isolated from extraction, LLM validation, and memory-store failures.
 
 **Distill output schema (`DistillResult`)** — only three keys:
 
@@ -467,7 +443,7 @@ Environment variable:
 
 All BY_RAG integration features are **opt-in**. `simple` runs standalone. Either profile can enable document search, reviewed fact publication and account sync independently. See the [agent integration guide](AGENT_EVIDENCE.zh-CN.md).
 
-All `AGENT_MEMORY_BYRAG_*` variables are supported in `docker-compose.rust.yml` and `docker-compose.rust.prod.yml` (`memory` and `gateway` services) and documented in `env.full.example` and `.env.rust.example`.
+All `AGENT_MEMORY_BYRAG_*` variables are supported in `docker-compose.rust.yml` and `docker-compose.rust.prod.yml` (`memory` and `gateway` services) and documented in `.env.rust.example`.
 
 ### 1. Memory backend (`profile=byrag` → `byrag-mem`)
 

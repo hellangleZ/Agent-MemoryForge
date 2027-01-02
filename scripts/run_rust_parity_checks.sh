@@ -9,7 +9,7 @@
 #
 # Python test commands are kept strictly separate:
 #   - `pytest parity-tests` verifies the compiled Rust binaries (`amf`, `amf-distill-worker`).
-#   - `pytest tests -q` verifies the original Python source ONLY and does NOT exercise Rust.
+#   - `pytest tests -q` checks the Python SDK and optional embedding runner.
 
 set -euo pipefail
 
