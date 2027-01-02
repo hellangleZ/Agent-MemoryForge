@@ -1045,12 +1045,7 @@ impl MemoryClient {
 
     /// Write a user preference (tier `preferences`) keeping the native JSON value
     /// (numbers stay numbers, strings stay strings, booleans stay booleans).
-    pub async fn store_preference(
-        &self,
-        user_id: &str,
-        key: &str,
-        value: Value,
-    ) -> Result<Value> {
+    pub async fn store_preference(&self, user_id: &str, key: &str, value: Value) -> Result<Value> {
         self.store_ltm_preference(user_id, key, value).await
     }
 
@@ -1157,9 +1152,37 @@ impl MemoryClient {
 }
 
 impl MemoryClient {
-    /// Build agent-ready memory context using the SDK's client-side assembly (same shape as
-    /// Python `MemoryClient.build_context`: list of `{"role": "system", "content": ...}`).
+    /// Use the server's current versions, selection rules and budget in one memory-only call.
     pub async fn build_context(&self, opts: BuildContextOptions) -> Result<Vec<Value>> {
+        match self.build_context_server(&opts).await {
+            Ok(mut response) => {
+                let data = response
+                    .get_mut("data")
+                    .ok_or_else(|| MemoryClientError::Api("Missing context data".into()))?;
+                let messages = data
+                    .get_mut("messages")
+                    .and_then(Value::as_array_mut)
+                    .ok_or_else(|| MemoryClientError::Api("Missing context messages".into()))?;
+                Ok(std::mem::take(messages))
+            }
+            Err(err)
+                if opts.fail_open && matches!(err.status_code(), Some(408 | 429 | 500..=599)) =>
+            {
+                // Never retry through the archive read/search paths after a failed selection.
+                let prompt = opts.system_prompt.as_deref().unwrap_or_default().trim();
+                let text = [prompt, SDK_MEMORY_CONTEXT_RULES]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                Ok(vec![json!({"role":"system","content":text})])
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Compatibility with servers predating the context endpoint. Raw reads can include history.
+    pub async fn build_context_locally(&self, opts: BuildContextOptions) -> Result<Vec<Value>> {
         let mut sections: Vec<String> = Vec::new();
         if let Some(sp) = &opts.system_prompt {
             if !sp.trim().is_empty() {
@@ -1263,7 +1286,25 @@ impl MemoryClient {
 
     /// Direct server `/v1/memory/build_context` endpoint helper.
     pub async fn build_context_server(&self, opts: &BuildContextOptions) -> Result<Value> {
+        self.evidence(opts, "memory", false).await
+    }
+
+    /// Request scoped evidence. Source is auto, memory, documents, or both.
+    pub async fn evidence(
+        &self,
+        opts: &BuildContextOptions,
+        source: &str,
+        require_documents: bool,
+    ) -> Result<Value> {
         let mut m = Map::new();
+        m.insert("source".into(), json!(source));
+        m.insert("require_documents".into(), json!(require_documents));
+        m.insert("semantic_top_k".into(), json!(opts.semantic_top_k));
+        m.insert("preference_limit".into(), json!(opts.preference_limit));
+        m.insert("stm_last_k".into(), json!(opts.stm_last_k));
+        m.insert("max_chars".into(), json!(opts.max_chars));
+        m.insert("include_sources".into(), json!(opts.include_sources));
+        m.insert("fail_open".into(), json!(opts.fail_open));
         m.insert("tenant_id".into(), json!(self.config.tenant_id));
         m.insert("workspace_id".into(), json!(self.config.workspace_id));
         m.insert("query".into(), json!(opts.query));
@@ -1281,7 +1322,17 @@ impl MemoryClient {
         // the server (graph/wm tiers removed); never forward them as tier requests.
         m.insert("include_graph".into(), json!(false));
         m.insert("include_wm".into(), json!(false));
-        self.post_checked("v1/memory/build_context", m, None).await
+        self.post_checked("v1/memory/build_context", self.inject_actor(m), None)
+            .await
+    }
+
+    /// Report only the selected memory entries actually sent by the caller.
+    pub async fn receipt(&self, trace_id: &str, sent_entry_ids: &[String]) -> Result<Value> {
+        let mut m = self.inject_scope(Map::new());
+        m.insert("trace_id".into(), json!(trace_id));
+        m.insert("sent_entry_ids".into(), json!(sent_entry_ids));
+        self.post_checked("v1/memory/receipt", self.inject_actor(m), None)
+            .await
     }
 
     async fn search_with_fallback(

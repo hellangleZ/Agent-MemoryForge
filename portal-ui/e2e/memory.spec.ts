@@ -174,7 +174,7 @@ async function setupMemoryMocks(page: Page, statsBody?: Record<string, unknown>)
 test.describe('Memory Center — 3-tier model & bitemporal cards', () => {
   test('loads memory center with exactly 3 tier cards and no wm/graph options', async ({ page }) => {
     await setupMemoryMocks(page);
-    await page.goto('/admin/memory');
+    await page.goto('/admin/memory/advanced');
 
     await expect(page).toHaveURL(/admin\/memory/);
     await expect(page.getByRole('heading', { name: /记忆中心.*Memory Management/i })).toBeVisible();
@@ -208,7 +208,7 @@ test.describe('Memory Center — 3-tier model & bitemporal cards', () => {
       });
     });
 
-    await page.goto('/admin/memory');
+    await page.goto('/admin/memory/advanced');
     await page.getByPlaceholder(/搜索记忆关键词/).fill('theme');
 
     await page.getByLabel('Memory tier').selectOption('preferences');
@@ -244,7 +244,7 @@ test.describe('Memory Center — 3-tier model & bitemporal cards', () => {
       });
     });
 
-    await page.goto('/admin/memory');
+    await page.goto('/admin/memory/advanced');
     await page.getByPlaceholder(/搜索记忆关键词/).fill('部署');
     await page.getByRole('button', { name: 'Search', exact: true }).click();
 
@@ -305,7 +305,7 @@ test.describe('Memory Center — 3-tier model & bitemporal cards', () => {
       });
     });
 
-    await page.goto('/admin/memory');
+    await page.goto('/admin/memory/advanced');
     await page.getByPlaceholder(/搜索记忆关键词/).fill('billing');
     await page.getByLabel('as_of').fill('2026-12-19T08:00');
     await page.getByLabel('valid_at').fill('2026-12-20T08:00');
@@ -331,7 +331,7 @@ test.describe('Memory Center — 3-tier model & bitemporal cards', () => {
 
   test('rebuild index button triggers API call', async ({ page }) => {
     await setupMemoryMocks(page);
-    await page.goto('/admin/memory');
+    await page.goto('/admin/memory/advanced');
     const reqPromise = page.waitForRequest(
       (req) => req.url().includes('/portal/v1/memory/index/rebuild') && req.method() === 'POST'
     );
@@ -357,7 +357,7 @@ test.describe('Memory Center — 3-tier model & bitemporal cards', () => {
       await route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ detail: 'not mocked' }) });
     });
     await page.addInitScript(() => localStorage.setItem('portal_auth', '1'));
-    await page.goto('/admin/memory');
+    await page.goto('/admin/memory/advanced');
     await expect(page.getByText(/无法获取记忆统计/)).toBeVisible({ timeout: 5000 });
     await expect(page.getByRole('button', { name: 'Search', exact: true })).toBeEnabled();
   });
@@ -398,7 +398,7 @@ test.describe('Memory Center — Write, STM browser and Context preview', () => 
       });
     });
 
-    await page.goto('/admin/memory');
+    await page.goto('/admin/memory/advanced');
     await page.getByRole('tab', { name: /写入记忆/ }).click();
     await page.getByRole('tab', { name: /长期事实 \(semantic\)/ }).click();
 
@@ -448,7 +448,7 @@ test.describe('Memory Center — Write, STM browser and Context preview', () => 
       });
     });
 
-    await page.goto('/admin/memory');
+    await page.goto('/admin/memory/advanced');
     await page.getByRole('tab', { name: /写入记忆/ }).click();
 
     // Preferences number value
@@ -491,7 +491,7 @@ test.describe('Memory Center — Write, STM browser and Context preview', () => 
       });
     });
 
-    await page.goto('/admin/memory');
+    await page.goto('/admin/memory/advanced');
     await page.getByRole('tab', { name: /写入记忆/ }).click();
     await page.getByLabel(/高级 JSON \(data\) 模式/).check();
 
@@ -522,7 +522,7 @@ test.describe('Memory Center — Write, STM browser and Context preview', () => 
       });
     });
 
-    await page.goto('/admin/memory');
+    await page.goto('/admin/memory/advanced');
     await page.getByRole('tab', { name: /会话记忆浏览/ }).click();
     await page.getByLabel(/会话 ID \(conversation_id\)/).first().fill('conv_demo_1');
     await page.getByLabel(/跳过最近 N 轮/).fill('2');
@@ -566,7 +566,7 @@ test.describe('Memory Center — Write, STM browser and Context preview', () => 
       });
     });
 
-    await page.goto('/admin/memory');
+    await page.goto('/admin/memory/advanced');
     await page.getByRole('tab', { name: /上下文预览/ }).click();
     await page.getByLabel('当前查询 (query)').fill('蓝绿部署与主题偏好');
     await page.getByLabel(/会话 ID \(conversation_id\)/).first().fill('conv_ctx_1');
@@ -604,7 +604,7 @@ test.describe('Memory Center — Write, STM browser and Context preview', () => 
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: {} }) });
     });
 
-    await page.goto('/admin/memory');
+    await page.goto('/admin/memory/advanced');
     await expect(page.getByTestId('stat-count-preferences')).toHaveText('12');
     await expect(page.getByTestId('stat-count-semantic')).toHaveText('34');
     await expect(page.getByTestId('stat-count-stm')).toHaveText('56');

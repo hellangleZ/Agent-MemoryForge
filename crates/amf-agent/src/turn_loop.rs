@@ -60,7 +60,7 @@ fn chat_history_rounds() -> i64 {
 /// - `Initial`: no prior turns before the latest user message
 ///   (`history_before` empty) — recall preferences + query-ranked semantic.
 /// - `Steady`: prior turns exist and the sliding window does not drop any of
-///   them — reuse preferences only (no semantic search, no STM read).
+///   them. Reuse preferences and refresh semantic facts for new questions.
 /// - `Compact`: the sliding window drops older turns
 ///   (`max_rounds > 0 && history_before.len() > max_rounds * 2`, or
 ///   `max_rounds == 0` which drops all history) — rebuild with preferences +
@@ -855,7 +855,7 @@ impl AgentRuntime {
                     .await;
             let memory_phase = context_builder::memory_phase_for_turn(&history_before, max_rounds);
             let exclude_recent_turns = memory_phase.exclude_recent_turns(max_rounds);
-            let prompt_messages = self
+            let (prompt_messages, memory_trace) = self
                 .build_prompt_messages(
                     &ctx,
                     &req,
@@ -1135,6 +1135,11 @@ impl AgentRuntime {
                         }
                     }
                 }
+            }
+            if let (Some(_), Some(id)) = (&answer_opt, memory_trace) {
+                self.context_hook
+                    .confirm_delivery(&ctx.tenant_id, &ctx.workspace_id, &user_id, &id)
+                    .await;
             }
         }
 

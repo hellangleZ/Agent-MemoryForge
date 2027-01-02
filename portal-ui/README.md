@@ -1,8 +1,12 @@
 # Agent-MemoryForge Portal UI
 
-Agent-MemoryForge 的现代 Web 控制台与 Agent 工作台（Next.js 15 App Router · React 18 · TypeScript · Tailwind CSS）。
+这套控制台帮助开发者接入已有 Agent，排查一次调用，修正一条记忆。登录后按账号权限显示操作。首次打开 `/workspace` 进入接入页，有成功业务调用后默认进入调用排查。
 
-面向**三层 JSON 记忆模型（3-Tier JSON Memory）**、**双时态字段（Bitemporal）**、**BY_RAG 企业用户同步**与**可运行 Agent 的对话工作台**设计，替代早期的 Cyberpunk/多层级混杂界面。
+1. **接入 Agent** · `/workspace?view=connect`。运行隔离示例。小林的偏好只对本人可见，同事能看到 15 分钟的团队回滚窗口。查看更正为 30 分钟的结果，再用当前空间的 Python 或 cURL 示例连接真实服务。
+2. **调用排查** · `/workspace?view=calls`。查看按任务选择的记忆和文档、预算取舍、来源以及调用方回报。手动试查独立标记。历史版本无法再读取时标示缺失。
+3. **记忆库** · `/workspace?view=library`。从当前调用进入来源，更正后复测原问题，或检查并清除关联内容。待确认候选、图谱发布和清理重试按权限与服务配置显示。
+
+工作空间只在顶栏切换。对话测试用于验证内置 Agent。管理员在设置中管理服务、成员和索引。详见[查询与写入说明](../docs/AGENT_EVIDENCE.zh-CN.md)。
 
 ## 核心能力
 
@@ -14,7 +18,7 @@ Agent-MemoryForge 的现代 Web 控制台与 Agent 工作台（Next.js 15 App Ro
 | `semantic` | 长期事实 (Semantic) | `project` | 工作空间共享的事实、决策、约束与契约（`category`: `fact` / `decision` / `constraint` / `contract`） |
 | `stm` | 会话摘要 (STM) | `conversation` | 按 `conversation_id` 组织的会话摘要（`summary` / `key_points` / `covers_from_turn`–`covers_to_turn`） |
 
-- **`wm` 与 `graph` / `kg` 已彻底移除**：所有检索过滤、下拉选项、统计卡片、写入表单与 TypeScript 类型中均不再出现 `wm` 或 `graph`。
+- 三层记忆都不会遍历图谱。项目关系可经授权与严格本体校验发布到 BY_RAG，图谱可辅助文档检索。
 - **Canonical `data` 与双时态展示**：检索命中按层级展示规范 `data` 字段，并附双时态时间条：
   - 发生时间 `occurred_at`（或 `occurred_from` → `occurred_to`，为空时显示 `未知`，绝不回退用 `recorded_at` 冒充）
   - 记录/更新时间 `recorded_at` / `updated_at` / `created_at`
@@ -25,7 +29,7 @@ Agent-MemoryForge 的现代 Web 控制台与 Agent 工作台（Next.js 15 App Ro
   - 检索面板支持 `entity`（关联实体）与 `relation`（关系类型）过滤。
 - **格式自动修正提示**：当 `metadata.format_repaired === true` 时展示琥珀色 `"格式已自动修正"` 徽标并展示 `metadata.format_notes`；正常条目显示 `"规范格式"`。
 
-### 2. 记忆中心 (`/admin/memory`)
+### 2. 高级管理工具 (`/admin/memory/advanced`)
 
 四个功能标签：
 
@@ -34,7 +38,9 @@ Agent-MemoryForge 的现代 Web 控制台与 Agent 工作台（Next.js 15 App Ro
 3. **写入记忆 (Write Memory)**：按层级结构化表单 + 偏好值类型编辑器（`string` / `number` / `boolean` / `json`）+ 高级原始 `data` JSON 模式（本地语法校验）。自动携带 `scope`、`tier`，STM 强制要求 `conversation_id`。写入成功展示 `entry_id` 与服务端归一化结果卡片，并提供“立即在搜索结果中查看”；失败原样展示后端 `detail`/`error`。
 4. **上下文预览 (Context Preview)**：调用 `POST /v1/memory/context` 模拟三层记忆组合效果，展示 `content`、`stable_prefix`、`dynamic_context` 与 `degraded` / `prefix_stable` / `prompt_chars` / 延迟毫秒。
 
-### 3. 用户与 BY_RAG 同步 (`/admin/users`)
+### 3. 用户与权限 (`/admin/users`)
+
+配置账号同步后才显示 BY_RAG 同步操作。
 
 - 用户表格：`is_active` 状态徽标（`启用中` / `已停用`）、角色徽标、`byrag_sync_enabled` 桥接状态徽标。
 - 单行操作：
@@ -44,12 +50,12 @@ Agent-MemoryForge 的现代 Web 控制台与 Agent 工作台（Next.js 15 App Ro
 - 顶部 **"同步用户到 BY_RAG (Sync Users)"** 弹窗：调用 `/portal/v1/admin/byrag/sync-users`，展示 `users_total`、`synced_batches/batches`、`ok` 与 `errors` 列表；HTTP 400 时给出 `AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED=true` 等网关环境变量配置提示。
 - 保留原有新建用户、角色/Tenant 编辑、密码重置、配额设置/用量展示与删除用户功能。
 
-### 4. Agent 工作台 (`/admin/chat/[agent]` 与 `/chat/[agent]`)
+### 4. 对话测试 (`/admin/chat/[agent]` 与 `/chat/[agent]`)
 
 - SSE 流式对话（`POST /v1/chat/stream`），支持 `token` / `meta` / `tool` / `step` / `error` / `done` 事件。
 - 工具调用状态徽标（运行中 / 已完成 / 失败）、停止生成（`AbortController`）、新会话、Agent 选择器。
-- 头部可编辑会话 `conversation_id` 与工作空间 `workspace_id`。
-- **记忆上下文检查器 (Memory Context Inspector)**：侧滑/侧栏抽屉，在发送消息前通过 `/v1/memory/context` 预览将注入的记忆内容（明确标注只读预览，不触发消息发送），展示 `prefix_stable` / `degraded` / `prompt_chars` 状态徽标与耗时。
+- 在对话区选择会话，使用控制台统一的工作空间。
+- 发送前可以通过 `/v1/memory/context` 手动试查。查询预览不会发给模型。发送后依照调用记录核对实际选入和回报的条目。
 
 ## API 代理说明（重要）
 
@@ -97,6 +103,8 @@ npx playwright test
 - 其他常用环境变量：`E2E_PORT`（默认 `19200`）、`E2E_SKIP_WEB_SERVER=1`、`E2E_REUSE_EXISTING_SERVER=1`、`E2E_USE_DEV_SERVER=1`。
 
 ## 目录结构
+
+- `src/components/console/` 包含接入示例、调用排查、版本更正、候选确认、严格发布与维护操作。
 
 - `src/lib/memory.ts`：3 层规范类型（`PreferenceData` / `SemanticData` / `StmData` / `MemoryRelationship`）、防御性统计与结果归一化函数、请求体构造函数。
 - `src/lib/api.ts`：带 Cookie 会话与 token 刷新的 API 客户端、用户与 BY_RAG 同步接口。

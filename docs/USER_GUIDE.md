@@ -12,13 +12,13 @@ Customer entrypoint: `docs/PRODUCT_OVERVIEW.md`.
 
 ### 0. 这是什么？适合谁？
 
-这是一个“Agent 记忆框架 + 记忆服务”的参考实现，目标是把 Agent 的 **上下文构建、记忆存取、多租户隔离、并行 multi-agent** 做成可测试、可回滚、可观测的工程化系统。
+AMF 让已有 Agent 在新会话中沿用有效的偏好和决定。开发者可以追查一次调用为什么用了某条记忆，修正来源，再用同一个问题验证。
 
-适合：
+从 Rust `simple` 和控制台的「接入 Agent」开始。隔离示例里，小林和同事都能看到 15 分钟的项目回滚窗口，只有小林看到个人偏好。把窗口更正为 30 分钟，检查新版是否生效。接入自己的服务后，用「调用排查」查看一次真实请求，用「记忆库」更正或遗忘。
 
-- 想快速搭一个能跑的 Agent（单体或 multi-agent）
-- 想把记忆能力从业务里抽离出来（SDK/Service 分层）
-- 需要 tenant/workspace 隔离，避免跨租户泄漏
+[当前产品与接口说明](AGENT_EVIDENCE.zh-CN.md) · [Rust 运行说明](../rust/README.md) · [控制台](../portal-ui/README.md)
+
+下文介绍可选的 Python 参考实现和多 Agent 示例。只使用 Rust 本地记忆时，无需启动嵌入服务或生成模型。
 
 ### 1. 你会得到什么（组件一览）
 
@@ -29,7 +29,7 @@ Customer entrypoint: `docs/PRODUCT_OVERVIEW.md`.
   - `TaskGraphOrchestrator`：动态编排（自动分解 DAG + 并行 + 合并）
   - `llm_resolver`：Azure / OpenAI-like provider wiring
   - `Memory` 抽象与 `MemoryServiceStore` adapter
-- **Memory Service**：`agent_memory_service/`（推荐入口）
+- **Memory Service**：`agent_memory_service/`（Python 参考实现）
   - `create_app()`：FastAPI app，避免 import-time 重资源初始化
   - `MemoryOrchestrator`：File-First 路由与派生索引管理
 - Optional: **Embedding Service**：`embedding_service.py`
@@ -89,7 +89,7 @@ source .venv/bin/activate
 python -m pip install -e '.[all]'
 ```
 
-#### 3.2 配置 LLM（必须二选一）
+#### 3.2 为 Python 对话示例配置 LLM
 
 **Azure OpenAI 模式**（示例）：
 
@@ -116,7 +116,7 @@ export OPENAI_BASE_URL="..."        # optional for proxies
 python embedding_service.py
 ```
 
-#### 4.2 启动 Memory Service（推荐）
+#### 4.2 启动 Python 参考服务
 
 ```bash
 uvicorn agent_memory_service.app:create_app --factory --host 0.0.0.0 --port 8001
@@ -199,12 +199,9 @@ File-First 检索通过 SQLite FTS + tenant/workspace scope 过滤完成隔离�
 
 ### 0. What is this? Who is it for?
 
-This repository provides a production-minded reference implementation of **Agent-MemoryForge + Memory Service**, focusing on:
+AMF carries effective decisions and personal preferences into the next conversation. In the Rust `simple` profile, open the console and run the isolated example. Lin and a colleague see the same 15-minute rollback window. Only Lin sees the private preference. Correct the window to 30 minutes and retry the original question.
 
-- reliable context assembly (dedup + budget trace)
-- tenant/workspace isolation
-- sequential/parallel multi-agent coordination
-- safe rollbacks via feature flags
+[Start the Rust service](../rust/README.md) and [open the portal](../portal-ui/README.md). The remaining sections cover optional Python reference components and multi-agent examples. The standalone Rust memory path requires no embedding or generation model.
 
 ### 1. Components
 
@@ -215,7 +212,7 @@ This repository provides a production-minded reference implementation of **Agent
   - `TaskGraphOrchestrator` (dynamic DAG orchestration: decompose/parallel/merge)
   - `llm_resolver` (Azure/OpenAI-like)
   - `MemoryServiceStore` adapter
-- **Memory Service**: `agent_memory_service/` (recommended entrypoint)
+- **Memory Service**: `agent_memory_service/` (Python reference service)
   - `create_app()` avoids import-time heavy initialization
   - `MemoryOrchestrator` routes File-First storage and manages derived indexes
 - Optional: **Embedding Service**: `embedding_service.py`

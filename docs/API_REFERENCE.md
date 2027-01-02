@@ -1,5 +1,21 @@
 # API Reference
 
+## Rust service and gateway
+
+The Rust service adds the following authenticated `POST /v1/memory/` operations. See [agent use, authority and examples](AGENT_EVIDENCE.zh-CN.md). Legacy FastAPI sections below describe the original interface.
+
+| Operation | Request and result |
+|---|---|
+| `context`, `build_context` | `query`, `source=auto\|memory\|documents\|both`, `budget_ms`, `require_documents`, `preview` and `record_query`. Get `trace_id`, `route`, `memory_state`, `document_state`, `selections` and `truncated`. Use `messages` for budgeted memory and `documents.items` for separate evidence |
+| `capabilities`, `demo` | Scoped deployment capabilities or a disposable offline example |
+| `traces`, `receipt` | List calls for the current identity. Report `trace_id` and the `sent_entry_ids` actually sent to the model. Previews cannot be acknowledged |
+| `passage` | `trace_id` and zero-based `index` recheck the calling user's original passage. Changed or deleted references are unavailable |
+| `write`, `list` | Optional `idempotency_key`, `source_event_id`, `derived_from`, `fact_key`, `expected_entry_id` or `expected_revision_id`. Conflicting retries and stale edits return 409. List by `entry_id`, `tier`, `lifecycle`, `limit` and `offset` |
+| `observe`, `observations`, `review` | Submit a selected statement with `author=user`, `consent=true` and `event_id`. Inspect by `job_id`. Approve or dismiss, explicitly confirming project sharing |
+| `forget`, `maintenance` | Preview by `entry_id`, then supply the returned `plan` and `confirm=true`. Inspect pending cleanup and retry by `job_id` with confirmation |
+| `graph/schema`, `graph/publish`, `graph/retract` | Admin or trusted service only. Map a live project relationship using `entry_id`, `schema_revision`, `subject_type`, `relation` and `object_type`. Preflight by default. `confirm_tenant_share=true` authorizes publication to a broader scope |
+
+
 This document describes the HTTP APIs exposed by:
 
 - Memory Service (`agent_memory_service/`)
@@ -590,8 +606,12 @@ Runs several read/search lanes in one call. `queries[]` items each describe one 
 2. **Superseded** entries (`metadata.superseded_by` non-null/non-empty) — excluded unless
    `include_superseded: true` is passed on `/read` or `/search` (also accepted inside
    `/retrieve` `queries[]` items).
-3. Default (`as_of` / `valid_at` omitted) does **not** filter on `valid_from` /
-   `valid_until` — a future-effective rule is not hidden unless you ask for a point in time.
+3. Rust `/context` defaults to the current effective time. A supplied `as_of` also sets
+   the default `valid_at`. Pass `valid_at` explicitly to query a different effective
+   time. `time_policy: "archive"` or `include_superseded: true` disables that implicit
+   effective time. `/read`, `/search` and individual `/retrieve` lanes retain their raw
+   defaults and can include scheduled entries when no effective time is supplied.
+   A scheduled replacement keeps its predecessor effective until the switch.
 
 **Two independent optional point-in-time query params** (supported on `/read`,
 `/search`, `/context`, and inside `/retrieve` `queries[]` items):
@@ -678,6 +698,9 @@ AMF_BASE_URL=http://127.0.0.1:18080 MEMORY_SERVICE_API_KEY="$MEMORY_SERVICE_API_
 ### `POST /v1/memory/context`
 
 Assembles a ready-to-use system context from the three canonical tiers.
+The Rust gateway uses whole memory items under `max_chars` by default. The
+`stable_prefix` and `dynamic_context` fields preserve the unbudgeted sections.
+`messages` and `content` are the authoritative budgeted memory.
 Legacy `include_graph`, `include_wm`, and `graph_top_k` fields on `ContextRequest` are
 **accepted-and-ignored** (old clients never get a 422 for sending them, but they never
 fetch or return `wm` / `graph` lanes — context only ever has `preferences`, `semantic`,
@@ -1197,7 +1220,7 @@ code.
 
 ### `data.documents` on `/v1/memory/context` and `/v1/memory/retrieve`
 
-When `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED=true` and `AGENT_MEMORY_BYRAG_DOCS_URL` + `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` are configured, AMF also calls `byrag-rag` `POST /api/retrieve` (retrieval only — **never** `/api/query`, zero LLM calls) and adds an optional **`data.documents`** object to the normal response:
+When `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED=true` and `AGENT_MEMORY_BYRAG_DOCS_URL` + `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` are configured and the request selects documents, AMF calls `byrag-rag` `POST /api/retrieve` (retrieval only — **never** `/api/query`, zero LLM calls) and adds an optional **`data.documents`** object to the normal response:
 
 ```json
 {
@@ -1230,9 +1253,10 @@ When `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED=true` and `AGENT_MEMORY_BYRAG_DOCS_
 }
 ```
 
-- **Memory fields are never altered by fanout**: `data.content`, `data.messages`, `data.results` and `data.backend_calls` are identical to fanout-disabled responses.
+- `data.backend_calls` counts memory requests. `document_calls` and `total_backend_calls` also expose document traffic. Both routes share the deadline. A documents-only request skips memory.
+- `document_state` is `skipped`, `complete`, `empty`, `partial` or `unavailable`. When documents are required, only `complete` succeeds. Other document outcomes return HTTP 424. A memory-only request that also requires documents returns 422.
 - **Identity headers**: for JWT callers `X-Tenant-Id`, `X-Workspace-Id` and `X-Actor-User-Id` are taken strictly from the authenticated principal (`tenant_id` claim, validated workspace, `sub`), so a caller cannot retrieve another user's/tenant's documents via body fields.
-- **Degradation rules**: if `byrag-rag` is unreachable, times out, returns non-2xx (including `400` when the tenant has not built a document corpus yet, `401` bad projection key, `403` tenant mismatch/disabled user, or `500`), the memory request still returns **200 OK** with its normal memory fields intact and:
+- Optional document retrieval can return 200 with available memory and the document failure details below.
   ```json
   "documents": {
     "enabled": true, "ok": false, "source": "byrag-rag", "degraded": true,

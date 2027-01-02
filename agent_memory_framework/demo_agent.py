@@ -40,7 +40,6 @@ _CORE_MEMORY_TOOL_NAMES = {
     "retrieve_stm_summaries",
     "retrieve_ltm_preferences",
     "search_semantic_memories",
-    "search_graph_memories",
 }
 _WORKING_MEMORY_TOOL_NAME = "manage_working_memory"
 _MEMORY_LOOKUP_HINTS = (
@@ -282,29 +281,8 @@ class DemoAgent(Agent):
             schema={
                 "description": (
                     "Search durable semantic facts only when the user explicitly asks "
-                    "about remembered facts, decisions, requirements, or project "
-                    "knowledge. Do not call for greetings or general chat."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string"},
-                        "top_k": {"type": "integer", "default": 5},
-                    },
-                    "required": ["query"],
-                },
-            },
-        )
-
-        self.tool_registry.register(
-            name="search_graph_memories",
-            func=self._tool_search_graph_memories,
-            category="memory",
-            schema={
-                "description": (
-                    "Search knowledge graph relations only when the user explicitly "
-                    "asks about remembered entity relationships or graph facts. Do not "
-                    "call for greetings or general chat."
+                    "about remembered facts, decisions, requirements, or entity "
+                    "relationships. Do not call for greetings or general chat."
                 ),
                 "parameters": {
                     "type": "object",
@@ -528,18 +506,6 @@ class DemoAgent(Agent):
             k = 5
         data = self.memory_manager.retrieve_semantic_memories(query=str(query or ""), top_k=k)
         return {"status": "success", "data": data}
-
-    def _tool_search_graph_memories(self, query: str, top_k: int = 5) -> Dict[str, Any]:
-        try:
-            k = max(1, int(top_k or 5))
-        except Exception:
-            k = 5
-        result = self.runtime.memory_client.memory_search(query=str(query or ""), top_k=k, tiers=["graph"])
-        if result.get("status") != "success":
-            return {"status": "error", "data": [], "message": result.get("message") or "graph search failed"}
-        data = result.get("data", {})
-        hits = data.get("hits", []) if isinstance(data, dict) else []
-        return {"status": "success", "data": hits}
 
     def _tool_store_ltm_preference(self, key: str, value: Any) -> Dict[str, Any]:
         return self.runtime.memory_client.store_ltm_preference(

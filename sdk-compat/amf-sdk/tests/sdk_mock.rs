@@ -145,6 +145,83 @@ async fn sdk_crud_scope_headers_and_retry() {
 }
 
 #[tokio::test]
+async fn server_context_is_scoped_and_evidence_keeps_documents_separate() {
+    let result = |data: Value| {
+        (
+            200,
+            "application/json".into(),
+            json!({"status":"success","data":data}).to_string(),
+        )
+    };
+    let messages = json!([{"role":"system","content":"15 minutes"}]);
+    let (url, captured, handle) = spawn_server(vec![
+        result(json!({"messages":messages})),
+        result(
+            json!({"messages":messages,"trace_id":"q1","document_state":"complete",
+                       "documents":{"items":[{"text":"freeze"}]}}),
+        ),
+        result(json!({"delivery":"reported"})),
+        (
+            403,
+            "application/json".into(),
+            json!({"detail":"Access denied"}).to_string(),
+        ),
+        (
+            504,
+            "application/json".into(),
+            json!({"detail":"Deadline exceeded"}).to_string(),
+        ),
+    ])
+    .await;
+    let client = MemoryClient::builder()
+        .with_url(&url)
+        .with_scope("team", "order")
+        .with_actor("lin", "user")
+        .with_retries(1)
+        .build()
+        .unwrap();
+    let mut opts = amf_sdk::BuildContextOptions::new("our decision and manual");
+    opts.max_chars = 1200;
+    opts.include_graph = true;
+    assert_eq!(
+        json!(client.build_context(opts.clone()).await.unwrap()),
+        messages
+    );
+    let envelope = client.evidence(&opts, "auto", true).await.unwrap();
+    assert_eq!(envelope["data"]["documents"]["items"][0]["text"], "freeze");
+    assert_eq!(envelope["data"]["messages"], messages);
+    assert_eq!(
+        client.receipt("q1", &["e1".into()]).await.unwrap()["data"]["delivery"],
+        "reported"
+    );
+    assert_eq!(
+        client
+            .build_context(opts.clone())
+            .await
+            .unwrap_err()
+            .status_code(),
+        Some(403)
+    );
+    let fallback = client.build_context(opts).await.unwrap();
+    assert_eq!(fallback[0]["content"], amf_sdk::SDK_MEMORY_CONTEXT_RULES);
+    let rows = captured.lock().unwrap();
+    assert_eq!(rows.len(), 5);
+    for r in rows.iter() {
+        assert_eq!(r.body["workspace_id"], "order");
+        assert_eq!(r.body["actor_user_id"], "lin");
+    }
+    assert_eq!(rows[0].path, "/v1/memory/build_context");
+    assert_eq!(rows[0].body["source"], "memory");
+    assert_eq!(rows[0].body["max_chars"], 1200);
+    assert_eq!(rows[0].body["include_graph"], false);
+    assert_eq!(rows[1].body["source"], "auto");
+    assert_eq!(rows[1].body["require_documents"], true);
+    assert_eq!(rows[2].path, "/v1/memory/receipt");
+    assert_eq!(rows[2].body["sent_entry_ids"], json!(["e1"]));
+    handle.abort();
+}
+
+#[tokio::test]
 async fn sdk_sse_stream_context_and_actor() {
     let sse = "event: meta\ndata: {\"conversation_id\":\"c1\"}\n\nevent: token\ndata: {\"token\":\"Hello\"}\n\nevent: token\ndata: {\"token\":\" world\"}\n\nevent: done\ndata: {\"status\":\"success\"}\n\n";
     let (url, _captured, handle) = spawn_server(vec![
@@ -182,7 +259,7 @@ async fn sdk_sse_stream_context_and_actor() {
     );
 
     let ctx = client
-        .build_context(amf_sdk::BuildContextOptions {
+        .build_context_locally(amf_sdk::BuildContextOptions {
             query: "fact_a".into(),
             user_id: Some("alice".into()),
             conversation_id: Some("c1".into()),
@@ -209,12 +286,28 @@ async fn sdk_three_tier_helpers_keep_native_values_and_send_canonical_params() {
     let (url, captured, handle) = spawn_server(vec![
         (200, "application/json".to_string(), ok.clone()), // store_preference number
         (200, "application/json".to_string(), ok.clone()), // store_preference string
-        (200, "application/json".to_string(), "{\"status\":\"success\",\"data\":{\"count\":7}}".to_string()), // read_preference
-        (200, "application/json".to_string(), "{\"status\":\"success\",\"data\":[]}".to_string()), // read_stm
+        (
+            200,
+            "application/json".to_string(),
+            "{\"status\":\"success\",\"data\":{\"count\":7}}".to_string(),
+        ), // read_preference
+        (
+            200,
+            "application/json".to_string(),
+            "{\"status\":\"success\",\"data\":[]}".to_string(),
+        ), // read_stm
         (200, "application/json".to_string(), ok.clone()), // write_semantic
         (200, "application/json".to_string(), ok.clone()), // memory_write with supersedes/auto_supersede/data
-        (200, "application/json".to_string(), "{\"status\":\"success\",\"data\":{\"hits\":[]}}".to_string()), // memory_search extended filters
-        (200, "application/json".to_string(), "{\"status\":\"success\",\"data\":{}}".to_string()), // memory_read extended filters
+        (
+            200,
+            "application/json".to_string(),
+            "{\"status\":\"success\",\"data\":{\"hits\":[]}}".to_string(),
+        ), // memory_search extended filters
+        (
+            200,
+            "application/json".to_string(),
+            "{\"status\":\"success\",\"data\":{}}".to_string(),
+        ), // memory_read extended filters
     ])
     .await;
 
@@ -362,7 +455,8 @@ async fn sdk_three_tier_helpers_keep_native_values_and_send_canonical_params() {
 
 #[tokio::test]
 async fn sdk_build_context_never_requests_wm_or_graph_and_renders_summary_once() {
-    let prefs = "{\"status\":\"success\",\"data\":{\"zeta\":\"last\",\"alpha\":\"first\",\"count\":15}}";
+    let prefs =
+        "{\"status\":\"success\",\"data\":{\"zeta\":\"last\",\"alpha\":\"first\",\"count\":15}}";
     let stm = json!({
         "status": "success",
         "data": [
@@ -403,7 +497,7 @@ async fn sdk_build_context_never_requests_wm_or_graph_and_renders_summary_once()
         graph_top_k: Some(9),
         ..amf_sdk::BuildContextOptions::new("fact_a")
     };
-    let ctx = client.build_context(opts).await.unwrap();
+    let ctx = client.build_context_locally(opts).await.unwrap();
     let content = ctx[0]["content"].as_str().unwrap();
 
     // Preferences sorted deterministically by key.
@@ -440,7 +534,10 @@ async fn sdk_build_context_never_requests_wm_or_graph_and_renders_summary_once()
         }
         assert_ne!(row.body["tier"], "wm", "wm tier requested: {body}");
         assert_ne!(row.body["tier"], "graph", "graph tier requested: {body}");
-        assert!(!row.path.contains("graph") && !row.path.contains("wm"), "{body}");
+        assert!(
+            !row.path.contains("graph") && !row.path.contains("wm"),
+            "{body}"
+        );
     }
     let search_tiers: Vec<&str> = rows[2]
         .body

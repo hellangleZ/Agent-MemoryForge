@@ -16,6 +16,7 @@ import {
   UserRound,
   UsersRound,
 } from 'lucide-react';
+import {postJson} from '@/lib/api';
 import { AppShell, PageHeader } from '@/components/layout/AppShell';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
@@ -89,6 +90,10 @@ function AdminUsersContent() {
   const [savingQuota, setSavingQuota] = useState(false);
   const [deletingUserId, setDeletingUserId] = useState<string>('');
   const [activeTogglingUser, setActiveTogglingUser] = useState<string>('');
+  const [syncEnabled,setSyncEnabled]=useState(false)
+  useEffect(()=>{
+    void postJson<{data:{user_sync:boolean}}>('/v1/memory/capabilities').then(res=>setSyncEnabled(res.data.user_sync)).catch(()=>setSyncEnabled(false))
+  },[])
   const [strictByragSync, setStrictByragSync] = useState(false);
   const [feedback, setFeedback] = useState<UserActionFeedback | null>(null);
   const [syncModalOpen, setSyncModalOpen] = useState(false);
@@ -406,11 +411,11 @@ function AdminUsersContent() {
   };
 
   return (
-    <AppShell variant="admin" title="用户与 BY_RAG 同步">
+    <AppShell variant="admin" title="用户与权限">
       <PageHeader
         icon={UsersRound}
-        title="用户与 BY_RAG 同步"
-        description="管理门户租户账户、启用/停用状态、角色与配额，并将用户状态批量同步到企业 BY_RAG 账户系统。"
+        title="用户与权限"
+        description="管理工作空间的账号状态、角色与配额。"
         actions={
           <>
             <Button variant="secondary" onClick={() => void loadUsers(true)} loading={refreshing}>
@@ -421,10 +426,10 @@ function AdminUsersContent() {
               <Plus className="h-4 w-4" />
               新建用户
             </Button>
-            <Button onClick={() => setSyncModalOpen(true)}>
+            {syncEnabled&&<Button onClick={() => setSyncModalOpen(true)}>
               <UserCheck className="h-4 w-4" />
-              同步用户到 BY_RAG (Sync Users)
-            </Button>
+              同步用户到 BY_RAG
+            </Button>}
           </>
         }
       />
@@ -446,7 +451,7 @@ function AdminUsersContent() {
       </div>
 
       {/* Sync options bar */}
-      <Card className="mb-6 p-4">
+      {syncEnabled&&<Card className="mb-6 p-4">
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <label className="flex cursor-pointer items-center gap-2.5 text-sm text-text-secondary">
             <input
@@ -464,7 +469,7 @@ function AdminUsersContent() {
             未勾选时先更新本地状态，BY_RAG 同步失败以琥珀色警告提示。
           </p>
         </div>
-      </Card>
+      </Card>}
 
       {/* Inline feedback */}
       {feedback && (
@@ -722,7 +727,7 @@ function AdminUsersContent() {
                     <th className="px-5 py-3 font-medium">用户 (User)</th>
                     <th className="px-3 py-3 font-medium">状态 (Status)</th>
                     <th className="px-3 py-3 font-medium">角色 (Role)</th>
-                    <th className="px-3 py-3 font-medium">BY_RAG 同步</th>
+                    {syncEnabled&&<th className="px-3 py-3 font-medium">BY_RAG 同步</th>}
                     <th className="px-3 py-3 font-medium">租户 (Tenant)</th>
                     <th className="px-3 py-3 font-medium">创建时间</th>
                     <th className="px-5 py-3 text-right font-medium">操作 (Actions)</th>
@@ -766,13 +771,13 @@ function AdminUsersContent() {
                         <td className="px-3 py-3.5">
                           <Badge variant={user.role === 'admin' ? 'info' : 'outline'}>{user.role}</Badge>
                         </td>
-                        <td className="px-3 py-3.5">
+                        {syncEnabled&&<td className="px-3 py-3.5">
                           {user.byrag_sync_enabled ? (
                             <Badge variant="success">桥接已开启</Badge>
                           ) : (
                             <Badge variant="outline">桥接未开启</Badge>
                           )}
-                        </td>
+                        </td>}
                         <td className="px-3 py-3.5 font-mono text-xs text-text-secondary">{user.tenant_id || '—'}</td>
                         <td className="px-3 py-3.5 text-xs text-text-muted">{formatDate(user.created_at)}</td>
                         <td className="px-5 py-3.5">
@@ -830,13 +835,13 @@ function AdminUsersContent() {
         </CardContent>
       </Card>
 
-      <SyncUsersModal
+      {syncEnabled&&<SyncUsersModal
         key={`${defaultSyncTenant}:${syncModalOpen}`}
         open={syncModalOpen}
         defaultTenantId={defaultSyncTenant}
         defaultWorkspaceId={workspaceDefault()}
         onClose={() => setSyncModalOpen(false)}
-      />
+      />}
     </AppShell>
   );
 }

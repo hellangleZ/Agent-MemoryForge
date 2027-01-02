@@ -79,11 +79,19 @@ def test_store_distilled_memories(monkeypatch):
     # Episodic is not persisted from distill (events should come from audit/trace evidence).
     # This preference candidate is not grounded in the user message, so it is skipped.
     assert "preferences" not in tiers
-    assert "graph" in tiers
+    assert "graph" not in tiers
+    assert len({row["source_event_id"] for _, row in client.calls}) == 1
+    semantic = [row for _, row in client.calls if row["tier"] == "semantic"]
+    assert len({row["idempotency_key"] for row in semantic}) == 2
+    assert semantic[1]["data"]["relationship"] == {
+        "subject": "project_alpha",
+        "relation": "has_contract",
+        "object": "service_contract",
+    }
     assert "kg_relation" not in tiers
     assert summary["written"]["stm"] == 1
-    assert summary["written"]["semantic"] == 1
-    assert summary["written"]["graph"] == 1
+    assert summary["written"]["semantic"] == 2
+    assert summary["written"]["graph"] == 0
     assert summary["skipped"]["preferences.no_user_evidence"] == 1
 
 

@@ -1,4 +1,7 @@
 mod auth;
+mod control;
+mod evidence;
+mod journal;
 mod runtime_init;
 
 use crate::auth::Claims;
@@ -318,6 +321,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/memory/write", post(write_handler))
         .route("/v1/memory/search", post(search_handler))
         .route("/v1/memory/read", post(read_handler))
+        .route("/v1/memory/list", post(list_handler))
+        .route("/v1/memory/demo", post(control::handler))
+        .route("/v1/memory/traces", post(control::handler))
+        .route("/v1/memory/passage", post(control::handler))
+        .route("/v1/memory/receipt", post(control::handler))
+        .route("/v1/memory/observe", post(control::handler))
+        .route("/v1/memory/observations", post(control::handler))
+        .route("/v1/memory/review", post(control::handler))
+        .route("/v1/memory/forget", post(control::handler))
+        .route("/v1/memory/maintenance", post(control::handler))
+        .route("/v1/memory/graph/schema", post(control::handler))
+        .route("/v1/memory/graph/publish", post(control::handler))
+        .route("/v1/memory/graph/retract", post(control::handler))
+        .route("/v1/memory/capabilities", post(control::handler))
         .route("/v1/memory/get", post(get_handler))
         .route("/v1/memory/stats", post(stats_handler))
         .route("/v1/memory/index/rebuild", post(rebuild_handler))
@@ -1526,13 +1543,26 @@ async fn dispatch_value(state: &AppState, path: &str, body: Value) -> Result<Res
         .await
         .map(upstream_pair_into_response);
     }
-    let data = local_dispatch(state, path, body).await?;
+    let data = if path == "/v1/memory/delete" {
+        control::delete(state, body).await?
+    } else {
+        local_dispatch(state, path, body).await?
+    };
     Ok(Json(success_json(data)).into_response())
 }
 
 async fn local_dispatch(state: &AppState, path: &str, body: Value) -> Result<Value, ApiError> {
     let backend = state.backend.as_backend();
     let res: Result<Value, BackendError> = match path {
+        "/v1/memory/list" => match &state.backend {
+            MemoryBackendHandle::Local(b) => {
+                let b = b.clone();
+                tokio::task::spawn_blocking(move || b.list(&body))
+                    .await
+                    .map_err(|_| ApiError::new(500, "inventory failed"))?
+            }
+            MemoryBackendHandle::Byrag(b) => b.list(body).await,
+        },
         "/v1/memory/write" => {
             let req: WriteRequest =
                 serde_json::from_value(body).map_err(|e| ApiError::new(422, e.to_string()))?;
@@ -1879,7 +1909,7 @@ async fn write_impl(state: &AppState, ctx: &Ctx, raw: &[u8]) -> Result<Response,
         return Ok(upstream_pair_into_response((status, body_val)));
     }
 
-    let data = local_dispatch(state, "/v1/memory/write", payload).await?;
+    let data = control::save(state, payload).await?;
     if !ctx.is_service_key {
         let written_path = data.get("path").cloned().unwrap_or(Value::Null);
         record_gateway_write_observability(
@@ -2153,6 +2183,7 @@ macro_rules! simple_post_handler {
     };
 }
 
+simple_post_handler!(list_handler, "/v1/memory/list");
 simple_post_handler!(read_handler, "/v1/memory/read");
 simple_post_handler!(get_handler, "/v1/memory/get");
 simple_post_handler!(delete_handler, "/v1/memory/delete");
@@ -2165,16 +2196,12 @@ async fn retrieve_handler(
     raw: axum::body::Bytes,
 ) -> Response {
     match retrieve_impl(&state, &ctx, &raw).await {
-        Ok((r, identity, query)) => attach_documents_if_enabled(r, &identity, &query).await,
+        Ok(r) => r,
         Err(e) => e.into_response(),
     }
 }
 
-async fn retrieve_impl(
-    state: &AppState,
-    ctx: &Ctx,
-    raw: &[u8],
-) -> Result<(Response, DocsCallerIdentity, String), ApiError> {
+async fn retrieve_impl(state: &AppState, ctx: &Ctx, raw: &[u8]) -> Result<Response, ApiError> {
     let mut val = parse_body(raw)?;
     reject_removed_tiers(&val, "/v1/memory/retrieve")?;
     let mut p = ctx.principal.clone();
@@ -2219,8 +2246,7 @@ async fn retrieve_impl(
         })
         .unwrap_or("")
         .to_string();
-    let resp = dispatch_value(state, "/v1/memory/retrieve", val).await?;
-    Ok((resp, docs_identity, docs_query))
+    evidence::run(state, docs_identity, "/v1/memory/retrieve", docs_query, val).await
 }
 
 async fn status_handler(
@@ -2377,40 +2403,6 @@ fn docs_caller_identity(ctx: &Ctx, p: &AuthPrincipal, val: &Value) -> DocsCaller
     }
 }
 
-async fn attach_documents_if_enabled(
-    resp: Response,
-    identity: &DocsCallerIdentity,
-    question: &str,
-) -> Response {
-    let Some(client) = ByragDocsClient::from_env() else {
-        return resp;
-    };
-    if !resp.status().is_success() {
-        return resp;
-    }
-    let (parts, body) = resp.into_parts();
-    let bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => {
-            return Response::from_parts(parts, axum::body::Body::empty());
-        }
-    };
-    let mut val: Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(_) => return Response::from_parts(parts, axum::body::Body::from(bytes)),
-    };
-    let docs = client.fetch_documents(identity, question).await;
-    if let Some(obj) = val.get_mut("data").and_then(Value::as_object_mut) {
-        obj.entry("documents".to_string()).or_insert(docs);
-    } else if let Some(obj) = val.as_object_mut() {
-        obj.entry("documents".to_string()).or_insert(docs);
-    }
-    let encoded = serde_json::to_vec(&val).unwrap_or_else(|_| bytes.to_vec());
-    let mut out = Response::from_parts(parts, axum::body::Body::from(encoded));
-    out.headers_mut().remove(axum::http::header::CONTENT_LENGTH);
-    out
-}
-
 async fn context_handler(
     State(state): State<AppState>,
     axum::extract::Extension(ctx): axum::extract::Extension<Ctx>,
@@ -2418,7 +2410,7 @@ async fn context_handler(
     raw: axum::body::Bytes,
 ) -> Response {
     match context_impl(&state, &ctx, &raw, uri.path()).await {
-        Ok((r, identity, query)) => attach_documents_if_enabled(r, &identity, &query).await,
+        Ok(r) => r,
         Err(e) => e.into_response(),
     }
 }
@@ -2428,7 +2420,7 @@ async fn context_impl(
     ctx: &Ctx,
     raw: &[u8],
     incoming_path: &str,
-) -> Result<(Response, DocsCallerIdentity, String), ApiError> {
+) -> Result<Response, ApiError> {
     let mut val = parse_body(raw)?;
     let mut p = ctx.principal.clone();
     if !ctx.is_service_key {
@@ -2488,6 +2480,9 @@ async fn context_impl(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if actor_present && requested_uid.is_none() {
+            val["user_id"] = val["actor_user_id"].clone();
+        }
         if !actor_present {
             if let Some(uid) = requested_uid {
                 val["actor_user_id"] = Value::String(uid);
@@ -2507,6 +2502,14 @@ async fn context_impl(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    evidence::run(state, docs_identity, incoming_path, docs_query, val).await
+}
+
+async fn context_memory(
+    state: &AppState,
+    incoming_path: &str,
+    val: Value,
+) -> Result<Response, ApiError> {
     if let Some(GatewayUpstream::Http {
         base_url,
         service_key,
@@ -2529,8 +2532,7 @@ async fn context_impl(
             Some(forward_body),
         )
         .await
-        .map(upstream_pair_into_response)
-        .map(|r| (r, docs_identity.clone(), docs_query.clone()));
+        .map(upstream_pair_into_response);
     }
 
     let req: ContextRequest =
@@ -2548,22 +2550,7 @@ async fn context_impl(
             .map_err(|e| ApiError::from_backend(&e))?,
     };
     amf_metrics::METRICS.inc_counter("build_context_calls");
-    Ok((
-        Json(success_json(json!({
-            "messages": result.messages,
-            "content": result.content,
-            "backend_calls": result.backend_calls,
-            "prefix_stable": result.prefix_stable,
-            "prompt_chars": result.prompt_chars,
-            "degraded": result.degraded,
-            "state": result.state,
-            "stable_prefix": result.stable_prefix,
-            "dynamic_context": result.dynamic_context,
-        })))
-        .into_response(),
-        docs_identity,
-        docs_query,
-    ))
+    Ok(Json(success_json(json!(result))).into_response())
 }
 
 pub fn normalize_base_url(raw: &str) -> String {

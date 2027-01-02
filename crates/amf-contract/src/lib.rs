@@ -494,6 +494,8 @@ impl Default for ContextData {
             state: default_context_state(),
             stable_prefix: String::new(),
             dynamic_context: String::new(),
+            truncated: false,
+            selections: Vec::new(),
         }
     }
 }
@@ -526,6 +528,12 @@ pub struct ContextData {
     /// `## Conversation History Summary` chronological STM chunks); place after conversation history.
     #[serde(default)]
     pub dynamic_context: String,
+    /// True when the combined context could not include every assembled item.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Decisions for this request. Never assume an external caller sent the returned messages.
+    #[serde(default)]
+    pub selections: Vec<Value>,
 }
 
 fn default_context_state() -> String {

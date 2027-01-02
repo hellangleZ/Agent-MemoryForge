@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import sys
@@ -10,9 +11,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+if not __package__ and str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dotenv import load_dotenv
 
@@ -220,6 +220,10 @@ def _store_distilled_memories(*, base_url: str, job, result) -> Dict[str, Any]:
         client.actor_user_id = job.user_id
         client.actor_role = "user"
 
+    # Match the Rust worker's durable origin across retries and redeliveries.
+    parts = (job.tenant_id, job.workspace_id, job.user_id, job.conversation_id, job.round_id)
+    event_id = hashlib.sha256(b"".join(str(p).encode() + b"\0" for p in parts)).hexdigest()
+
     semantic_min_importance = _float_env("MEMORY_DISTILL_SEMANTIC_MIN_IMPORTANCE", 0.6)
     require_user_grounding = _bool_env("MEMORY_DISTILL_REQUIRE_USER_GROUNDING", True)
     graph_min_confidence = _float_env("MEMORY_DISTILL_GRAPH_MIN_CONFIDENCE", 0.6)
@@ -257,6 +261,27 @@ def _store_distilled_memories(*, base_url: str, job, result) -> Dict[str, Any]:
         skipped = summary["skipped"]
         skipped[reason] = int(skipped.get(reason, 0)) + int(count)
 
+    def _submit_fact(text, metadata, relationship=None):
+        # A reviewed relationship lives on a project semantic record. Only the
+        # authorized publication API can expand its scope to the tenant graph.
+        data = {"text": text, "source": "distill"}
+        if relationship:
+            data["relationship"] = relationship
+        outcome = client.memory_write(
+            tier="semantic",
+            scope="project",
+            target="daily",
+            content=text,
+            metadata=metadata,
+            data=data,
+            source_event_id=event_id,
+            idempotency_key=hashlib.sha256(f"{event_id}\0{text}".encode()).hexdigest(),
+        )
+        if (outcome or {}).get("data", {}).get("candidate"):
+            _skipped("semantic.awaiting_confirmation")
+        else:
+            _written("semantic")
+
     # STM summary
     if result.stm_summary:
         stm_summary = result.stm_summary if isinstance(result.stm_summary, dict) else {}
@@ -293,6 +318,7 @@ def _store_distilled_memories(*, base_url: str, job, result) -> Dict[str, Any]:
                 conversation_id=job.conversation_id,
                 content=content,
                 metadata=stm_metadata,
+                source_event_id=event_id,
             )
             _written("stm")
         else:
@@ -333,14 +359,7 @@ def _store_distilled_memories(*, base_url: str, job, result) -> Dict[str, Any]:
             ):
                 _skipped("semantic.safety_filter")
                 continue
-            client.memory_write(
-                tier="semantic",
-                scope="project",
-                target="daily",
-                content=text,
-                metadata=metadata,
-            )
-            _written("semantic")
+            _submit_fact(text, metadata)
     elif result.semantic_facts:
         _skipped("semantic.durable_not_allowed", len(result.semantic_facts))
 
@@ -378,7 +397,9 @@ def _store_distilled_memories(*, base_url: str, job, result) -> Dict[str, Any]:
                 tier="preferences",
                 scope="user",
                 target="preferences",
+                source_event_id=event_id,
                 content=f"{key}: {value}",
+                data={"key": key, "value": value},
                 metadata={
                     "user_id": job.user_id,
                     "key": key,
@@ -398,7 +419,7 @@ def _store_distilled_memories(*, base_url: str, job, result) -> Dict[str, Any]:
         elif pref_require_confirm:
             _skipped("preferences.confirmation_required", len(result.preferences))
 
-    # KG relations (optional; can be disabled operationally by not running Neo4j)
+    # Older extractors may emit separate relationship candidates.
     if allow_durable_distill:
         for rel in result.kg_relations:
             subject = (rel.get("subject") or "").strip()
@@ -439,14 +460,11 @@ def _store_distilled_memories(*, base_url: str, job, result) -> Dict[str, Any]:
             ):
                 _skipped("graph.safety_filter")
                 continue
-            client.memory_write(
-                tier="graph",
-                scope="project",
-                target="graph",
-                content=rel_text,
-                metadata=rel_metadata,
+            _submit_fact(
+                rel_text,
+                rel_metadata,
+                {"subject": subject, "relation": relation, "object": obj},
             )
-            _written("graph")
     elif result.kg_relations:
         _skipped("graph.durable_not_allowed", len(result.kg_relations))
 

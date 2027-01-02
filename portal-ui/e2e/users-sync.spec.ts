@@ -65,6 +65,8 @@ async function setupUserMocks(page: Page, options: SyncMocksOptions = {}) {
     localStorage.setItem('portal_workspace_id', 'ws_default');
   });
 
+  await page.route('**/v1/memory/capabilities', route =>
+    route.fulfill({ json: { status: 'success', data: { user_sync: true } } }));
   await page.route('**/portal/v1/**', async (route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -212,7 +214,7 @@ test.describe('Users & BY_RAG Sync', () => {
     await setupUserMocks(page);
     await page.goto('/admin/users');
 
-    await expect(page.getByRole('heading', { name: '用户与 BY_RAG 同步', level: 2 })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '用户与权限', level: 2 })).toBeVisible();
     const aliceRow = page.getByTestId('user-row-alice');
     const bobRow = page.getByTestId('user-row-bob');
 
@@ -367,7 +369,7 @@ test.describe('Users & BY_RAG Sync', () => {
         body: JSON.stringify({ data: { preferences: { count: 1 }, semantic: { count: 2 }, stm: { count: 3 } } }),
       });
     });
-    await page.goto('/admin/memory');
+    await page.goto('/admin/memory/advanced');
     const options = await page.getByLabel('Memory tier').locator('option').evaluateAll((els) =>
       els.map((e) => (e as HTMLOptionElement).value)
     );

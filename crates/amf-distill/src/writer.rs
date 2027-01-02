@@ -639,6 +639,13 @@ pub async fn store_distilled_memories(
     job: &DistillJob,
     result: &DistillResult,
 ) -> anyhow::Result<Value> {
+    let event_id = content_hash_hex(&[
+        &job.tenant_id,
+        &job.workspace_id,
+        &job.user_id,
+        &job.conversation_id,
+        &job.round_id.to_string(),
+    ]);
     let semantic_min_importance = env_f64("MEMORY_DISTILL_SEMANTIC_MIN_IMPORTANCE", 0.6);
     let require_user_grounding = env_bool("MEMORY_DISTILL_REQUIRE_USER_GROUNDING", true);
     let store_prefs = env_bool("MEMORY_DISTILL_STORE_PREFERENCES", true);
@@ -696,6 +703,7 @@ pub async fn store_distilled_memories(
             meta.insert("conversation_id".into(), json!(job.conversation_id));
             meta.insert("round_id".into(), json!(job.round_id));
             meta.insert("source".into(), json!("distill"));
+            meta.insert("source_event_id".into(), json!(event_id));
             if should_persist_distilled_memory(&content, &meta, &user_refs, false) {
                 // Read existing STM chunks for this (tenant, workspace, conversation, owner) to
                 // deterministically compute the next non-overlapping turn range.
@@ -805,6 +813,7 @@ pub async fn store_distilled_memories(
                     out_meta.insert("conversation_id".into(), json!(job.conversation_id));
                     out_meta.insert("round_id".into(), json!(job.round_id));
                     out_meta.insert("source".into(), json!("distill"));
+                    out_meta.insert("source_event_id".into(), json!(event_id));
                     out_meta.insert("distill_dedupe".into(), json!(dedupe));
                     // Mirror canonical fields at top-level metadata.
                     for (k, v) in &stm_data {
@@ -885,6 +894,7 @@ pub async fn store_distilled_memories(
             meta.insert("conversation_id".into(), json!(job.conversation_id));
             meta.insert("round_id".into(), json!(job.round_id));
             meta.insert("source".into(), json!("distill"));
+            meta.insert("source_event_id".into(), json!(event_id));
             meta.insert("category".into(), json!(category));
             meta.insert("importance".into(), json!(importance));
             meta.insert("tags".into(), json!(tags));
@@ -920,7 +930,7 @@ pub async fn store_distilled_memories(
             data.insert("valid_until".into(), valid_until.clone());
             data.insert("relationship".into(), relationship.clone());
 
-            backend
+            let outcome = backend
                 .write(WriteRequest {
                     tenant_id: job.tenant_id.clone(),
                     workspace_id: job.workspace_id.clone(),
@@ -941,7 +951,11 @@ pub async fn store_distilled_memories(
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            bump_written("semantic");
+            if outcome["candidate"] == true {
+                add_skip("semantic.awaiting_confirmation", 1);
+            } else {
+                bump_written("semantic");
+            }
         }
     } else if !result.semantic_facts.is_empty() {
         add_skip(
@@ -996,6 +1010,7 @@ pub async fn store_distilled_memories(
             meta.insert("value".into(), value.clone());
             meta.insert("confidence".into(), json!(conf));
             meta.insert("source".into(), json!("distill"));
+            meta.insert("source_event_id".into(), json!(event_id));
             meta.insert("conversation_id".into(), json!(job.conversation_id));
             meta.insert("round_id".into(), json!(job.round_id));
             if !valid_from.is_null() {

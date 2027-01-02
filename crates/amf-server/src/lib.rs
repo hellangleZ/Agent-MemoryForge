@@ -198,7 +198,10 @@ impl McpServer {
                 "memory_context",
                 "Build scoped memory context for a query from the 3 canonical tiers: `preferences` (cache-stable key->JSON value block returned as `stable_prefix`), `semantic` (query-ranked text facts/constraints/decisions/contracts in `dynamic_context`), and `stm` (chronological conversation summary chunks in `dynamic_context`). Supports bitemporal filters `as_of`/`valid_at`/`include_superseded` and `exclude_recent_turns` for STM non-overlap.",
                 json!({
-                    "query": str_prop("Search/context query"),
+                    "query": str_prop("Your task or question. Memory carries preferences and decisions. Cite document evidence separately."),
+                    "source": {"type":"string","enum":["auto","memory","documents","both"],"description":"Default auto. Memory never traverses a graph."},
+                    "budget_ms": int_prop("Total budget for both evidence sources"),
+                    "require_documents": {"type":"boolean","description":"Require complete document evidence for this task"},
                     "conversation_id": str_prop("Conversation scope (defaults to MEMORY_CONVERSATION_ID); STM summaries are scoped to it"),
                     "task_id": str_prop("Optional legacy metadata tag (accepted for compatibility; the wm memory tier was removed)"),
                     "user_id": str_prop("User scope (defaults to MEMORY_USER_ID)"),
@@ -226,6 +229,11 @@ impl McpServer {
                 json!({
                     "tier": tier_prop(),
                     "content": str_prop("Text content to store (fallback when data is not supplied)"),
+                    "idempotency_key": str_prop("Stable ID for retries of the same write"),
+                    "fact_key": str_prop("Key for a single-valued shared decision"),
+                    "expected_entry_id": str_prop("Exact entry version to correct"),
+                    "source_event_id": str_prop("Original event for provenance and forgetting"),
+                    "derived_from": string_array_prop("Entry IDs this item was derived from"),
                     "scope": str_prop("Memory scope (e.g. project, user)"),
                     "key": str_prop("Preference key (preferences tier)"),
                     "value": {"description": "Preference value as native JSON (string, number, boolean, object, or array)"},

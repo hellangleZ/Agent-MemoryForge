@@ -14,6 +14,8 @@ pub const ENV_DOCS_URL: &str = "AGENT_MEMORY_BYRAG_DOCS_URL";
 pub const ENV_PROJECTION_KEY: &str = "AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY";
 pub const ENV_DOCS_TIMEOUT_MS: &str = "AGENT_MEMORY_BYRAG_DOCS_TIMEOUT_MS";
 pub const ENV_DOCS_TOP_K: &str = "AGENT_MEMORY_BYRAG_DOCS_TOP_K";
+pub const ENV_DOCS_GRAPH: &str = "AGENT_MEMORY_BYRAG_DOCS_GRAPH_ENABLED";
+pub const ENV_DOCS_RERANK: &str = "AGENT_MEMORY_BYRAG_DOCS_RERANK_ENABLED";
 
 pub const DEFAULT_DOCS_TIMEOUT_MS: u64 = 2000;
 pub const MAX_DOCS_TIMEOUT_MS: u64 = 15_000;
@@ -35,6 +37,8 @@ pub struct ByragDocsConfig {
     pub projection_key: String,
     pub timeout: Duration,
     pub top_k: u32,
+    pub use_graph: Option<bool>,
+    pub use_rerank: Option<bool>,
 }
 
 impl std::fmt::Debug for ByragDocsConfig {
@@ -82,6 +86,12 @@ impl ByragDocsConfig {
             projection_key,
             timeout: Duration::from_millis(timeout_ms),
             top_k,
+            use_graph: get(ENV_DOCS_GRAPH)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| truthy(Some(&s))),
+            use_rerank: get(ENV_DOCS_RERANK)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| truthy(Some(&s))),
         })
     }
 }
@@ -101,6 +111,123 @@ pub struct ByragDocsClient {
 impl ByragDocsClient {
     pub fn from_env() -> Option<Self> {
         Self::new(ByragDocsConfig::from_env()?)
+    }
+
+    /// Fact publication is independent of document retrieval and memory storage.
+    pub fn for_graph() -> Option<Self> {
+        if !truthy(
+            std::env::var("AGENT_MEMORY_BYRAG_GRAPH_WRITE_ENABLED")
+                .ok()
+                .as_deref(),
+        ) {
+            return None;
+        }
+        let config = ByragDocsConfig::from_lookup(|key| match key {
+            ENV_DOCS_FANOUT_ENABLED => Some("1".into()),
+            ENV_DOCS_URL => std::env::var("AGENT_MEMORY_BYRAG_RAG_URL")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| std::env::var(key).ok()),
+            k => std::env::var(k).ok(),
+        })?;
+        Self::new(config)
+    }
+
+    fn scoped(
+        &self,
+        req: reqwest::RequestBuilder,
+        identity: &DocsCallerIdentity,
+    ) -> reqwest::RequestBuilder {
+        let req = req
+            .header("X-Byrag-Tenant-Key", &self.config.projection_key)
+            .header("X-Tenant-Id", identity.tenant_id.trim())
+            .header("X-Workspace-Id", identity.workspace_id.trim());
+        if let Some(actor) = identity
+            .actor_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            req.header("X-Actor-User-Id", actor)
+        } else {
+            req
+        }
+    }
+
+    /// Validate a citation again before showing it in a historical trace.
+    pub async fn passage(
+        &self,
+        identity: &DocsCallerIdentity,
+        id: &str,
+        revision: &str,
+    ) -> Result<Value, (u16, String)> {
+        use sha2::{Digest, Sha256};
+        let req = self
+            .http
+            .post(format!("{}/api/passage", self.config.base_url));
+        let res = self
+            .scoped(req, identity)
+            .json(&json!({"id":id,"passage_revision":revision}))
+            .send()
+            .await
+            .map_err(|_| (503, "Document service unavailable".to_string()))?;
+        let missing = || (410, "Cited document version unavailable".to_string());
+        if matches!(res.status().as_u16(), 404 | 409 | 410) {
+            return Err(missing());
+        }
+        if !res.status().is_success() {
+            return Err((502, "Unable to verify document version".into()));
+        }
+        let val = res
+            .json::<Value>()
+            .await
+            .map_err(|_| (502, "Invalid passage response".into()))?;
+        let text = val["text"].as_str().ok_or_else(missing)?;
+        if val["id"] != id
+            || val["passage_revision"] != revision
+            || format!("{:x}", Sha256::digest(text.as_bytes())) != revision
+        {
+            return Err(missing());
+        }
+        Ok(json!({"id":id,"text":text,"source":val["source"],"passage_revision":revision}))
+    }
+
+    pub async fn fact_request(
+        &self,
+        identity: &DocsCallerIdentity,
+        action: &str,
+        body: &Value,
+    ) -> Result<Value, (u16, String)> {
+        let method = match action {
+            "schema" => reqwest::Method::GET,
+            "publish" | "retract" => reqwest::Method::POST,
+            _ => return Err((422, "Unknown graph operation".into())),
+        };
+        let url = format!("{}/graph/facts/{action}", self.config.base_url);
+        let mut req = self.scoped(self.http.request(method, url), identity);
+        if action != "schema" {
+            req = req.json(body);
+        }
+        let res = req
+            .send()
+            .await
+            .map_err(|_| (503, "Fact service unavailable".to_string()))?;
+        let status = res.status().as_u16();
+        let json = res
+            .json::<Value>()
+            .await
+            .map_err(|_| (502, "Invalid fact service response".to_owned()))?;
+        if !(200..300).contains(&status) {
+            let detail = if matches!(status, 409 | 422) {
+                json["detail"]
+                    .as_str()
+                    .unwrap_or("Review ontology and fact")
+            } else {
+                "Fact service unavailable or access denied"
+            };
+            return Err((status, detail.to_owned()));
+        }
+        Ok(json)
     }
 
     pub fn new(config: ByragDocsConfig) -> Option<Self> {
@@ -125,23 +252,18 @@ impl ByragDocsClient {
             return docs_unavailable("empty_query_or_tenant");
         }
         let top_k = self.config.top_k;
-        let body = json!({"question": q, "top_k": top_k});
-        let url = format!("{}/api/retrieve", self.config.base_url);
-        let mut req = self
-            .http
-            .post(&url)
-            .header("X-Byrag-Tenant-Key", &self.config.projection_key)
-            .header("X-Tenant-Id", identity.tenant_id.trim())
-            .header("X-Workspace-Id", identity.workspace_id.trim())
-            .json(&body);
-        if let Some(actor) = identity
-            .actor_user_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            req = req.header("X-Actor-User-Id", actor);
+        let mut body = json!({"question": q, "top_k": top_k,"use_bm25":true});
+        if let Some(enabled) = self.config.use_graph {
+            body["use_graph"] = json!(enabled);
         }
+        if let Some(enabled) = self.config.use_rerank {
+            body["use_rerank"] = json!(enabled);
+        }
+        if self.config.use_graph.is_some() || self.config.use_rerank.is_some() {
+            body["auto_route"] = json!(false);
+        }
+        let url = format!("{}/api/retrieve", self.config.base_url);
+        let req = self.scoped(self.http.post(&url), identity).json(&body);
 
         let fut = async { req.send().await };
         let send_result = match tokio::time::timeout(self.config.timeout, fut).await {
@@ -187,18 +309,35 @@ impl ByragDocsClient {
             Ok(v) => v,
             Err(_) => return docs_unavailable("invalid_json"),
         };
-        let sources = val
-            .get("source_documents")
-            .and_then(Value::as_array)
+        let Some(sources) = val.get("source_documents").and_then(Value::as_array) else {
+            return docs_unavailable("invalid_evidence");
+        };
+        let errors = val["channel_errors"]
+            .as_array()
             .cloned()
             .unwrap_or_default();
+        let issues = !errors.is_empty()
+            || val["degraded"] == true
+            || matches!(
+                val["evidence_status"].as_str(),
+                Some("partial" | "unavailable")
+            );
+        let state = match (sources.is_empty(), issues) {
+            (true, true) => "unavailable",
+            (true, false) => "empty",
+            (false, true) => "partial",
+            (false, false) => "complete",
+        };
         let mut items = Vec::with_capacity(sources.len());
-        for doc in &sources {
+        for doc in sources {
             let text = doc
                 .get("text")
                 .or_else(|| doc.get("content"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            if text.trim().is_empty() {
+                return docs_unavailable("invalid_passage");
+            }
             let score = doc
                 .get("rerank_score")
                 .and_then(Value::as_f64)
@@ -208,6 +347,9 @@ impl ByragDocsClient {
             items.push(json!({
                 "text": text,
                 "content": text,
+                "document_id":doc["document_id"], "chunk_index":doc["chunk_index"],
+                "passage_revision":doc["passage_revision"],
+                "matched_via":doc["matched_via"],
                 "source": doc.get("source").cloned().unwrap_or(Value::Null),
                 "score": score,
                 "id": doc.get("id").cloned().unwrap_or(Value::Null),
@@ -215,23 +357,27 @@ impl ByragDocsClient {
         }
         json!({
             "enabled": true,
-            "ok": true,
+            "ok": state!="unavailable",
             "source": "byrag-rag",
-            "degraded": false,
+            "degraded": issues,
+            "evidence_status":state,
+            "channels_used":val["channels_used"],
+            "channel_errors":errors,
             "count": items.len(),
             "items": items,
             "source_documents": sources,
             "graph_context": val.get("graph_context").cloned().unwrap_or(Value::Null),
-            "reason": Value::Null,
-            "warnings": [],
+            "reason": issues.then_some("channel_failure"),
+            "warnings": errors,
         })
     }
 }
 
-fn docs_unavailable(reason: &str) -> Value {
+pub fn docs_unavailable(reason: &str) -> Value {
     json!({
         "enabled": true,
         "ok": false,
+        "evidence_status":"unavailable",
         "source": "byrag-rag",
         "degraded": true,
         "count": 0,
@@ -259,12 +405,16 @@ mod tests {
             ENV_DOCS_URL => Some("http://docs.local:8000/".into()),
             ENV_PROJECTION_KEY => Some("super-secret-projection-key".into()),
             ENV_DOCS_TIMEOUT_MS => Some("999999".into()),
+            ENV_DOCS_GRAPH => Some(String::new()),
+            ENV_DOCS_RERANK => Some("false".into()),
             _ => None,
         })
         .expect("enabled config");
         assert_eq!(cfg.base_url, "http://docs.local:8000");
         assert_eq!(cfg.timeout.as_millis(), u128::from(MAX_DOCS_TIMEOUT_MS));
         assert_eq!(cfg.top_k, DEFAULT_DOCS_TOP_K);
+        assert_eq!(cfg.use_graph, None);
+        assert_eq!(cfg.use_rerank, Some(false));
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("super-secret-projection-key"), "{dbg}");
     }

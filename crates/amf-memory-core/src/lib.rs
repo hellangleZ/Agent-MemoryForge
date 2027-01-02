@@ -9,9 +9,10 @@ mod planner;
 pub use byrag::ByragHttpBackend;
 pub use context::{
     build_context_for, build_context_for_with_timeout_ms, build_degraded_shell,
-    clamp_context_retrieve_timeout_ms, clean_context_text_public, context_retrieve_timeout_ms,
-    context_retrieve_timeout_ms_from, format_context, DEFAULT_BYRAG_RETRIEVE_TIMEOUT_MS,
-    MAX_BYRAG_RETRIEVE_TIMEOUT_MS, MIN_BYRAG_RETRIEVE_TIMEOUT_MS,
+    clamp_context_retrieve_timeout_ms, clean_context_text_public, conflicting_measure,
+    context_retrieve_timeout_ms, context_retrieve_timeout_ms_from, format_context,
+    DEFAULT_BYRAG_RETRIEVE_TIMEOUT_MS, MAX_BYRAG_RETRIEVE_TIMEOUT_MS,
+    MIN_BYRAG_RETRIEVE_TIMEOUT_MS,
 };
 pub use local::key_mapping;
 pub use local::pgvector;
