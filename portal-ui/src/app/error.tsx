@@ -22,7 +22,7 @@ export default function Error({ error, reset }: ErrorProps) {
   }, [error]);
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gray-50 dark:bg-gray-900">
+    <div className="min-h-screen flex items-center justify-center console-page">
       <div className="text-center px-6">
         <div className="text-red-500 mb-6">
           <svg
@@ -39,15 +39,15 @@ export default function Error({ error, reset }: ErrorProps) {
             />
           </svg>
         </div>
-        <h1 className="text-2xl font-bold text-gray-900 dark:text-white mb-3">
+        <h1 className="text-2xl font-bold text-text-primary mb-3">
           Application Error
         </h1>
-        <p className="text-gray-600 dark:text-gray-400 mb-6 max-w-md">
+        <p className="text-text-secondary mb-6 max-w-md">
           We apologize for the inconvenience. An unexpected error has occurred.
         </p>
         {process.env.NODE_ENV !== 'production' && (
           <div className="mb-6 text-left max-w-lg mx-auto">
-            <pre className="text-xs bg-gray-100 dark:bg-gray-800 p-4 rounded overflow-auto max-h-[200px] text-red-600 dark:text-red-400">
+            <pre className="text-xs bg-muted p-4 rounded overflow-auto max-h-[200px] text-red-600 dark:text-red-400">
               {error.message}
               {error.stack && (
                 <>
@@ -61,13 +61,13 @@ export default function Error({ error, reset }: ErrorProps) {
         <div className="flex gap-4 justify-center">
           <button
             onClick={reset}
-            className="px-6 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600 transition-colors font-medium"
+            className="px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors font-medium"
           >
             Try again
           </button>
           <button
             onClick={() => (window.location.href = '/')}
-            className="px-6 py-2 bg-gray-200 dark:bg-gray-700 text-gray-900 dark:text-white rounded-lg hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors font-medium"
+            className="px-6 py-2 bg-gray-200 dark:bg-gray-700 text-text-primary rounded-lg hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors font-medium"
           >
             Go home
           </button>

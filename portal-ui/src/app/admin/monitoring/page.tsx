@@ -12,11 +12,10 @@ import {
   Search,
   ShieldAlert,
 } from 'lucide-react';
-import { Sidebar } from '@/components/Sidebar';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Card, CardContent, CardHeader } from '@/components/ui/Card';
-import { ToastProvider, useToast } from '@/components/ui/Toast';
+import { useToast } from '@/components/ui/Toast';
 import { cn } from '@/lib/utils';
 import {
   AdminUsageItem,
@@ -30,6 +29,7 @@ import {
   getWorkspace,
   setAdminQuota,
 } from '@/lib/api';
+import { AppShell } from '@/components/layout/AppShell';
 
 type MetricType = 'cpu' | 'memory' | 'storage';
 type TimeRange = '1h' | '24h' | '7d';
@@ -231,13 +231,9 @@ function MonitoringContent() {
 
   return (
     <div className="min-h-screen bg-background text-text-primary">
-      <div className="container mx-auto px-4 py-8">
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-4">
-          <div className="lg:col-span-1">
-            <Sidebar variant="admin" />
-          </div>
+      <AppShell variant="admin">
+      <div className="space-y-6">
 
-          <main className="space-y-6 lg:col-span-3">
             <Card>
               <CardContent className="p-5">
                 <div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
@@ -534,17 +530,13 @@ function MonitoringContent() {
                 </div>
               </CardContent>
             </Card>
-          </main>
-        </div>
+          
       </div>
+    </AppShell>
     </div>
   );
 }
 
 export default function AdminMonitoringPage() {
-  return (
-    <ToastProvider>
-      <MonitoringContent />
-    </ToastProvider>
-  );
+  return <MonitoringContent />;
 }

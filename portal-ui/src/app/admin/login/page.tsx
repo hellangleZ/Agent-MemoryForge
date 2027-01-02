@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { ArrowRight, Braces, Lock, ShieldCheck, User } from 'lucide-react';
 import { Badge } from '@/components/ui/Badge';
+import { ThemeToggleButton } from '@/components/layout/ThemeToggleButton';
 import { Button } from '@/components/ui/Button';
 import { adminLogin, clearToken, getMe, logout } from '@/lib/api';
 
@@ -68,7 +69,14 @@ function AdminLoginContent() {
 
   return (
     <main className="console-page min-h-screen px-6 py-8">
-      <div className="console-container grid min-h-[calc(100vh-4rem)] items-center gap-10 lg:grid-cols-[1.05fr_0.95fr]">
+      <div className="mx-auto mb-6 flex w-full max-w-5xl items-center justify-between">
+        <Link href="/" className="flex items-center gap-2 text-sm font-semibold text-text-primary">
+          <Braces className="h-4 w-4 text-primary" />
+          Agent-MemoryForge
+        </Link>
+        <ThemeToggleButton />
+      </div>
+      <div className="console-container grid min-h-[calc(100vh-8rem)] items-center gap-10 lg:grid-cols-[1.05fr_0.95fr]">
         <section className="max-w-2xl">
           <div className="mb-8 inline-flex items-center gap-2 rounded-full border bg-card px-3 py-1 text-xs text-text-secondary shadow-sm">
             <ShieldCheck className="h-3.5 w-3.5" />
@@ -94,7 +102,7 @@ function AdminLoginContent() {
         <section className="console-shell rounded-2xl p-6 sm:p-8">
           <div className="mb-8 flex items-start justify-between gap-4">
             <div>
-              <div className="flex h-10 w-10 items-center justify-center rounded-lg border bg-foreground text-background">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary text-primary-foreground">
                 <Braces className="h-5 w-5" />
               </div>
               <h2 className="mt-5 text-2xl font-semibold tracking-tight text-text-primary">Admin sign in</h2>
@@ -115,10 +123,11 @@ function AdminLoginContent() {
               <span className="relative mt-1.5 block">
                 <User className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-muted" />
                 <input
+                  id="username"
                   type="text"
                   value={formData.username}
                   onChange={(event) => setFormData({ ...formData, username: event.target.value })}
-                  className="h-10 w-full rounded-md border bg-card pl-9 pr-3 text-sm text-text-primary shadow-sm outline-none transition-colors placeholder:text-text-muted focus:ring-2 focus:ring-ring/15"
+                  className="h-10 w-full rounded-lg border bg-card pl-9 pr-3 text-sm text-text-primary shadow-sm outline-none transition-colors placeholder:text-text-muted focus:border-ring/60 focus:ring-2 focus:ring-ring/15"
                   placeholder="portal_admin"
                   autoComplete="username"
                   required
@@ -131,10 +140,11 @@ function AdminLoginContent() {
               <span className="relative mt-1.5 block">
                 <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-muted" />
                 <input
+                  id="password"
                   type="password"
                   value={formData.password}
                   onChange={(event) => setFormData({ ...formData, password: event.target.value })}
-                  className="h-10 w-full rounded-md border bg-card pl-9 pr-3 text-sm text-text-primary shadow-sm outline-none transition-colors placeholder:text-text-muted focus:ring-2 focus:ring-ring/15"
+                  className="h-10 w-full rounded-lg border bg-card pl-9 pr-3 text-sm text-text-primary shadow-sm outline-none transition-colors placeholder:text-text-muted focus:border-ring/60 focus:ring-2 focus:ring-ring/15"
                   placeholder="Admin password"
                   autoComplete="current-password"
                   required

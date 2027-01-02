@@ -1,11 +1,10 @@
 'use client';
 
 import { useState, useEffect, useCallback } from 'react';
-import { Sidebar } from '@/components/Sidebar';
 import { Card, CardHeader, CardContent } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
-import { ToastProvider, useToast } from '@/components/ui/Toast';
+import { useToast } from '@/components/ui/Toast';
 import { useTheme } from '@/lib/theme';
 import { motion } from 'framer-motion';
 import { cn } from '@/lib/utils';
@@ -21,6 +20,7 @@ import {
   X
 } from 'lucide-react';
 import { getRuns, RunRecord } from '@/lib/api';
+import { AppShell } from '@/components/layout/AppShell';
 
 const ITEMS_PER_PAGE = 10;
 
@@ -119,34 +119,11 @@ function RunsContent() {
       "min-h-screen transition-colors duration-300",
       isDark ? "bg-[hsl(230_25%_7%)]" : "bg-[hsl(220_20%_97%)]"
     )}>
-      {/* Background effects */}
-      <div className="fixed inset-0 -z-10 overflow-hidden">
-        <div className={cn(
-          "absolute inset-0 transition-colors duration-300",
-          isDark
-            ? "bg-gradient-to-br from-purple-900/20 via-transparent to-cyan-900/20"
-            : "bg-gradient-to-br from-purple-100/50 via-transparent to-cyan-100/50"
-        )} />
-        <div className={cn(
-          "absolute top-0 right-1/4 w-96 h-96 rounded-full blur-3xl transition-colors duration-300",
-          isDark ? "bg-purple-600/20" : "bg-purple-300/30"
-        )} />
-        {/* Grid pattern */}
-        <div
-          className="absolute inset-0 pointer-events-none"
-          style={{
-            backgroundImage: isDark
-              ? 'linear-gradient(hsl(185 100% 50% / 0.02) 1px, transparent 1px), linear-gradient(90deg, hsl(185 100% 50% / 0.02) 1px, transparent 1px)'
-              : 'linear-gradient(hsl(185 85% 40% / 0.03) 1px, transparent 1px), linear-gradient(90deg, hsl(185 85% 40% / 0.03) 1px, transparent 1px)',
-            backgroundSize: '50px 50px',
-          }}
-        />
-      </div>
+      
 
-      <div className="container mx-auto px-4 py-8 relative z-10">
-        <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
-          <div className="lg:col-span-1"><Sidebar variant="admin" /></div>
-          <div className="lg:col-span-3 space-y-6">
+      <AppShell variant="admin">
+      <div className="space-y-6">
+
             <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.5 }}>
               <Card className="p-6">
                 <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
@@ -379,17 +356,13 @@ function RunsContent() {
                 </CardContent>
               </Card>
             </motion.div>
-          </div>
-        </div>
+          
       </div>
+    </AppShell>
     </div>
   );
 }
 
 export default function AdminRunsPage() {
-  return (
-    <ToastProvider>
-      <RunsContent />
-    </ToastProvider>
-  );
+  return <RunsContent />;
 }

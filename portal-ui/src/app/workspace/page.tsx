@@ -1,11 +1,10 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { Sidebar } from '@/components/Sidebar';
 import { Card, CardHeader, CardContent } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge, StatusDot } from '@/components/ui/Badge';
-import { ToastProvider, useToast } from '@/components/ui/Toast';
+import { useToast } from '@/components/ui/Toast';
 import { clearToken, getWorkspace, getWorkspaceConfig, getMe, hasToken, isAuthError, getMemoryStats, getToolsStatus, getAgents, MemoryStats, ToolsStatusResponse } from '@/lib/api';
 import { useTheme } from '@/lib/theme';
 import { logError } from '@/lib/errorTracking';
@@ -24,6 +23,8 @@ import {
   Brain,
   RotateCcw
 } from 'lucide-react';
+import { AppShell } from '@/components/layout/AppShell';
+import { normalizeMemoryStats } from '@/lib/memory';
 
 interface WorkspaceInfo {
   workspace_id?: string;
@@ -152,11 +153,8 @@ function WorkspaceContent() {
   }, [fetchData]);
 
   const enabledTools = toolsStatus?.tools?.filter(t => t.enabled)?.length ?? null;
-  const totalMemoryItems = memoryStats
-    ? (memoryStats.stm?.count || 0) +
-      (memoryStats.wm?.count || 0) +
-      (memoryStats.ltm?.count || 0)
-    : null;
+  const normalizedMemoryStats = memoryStats ? normalizeMemoryStats(memoryStats) : null;
+  const totalMemoryItems = normalizedMemoryStats ? normalizedMemoryStats.totalCount : null;
   const indexStatus = memoryStats?.file_first?.index
     ? memoryStats.file_first.index.stale
       ? 'Stale'
@@ -189,15 +187,9 @@ function WorkspaceContent() {
     <div className={cn(
       "min-h-screen bg-background transition-colors duration-300"
     )}>
-      <div className="container mx-auto px-4 py-8 relative z-10">
-        <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
-          {/* Sidebar */}
-          <div className="lg:col-span-1">
-            <Sidebar variant="customer" />
-          </div>
+      <AppShell variant="customer">
+      <div className="space-y-6">
 
-          {/* Main Content */}
-          <div className="lg:col-span-3 space-y-6">
             {/* Header */}
             <motion.div
               initial={{ opacity: 0, y: 20 }}
@@ -525,17 +517,13 @@ function WorkspaceContent() {
                 </div>
               </Card>
             </motion.div>
-          </div>
-        </div>
+          
       </div>
+    </AppShell>
     </div>
   );
 }
 
 export default function WorkspacePage() {
-  return (
-    <ToastProvider>
-      <WorkspaceContent />
-    </ToastProvider>
-  );
+  return <WorkspaceContent />;
 }

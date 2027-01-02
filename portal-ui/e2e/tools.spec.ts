@@ -161,10 +161,7 @@ test.describe('Tools', () => {
 
     await page.goto('/tools');
 
-    const toolCard = page
-      .getByRole('heading', { name: 'read_file' })
-      .locator('xpath=ancestor::div[contains(@class,"rounded-xl")]')
-      .first();
+    const toolCard = page.getByTestId('tool-card-read_file');
 
     // Initial state: enabled with "Disable" action available.
     await expect(toolCard.locator('span').filter({ hasText: 'Enabled' })).toBeVisible({ timeout: 10000 });

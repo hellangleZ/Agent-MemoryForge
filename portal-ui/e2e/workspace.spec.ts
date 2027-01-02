@@ -66,7 +66,7 @@ test.describe('Workspace', () => {
     await page.goto('/config');
 
     // Check page loaded
-    await expect(page.locator('text=/Configuration/i')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Configuration', exact: true })).toBeVisible();
   });
 
   test('displays system prompt configuration', async ({ page }) => {

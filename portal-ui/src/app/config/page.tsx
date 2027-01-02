@@ -1,12 +1,11 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { Sidebar } from '@/components/Sidebar';
 import { Card, CardHeader, CardContent } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Input, Textarea } from '@/components/ui/Input';
-import { ToastProvider, useToast } from '@/components/ui/Toast';
+import { useToast } from '@/components/ui/Toast';
 import {
   applyWorkspaceConfig,
   getTools,
@@ -49,6 +48,7 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react';
+import { AppShell } from '@/components/layout/AppShell';
 
 interface Tool {
   name: string;
@@ -391,31 +391,11 @@ function ConfigContent() {
       "min-h-screen transition-colors duration-300",
       isDark ? "bg-[hsl(230_25%_7%)]" : "bg-[hsl(220_20%_97%)]"
     )}>
-      <div className="fixed inset-0 -z-10 overflow-hidden">
-        <div className={cn(
-          "absolute inset-0 transition-colors duration-300",
-          isDark
-            ? "bg-gradient-to-br from-purple-900/20 via-transparent to-cyan-900/20"
-            : "bg-gradient-to-br from-purple-100/50 via-transparent to-cyan-100/50"
-        )} />
-        <div
-          className="absolute inset-0 pointer-events-none"
-          style={{
-            backgroundImage: isDark
-              ? 'linear-gradient(hsl(185 100% 50% / 0.02) 1px, transparent 1px), linear-gradient(90deg, hsl(185 100% 50% / 0.02) 1px, transparent 1px)'
-              : 'linear-gradient(hsl(185 85% 40% / 0.03) 1px, transparent 1px), linear-gradient(90deg, hsl(185 85% 40% / 0.03) 1px, transparent 1px)',
-            backgroundSize: '50px 50px',
-          }}
-        />
-      </div>
+      
 
-      <div className="container mx-auto px-4 py-8 relative z-10">
-        <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
-          <div className="lg:col-span-1">
-            <Sidebar variant="customer" />
-          </div>
+      <AppShell variant="customer">
+      <div className="space-y-6">
 
-          <div className="lg:col-span-3 space-y-6">
             <motion.div
               initial={{ opacity: 0, y: 20 }}
               animate={{ opacity: 1, y: 0 }}
@@ -740,17 +720,13 @@ function ConfigContent() {
                 </CardContent>
               </Card>
             </motion.div>
-          </div>
-        </div>
+          
       </div>
+    </AppShell>
     </div>
   );
 }
 
 export default function ConfigPage() {
-  return (
-    <ToastProvider>
-      <ConfigContent />
-    </ToastProvider>
-  );
+  return <ConfigContent />;
 }
