@@ -2,23 +2,58 @@
 
 [中文产品与企业接入指南](README.zh-CN.md) · [BY_RAG on GitHub](https://github.com/hellangleZ/BY_RAG_V2) · [Document retrieval and ontology](https://github.com/hellangleZ/BY_RAG_V2/blob/main/docs/FACT_SCHEMA.zh-CN.md)
 
-**Agent-MemoryForge helps agents carry decisions and personal preferences across conversations.** It resolves whose memory applies, which version is effective and what the caller actually received. The console lets you connect an agent, inspect a call, correct its source and retry the question.
+**Agent-MemoryForge (AMF) gives agents a memory they can correct and reuse across sessions.** Connect an existing agent through REST or MCP. AMF selects the current user's preferences, relevant conversation summaries and effective project decisions for the next turn.
 
-Start standalone with the Rust `simple` profile. Select `byrag` to use `byrag-mem` with optional vector retrieval and reranking. Either profile can independently enable document evidence or publish explicitly approved relationships against a BY_RAG tenant ontology. Memory retrieval never traverses a graph. A graph match can help locate a document passage.
+**Why did the agent still say 15 minutes?** The team changed its rollback window to 30 minutes yesterday. Old chats still say 15. Lin prefers a checklist, while Sam prefers prose. A new conversation should give both people the 30-minute rule in their own format.
 
-Use `POST /v1/memory/context` with one question. The service separates actionable memory from citable document passages and reports each route’s status. [中文产品定义、接入和示例](docs/AGENT_EVIDENCE.zh-CN.md) · [API](docs/API_REFERENCE.md) · [Deployment](rust/README.md)
+```mermaid
+flowchart TD
+    A["Lin · checklist format"] --> S["Resolve user and workspace"]
+    B["Current task · rollback drill"] --> S
+    C["Project · 30 minutes replaces 15"] --> S
+    S --> P["Select effective entries within the prompt budget"]
+    P --> R["Lin receives a 30-minute checklist"]
+    P --> T["Console · inspect selections and omissions"]
+    T --> U["Check client receipt, correct and retry"]
+    classDef focus fill:#dcfce7,stroke:#15803d,color:#14532d
+    class R focus
+```
 
-Build with `cargo build --release -p amf-server` and run `./target/release/amf serve`. The gateway works with customer-owned agents, the included runtime and MCP.
+## What changes beyond saving chats or matching embeddings?
 
-| Goal | Start with | What to verify |
+| Common approach | Design choice in AMF | Effect on the team |
 |---|---|---|
-| Carry preferences and decisions into a new conversation | AMF `simple` or `byrag` | Identity, effective version, scope and selected entries |
-| Check a rule in the original text | BY_RAG `/api/retrieve` | Passage, revision, applicable source and channel status |
-| Compare a prior decision with a current rule | AMF `/v1/memory/context` with document lookup enabled | Separate sources and a clear explanation of any conflict |
+| Replay recent messages | Keep preferences, short-term progress and shared decisions in separate scopes. | A personal formatting request stays personal. |
+| Rank similar memories | Record which decision replaces another and when it applies. Track when it was recorded separately. | A frequently repeated old value can be retired without erasing its history. |
+| Save every model summary | Hold extracted project facts for explicit approval before sharing. | A proposal stays private until someone confirms it. |
+| Inspect only the final answer | Explain selection, budget omissions and optional client receipts. | Operators can distinguish what AMF returned from what the client reports sending. A receipt cannot prove the model followed it. |
 
-For an existing BY_RAG MCP client, `context_pack` remains available. Choose one context entry point per turn to avoid duplicate retrieval.
+**Use the console to investigate one answer.** Find the call, inspect which revision was selected, check the receipt if available, then correct the source and compare the same question again.
 
-**Try it in the console.** In the isolated example, Lin and a colleague share a 15-minute rollback window. Only Lin sees a personal response preference. Correct the window to 30 minutes and compare the same question in both versions. Then connect your own agent.
+[![Console showing selected memories and delivery status](docs/assets/console-calls.png)](docs/assets/console-calls.png)
+
+## Start independently, add evidence when needed
+
+Build with `cargo build --release -p amf-server` and run `./target/release/amf serve`. The default Rust `simple` profile uses local storage. Core memory retrieval needs no external vector database, generative model or BY_RAG service.
+
+| Need | Enable | What changes |
+|---|---|---|
+| More ways to match memories | The `byrag` profile with `byrag-mem` | Optional vectors and reranking. Memory recall never traverses the graph. |
+| Check a decision against policy | Optional document lookup with either profile | `POST /v1/memory/context` returns memory and document evidence with separate statuses. A rollout plan can coexist with a freeze notice. |
+| Use a confirmed relationship to find a manual | Explicit publication against a saved BY_RAG ontology | Validate entity types, direction and schema revision. A mismatch stays in AMF. The graph helps locate documents. |
+
+Use one combined entry point per turn. Existing BY_RAG MCP clients can choose `context_pack`. [API](docs/API_REFERENCE.md) · [Deployment](rust/README.md) · [Product guide](docs/AGENT_EVIDENCE.zh-CN.md) · [BY_RAG](https://github.com/hellangleZ/BY_RAG_V2)
+
+## Enterprise scaling and ownership
+
+Add Redis distillation consumers for independent conversations. Separate interactive model capacity from background work to protect response times.
+
+| Owner | Responsibility |
+|---|---|
+| AMF application | Request concurrency, queue consumption, model calls, tenant isolation and consistent business writes |
+| Enterprise platform or managed provider | Clustering, replication, leader election, failover, backup, recovery and capacity planning for databases, Redis and associated storage |
+
+Supply compatible service endpoints, credentials and network policies. Check driver protocol and failover compatibility before rollout. The bundled Compose stack uses single-instance dependencies. Keep one writer per local memory and review journal. Partition tenants with stable routing across hosts. Sharing a SQLite directory cannot provide multi-writer availability.
 
 ## At a glance
 
