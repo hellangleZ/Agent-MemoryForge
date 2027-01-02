@@ -44,6 +44,17 @@ Build with `cargo build --release -p amf-server` and run `./target/release/amf s
 
 Use one combined entry point per turn. Existing BY_RAG MCP clients can choose `context_pack`. [API](docs/API_REFERENCE.md) · [Deployment](rust/README.md) · [Product guide](docs/AGENT_EVIDENCE.zh-CN.md) · [BY_RAG](https://github.com/hellangleZ/BY_RAG_V2)
 
+## Enterprise scaling and ownership
+
+Add Redis distillation consumers for independent conversations. Separate interactive model capacity from background work to protect response times.
+
+| Owner | Responsibility |
+|---|---|
+| AMF application | Request concurrency, queue consumption, model calls, tenant isolation and consistent business writes |
+| Enterprise platform or managed provider | Clustering, replication, leader election, failover, backup, recovery and capacity planning for databases, Redis and associated storage |
+
+Supply compatible service endpoints, credentials and network policies. Check driver protocol and failover compatibility before rollout. The bundled Compose stack uses single-instance dependencies. Keep one writer per local memory and review journal. Partition tenants with stable routing across hosts. Sharing a SQLite directory cannot provide multi-writer availability.
+
 ## At a glance
 
 - tenant/workspace/actor isolation
