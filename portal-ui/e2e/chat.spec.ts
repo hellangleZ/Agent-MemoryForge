@@ -152,6 +152,8 @@ test.describe('Chat', () => {
     const sent = ctxPayload as unknown as Record<string, unknown>;
     expect(sent.query).toBe('我喜欢什么主题？');
     expect(sent.user_id).toBe('u_ctx');
+    expect(sent.preview).toBe(true);
+    expect(sent.source).toBe('memory');
     expect(sent.include_preferences).toBe(true);
     expect(sent.include_semantic).toBe(true);
     expect(sent.include_stm).toBe(true);

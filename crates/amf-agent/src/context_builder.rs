@@ -654,6 +654,7 @@ pub async fn list_preferences(
 ) -> Map<String, Value> {
     backend
         .read(ReadRequest {
+            valid_at: Some(json!(amf_contract::now_iso())),
             tenant_id: scope.tenant_id.clone(),
             workspace_id: scope.workspace_id.clone(),
             tier: "preferences".into(),
@@ -703,6 +704,7 @@ async fn read_stm_last_k(
     let read_k = (last_k * 3).max(last_k + 5);
     let Ok(Value::Array(items)) = backend
         .read(ReadRequest {
+            valid_at: Some(json!(amf_contract::now_iso())),
             tenant_id: scope.tenant_id.clone(),
             workspace_id: scope.workspace_id.clone(),
             tier: "stm".into(),
@@ -746,6 +748,7 @@ pub async fn read_stm_summaries_excluding_recent(
     }
     let Ok(val) = backend
         .read(ReadRequest {
+            valid_at: Some(json!(amf_contract::now_iso())),
             tenant_id: scope.tenant_id.clone(),
             workspace_id: scope.workspace_id.clone(),
             tier: "stm".into(),
@@ -961,6 +964,7 @@ async fn get_stm_context(
         let read_k = scope.stm_max_summaries;
         match backend
             .read(ReadRequest {
+                valid_at: Some(json!(amf_contract::now_iso())),
                 tenant_id: scope.tenant_id.clone(),
                 workspace_id: scope.workspace_id.clone(),
                 tier: "stm".into(),
@@ -1011,6 +1015,7 @@ async fn retrieve_preference_by_key(
 ) -> Option<Value> {
     let res = backend
         .read(ReadRequest {
+            valid_at: Some(json!(amf_contract::now_iso())),
             tenant_id: scope.tenant_id.clone(),
             workspace_id: scope.workspace_id.clone(),
             tier: "preferences".into(),
@@ -1143,6 +1148,7 @@ pub async fn get_relevant_semantic_facts(
     for q in semantic_queries(user_query) {
         if let Ok(Value::Object(res)) = backend
             .search(SearchRequest {
+                valid_at: Some(json!(amf_contract::now_iso())),
                 tenant_id: scope.tenant_id.clone(),
                 workspace_id: scope.workspace_id.clone(),
                 query: q,
@@ -1343,8 +1349,7 @@ pub struct CacheFriendlyContext {
 ///
 /// - `TurnMemoryPhase::Initial`: recall `preferences` + query-ranked `semantic`
 ///   (based on `user_query`); no STM read/injection.
-/// - `TurnMemoryPhase::Steady`: recall `preferences` only; ZERO `semantic`
-///   search calls and ZERO `stm` reads so the prompt prefix stays byte-identical.
+/// - `TurnMemoryPhase::Steady`: retain the prefix and query semantic memory for a new question.
 /// - `TurnMemoryPhase::Compact`: `preferences` + query-ranked `semantic` + STM
 ///   summaries read with `exclude_recent_turns = Some(exclude_recent_turns)`
 ///   (chronological, deduped), placed before `conversation_history`.
@@ -1365,6 +1370,60 @@ pub fn memory_phase_for_turn(history_before: &[Value], max_rounds: i64) -> TurnM
     } else {
         TurnMemoryPhase::Steady
     }
+}
+
+/// Phase controls compaction. A greeting must not use up the only opportunity for recall.
+pub(crate) fn needs_semantic(phase: TurnMemoryPhase, history: &[Value], query: &str) -> bool {
+    if phase != TurnMemoryPhase::Steady {
+        return true;
+    }
+    let q = query.trim().to_lowercase();
+    let greeting = |v: &str| {
+        matches!(
+            v.trim_end_matches(['!', '！', '。', '.', '~']),
+            "hello" | "hi" | "hey" | "你好" | "您好" | "在吗" | "嗨"
+        )
+    };
+    if q.is_empty() || greeting(&q) {
+        return false;
+    }
+    history.iter().filter(|m| m["role"] == "user").all(|m| {
+        greeting(
+            &m["content"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase(),
+        )
+    }) || [
+        "?",
+        "？",
+        "上次",
+        "约定",
+        "决定",
+        "之前",
+        "记得",
+        "为什么",
+        "怎么",
+        "多少",
+        "查一下",
+        "文档",
+        "手册",
+        "合同",
+        "规定",
+        "回滚",
+        "记忆",
+        "remember",
+        "last time",
+        "we decided",
+        "look up",
+        "what ",
+        "when ",
+        "where ",
+        "how ",
+    ]
+    .iter()
+    .any(|cue| q.contains(cue))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1408,7 +1467,7 @@ pub async fn build_enhanced_context_cache_friendly(
 
     out.extend_from_slice(conversation_history);
 
-    let semantic_text = if phase != TurnMemoryPhase::Steady {
+    let semantic_text = if needs_semantic(phase, conversation_history, user_query) {
         // `plan.semantic_top_k > 0 && scope.include_semantic` is checked inside; keep
         // the planner override semantics: plan can only narrow, never widen.
         let top_k = if plan.semantic_top_k > 0 {

@@ -151,6 +151,7 @@ export function getWorkspace(): string {
 export function setWorkspace(workspaceId: string): void {
   if (typeof window !== 'undefined') {
     localStorage.setItem('portal_workspace_id', workspaceId || '');
+    window.dispatchEvent(new CustomEvent('portal:workspace-change', { detail: getWorkspace() }));
   }
 }
 
@@ -223,7 +224,8 @@ export async function authenticatedFetch(
   if (retryOnAuth && canRefresh(endpoint, response)) {
     const refreshed = await refreshSessionFromCookie();
     if (refreshed) {
-      return authenticatedFetch(endpoint, init, extraHeaders, false);
+      if (headers.get('x-workspace-id') !== getWorkspace()) throw new Error('工作空间已切换，请重新操作');
+      return authenticatedFetch(endpoint, {...init,headers}, extraHeaders, false);
     }
   }
   return response;

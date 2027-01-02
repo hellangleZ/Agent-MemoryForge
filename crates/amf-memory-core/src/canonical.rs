@@ -493,13 +493,105 @@ pub fn metadata_recorded_epoch(metadata: &Map<String, Value>) -> Option<i64> {
         .or_else(|| ts_epoch_relaxed(metadata.get("created_at")))
 }
 
+// The preference key remains one private entry. Keep bounded, non-expiring versions
+// with it so deletion also erases history and scheduled changes do not take effect early.
+pub(crate) fn carry_preference_versions(
+    meta: &mut Map<String, Value>,
+    previous: Option<&Map<String, Value>>,
+) {
+    meta.remove("_versions");
+    meta.insert(
+        "revision_id".into(),
+        Value::String(uuid::Uuid::new_v4().simple().to_string()),
+    );
+    let Some(old) = previous else { return };
+    if ["expires_at", "expires_at_s", "ttl_s", "superseded_by"]
+        .iter()
+        .any(|k| old.get(*k).is_some_and(|v| !v.is_null()))
+    {
+        return;
+    }
+    let mut history = old
+        .get("_versions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let fields = [
+        "id",
+        "revision_id",
+        "_request",
+        "source_actor",
+        "source_event_id",
+        "recorded_at",
+        "created_at",
+        "updated_at",
+        "valid_from",
+        "valid_until",
+        "value",
+    ];
+    let snapshot = fields
+        .into_iter()
+        .filter_map(|k| old.get(k).map(|v| (k.to_owned(), v.clone())))
+        .collect();
+    history.push(Value::Object(snapshot));
+    while history.len() > 32 || serde_json::to_vec(&history).map_or(usize::MAX, |b| b.len()) > 65536
+    {
+        if history.is_empty() {
+            break;
+        }
+        history.remove(0);
+    }
+    if !history.is_empty() {
+        meta.insert("_versions".into(), Value::Array(history));
+    }
+}
+
+pub(crate) fn preference_at<'a>(
+    meta: &'a Map<String, Value>,
+    filters: &TimeFilters,
+) -> Option<&'a Map<String, Value>> {
+    if entry_ttl_expired(meta) || entry_is_superseded(meta) && !filters.include_superseded {
+        return None;
+    }
+    let eligible = |row: &&Map<String, Value>| {
+        !filters
+            .as_of
+            .as_ref()
+            .is_some_and(|(_, t)| metadata_recorded_epoch(row).is_some_and(|r| r > *t))
+            && !filters.valid_at.as_ref().is_some_and(|(_, t)| {
+                ts_epoch_relaxed(row.get("valid_from")).is_some_and(|r| r > *t)
+            })
+    };
+    let prev = meta
+        .get("_versions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter_map(Value::as_object);
+    std::iter::once(meta)
+        .chain(prev)
+        .find(eligible)
+        .filter(|row| metadata_passes_filters(row, filters))
+}
+
 /// Check metadata against TTL + superseded + `as_of` (record time) + `valid_at` (event/valid time).
 pub fn metadata_passes_filters(metadata: &Map<String, Value>, filters: &TimeFilters) -> bool {
     if entry_ttl_expired(metadata) {
         return false;
     }
     if !filters.include_superseded && entry_is_superseded(metadata) {
-        return false;
+        // An edit is only visible from its transaction time. Scheduled changes also
+        // need to be effective at the business instant requested by the caller.
+        let known = filters.as_of.as_ref().is_none_or(|(_, t)| {
+            ts_epoch_relaxed(metadata.get("superseded_at")).is_none_or(|s| s <= *t)
+        });
+        let effective = filters.valid_at.as_ref().is_none_or(|(_, t)| {
+            ts_epoch_relaxed(metadata.get("superseded_from")).is_none_or(|s| s <= *t)
+        });
+        if known && effective {
+            return false;
+        }
     }
     if let Some((_, ts)) = &filters.as_of {
         if let Some(rec) = metadata_recorded_epoch(metadata) {
@@ -576,6 +668,8 @@ pub fn item_passes_filters(item: &Value, filters: &TimeFilters) -> bool {
         "expires_at",
         "expires_at_s",
         "superseded_by",
+        "superseded_at",
+        "superseded_from",
     ] {
         if let Some(v) = item.get(k).filter(|v| !v.is_null()) {
             meta.insert(k.to_string(), v.clone());

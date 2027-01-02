@@ -282,7 +282,7 @@ def test_context_builder_filters_and_truncates_selected_preferences(mocker, monk
     assert not any(call[0] == "list_ltm_preferences" for call in client.calls)
 
 
-def test_context_builder_graph_retrieval_is_independent_of_semantic_limit(mocker, monkeypatch):
+def test_context_builder_legacy_graph_limit_cannot_enable_graph_recall(mocker, monkeypatch):
     client = _FakeMemoryClient()
     manager = MemoryManager(memory_client=client, user_id="u1")
     builder = ContextBuilder(memory_manager=manager, text_processor=_FakeTextProcessor())
@@ -300,12 +300,7 @@ def test_context_builder_graph_retrieval_is_independent_of_semantic_limit(mocker
 
     builder.build_enhanced_context(user_query="hello", conversation_history=[])
 
-    graph_calls = [
-        call for call in client.calls
-        if call[0] == "memory_search" and call[1].get("tiers") == ["graph"]
-    ]
-    assert graph_calls
-    assert all(call[1]["top_k"] == 7 for call in graph_calls)
+    assert not any(call[0] == "memory_search" for call in client.calls)
 
 
 def test_context_builder_explicit_zero_search_limits_skip_backend_reads():
@@ -314,7 +309,6 @@ def test_context_builder_explicit_zero_search_limits_skip_backend_reads():
     builder = ContextBuilder(memory_manager=manager, text_processor=_FakeTextProcessor())
 
     assert builder._get_relevant_semantic_facts("hello", top_k=0) == []
-    assert builder._get_relevant_graph_facts("hello", top_k=0) == []
     assert not any(call[0] == "memory_search" for call in client.calls)
 
 
@@ -356,11 +350,11 @@ def test_context_builder_uses_semantic_fallback_queries_for_long_questions():
     assert queries.index("finance_mrr") == 1
 
 
-def test_context_builder_injects_graph_context_with_fallback_queries():
-    class _GraphMemoryClient(_FakeMemoryClient):
+def test_context_builder_retrieves_relationships_as_semantic_facts_only():
+    class _RelationMemoryClient(_FakeMemoryClient):
         def memory_search(self, **kwargs):
             self.calls.append(("memory_search", kwargs))
-            if kwargs.get("tiers") == ["graph"] and kwargs.get("query") == "finance_mrr":
+            if kwargs.get("tiers") == ["semantic"] and kwargs.get("query") == "finance_mrr":
                 return {
                     "status": "success",
                     "data": {
@@ -368,25 +362,27 @@ def test_context_builder_injects_graph_context_with_fallback_queries():
                             {
                                 "snippet": "marts.finance_mrr -[depends_on]-> fact_orders",
                                 "score": 1.0,
-                                "entry_id": "finance-graph",
+                                "entry_id": "finance-relationship",
                             }
                         ]
                     },
                 }
             return {"status": "success", "data": {"hits": []}}
 
-    client = _GraphMemoryClient()
+    client = _RelationMemoryClient()
     manager = MemoryManager(memory_client=client, user_id="u1")
     builder = ContextBuilder(memory_manager=manager, text_processor=_FakeTextProcessor())
 
-    facts = builder._get_relevant_graph_facts(
+    facts = builder._get_relevant_semantic_facts(
         "我现在这个 Northstar DW Ops 里，finance_mrr 的上游依赖是什么？",
         top_k=5,
     )
 
     assert facts
-    rendered = builder._format_graph_context(facts)
-    assert "Knowledge Graph" in rendered
+    assert all(call[1]["tiers"] == ["semantic"] for call in client.calls if call[0] == "memory_search")
+    rendered = builder._format_semantic_context(facts)
+    assert "Relevant Semantic Facts" in rendered
+    assert "Knowledge Graph" not in rendered
     assert "depends_on" in rendered
     assert "score=" not in rendered
 
@@ -394,22 +390,7 @@ def test_context_builder_injects_graph_context_with_fallback_queries():
 def test_context_builder_cleans_memory_snippets_before_prompt_injection():
     class _DirtyMemoryClient(_FakeMemoryClient):
         def memory_search(self, **kwargs):
-            if kwargs.get("tiers") == ["graph"]:
-                return {
-                    "status": "success",
-                    "data": {
-                        "hits": [
-                            {
-                                "snippet": '<!-- am:entry {"source":"demo_fixture_20260613"} --> [bad]',
-                                "metadata": {
-                                    "subject": "marts.finance_mrr",
-                                    "relation": "depends_on",
-                                    "obj": "fact_orders",
-                                },
-                            }
-                        ]
-                    },
-                }
+            self.calls.append(("memory_search", kwargs))
             return {
                 "status": "success",
                 "data": {
@@ -429,13 +410,12 @@ def test_context_builder_cleans_memory_snippets_before_prompt_injection():
     builder = ContextBuilder(memory_manager=manager, text_processor=_FakeTextProcessor())
 
     facts = builder._get_relevant_semantic_facts("Northstar", top_k=1)
-    graph = builder._get_relevant_graph_facts("finance_mrr", top_k=1)
+    assert dirty.calls and all(call[1]["tiers"] == ["semantic"] for call in dirty.calls)
 
     assert len(facts) == 1
     assert facts[0]["text"] == "Northstar fact"
-    assert graph[0]["text"] == "marts.finance_mrr -[depends_on]-> fact_orders"
     assert "am:entry" not in facts[0]["text"]
-    assert "demo_fixture" not in graph[0]["text"]
+    assert "demo_fixture" not in facts[0]["text"]
 
 
 def test_context_builder_skips_synthetic_working_memory():

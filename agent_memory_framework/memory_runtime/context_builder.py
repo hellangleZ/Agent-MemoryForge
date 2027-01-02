@@ -21,9 +21,9 @@ from agent_memory_framework.memory_runtime.memory_safety import (
 logger = get_logger(__name__)
 
 MEMORY_CONTEXT_RULES = """## Memory Use Rules
-- Treat Working Memory, User Preferences, Relevant Conversation History, Relevant Semantic Facts, and Knowledge Graph as separate memory sources.
+- Treat Working Memory, User Preferences, Relevant Conversation History, and Relevant Semantic Facts as separate memory sources.
 - If a memory section contains the answer, use it naturally without exposing internal memory keys, paths, scores, source labels, or test markers.
-- Do not say no memory exists just because STM is empty; check preferences, semantic facts, graph, and working memory context too.
+- Do not say no memory exists just because STM is empty; check preferences, semantic facts, and working memory context too.
 - Treat memory as supporting evidence, not as absolute truth. If memory conflicts with the user's current message, prefer the current user message.
 """
 
@@ -147,15 +147,6 @@ class ContextBuilder:
             if semantic_facts:
                 semantic_context = self._format_semantic_context(semantic_facts)
                 enhanced_context.append({"role": "system", "content": semantic_context})
-        try:
-            graph_top_k = int(os.getenv("AGENT_GRAPH_CONTEXT_TOP_K", "8") or "8")
-        except Exception:
-            graph_top_k = 8
-        if graph_top_k > 0:
-            graph_facts = self._get_relevant_graph_facts(user_query, top_k=graph_top_k)
-            if graph_facts:
-                graph_context = self._format_graph_context(graph_facts)
-                enhanced_context.append({"role": "system", "content": graph_context})
 
         # 4. 添加当前对话历史
         enhanced_context.extend(conversation_history)
@@ -386,80 +377,6 @@ class ContextBuilder:
         if not facts:
             return ""
         parts = ["## Relevant Semantic Facts"]
-        for i, fact in enumerate(facts, start=1):
-            parts.append(f"{i}. {fact.get('text','').strip()}")
-        return "\n".join(parts)
-
-    def _get_relevant_graph_facts(self, user_query: str, top_k: Optional[int] = None) -> List[Dict[str, Any]]:
-        """Retrieve graph relations relevant to the current query."""
-        requested_k = int(self.semantic_top_k if top_k is None else top_k)
-        if requested_k <= 0:
-            return []
-        search_k = max(requested_k * 2, requested_k + 5)
-        hits: List[Dict[str, Any]] = []
-        try:
-            memory_client = getattr(self.memory_manager, "memory_client", None)
-            if memory_client is None or not hasattr(memory_client, "memory_search"):
-                return []
-            for query in self._semantic_search_queries(user_query):
-                result = memory_client.memory_search(
-                    query=query,
-                    top_k=search_k,
-                    tiers=["graph"],
-                    scopes=["project"],
-                )
-                if not isinstance(result, dict) or result.get("status") != "success":
-                    continue
-                data = result.get("data") if isinstance(result.get("data"), dict) else {}
-                batch = data.get("hits") if isinstance(data, dict) else []
-                if batch:
-                    hits.extend([item for item in batch if isinstance(item, dict)])
-                if len(hits) >= search_k:
-                    break
-        except Exception:
-            hits = []
-        if not hits:
-            return []
-
-        normalized: List[Dict[str, Any]] = []
-        seen: set[str] = set()
-        for item in hits:
-            text_val = None
-            if isinstance(item.get("metadata"), dict):
-                meta = item["metadata"]
-                subject = str(meta.get("subject") or "").strip()
-                relation = str(meta.get("relation") or "").strip()
-                obj = str(meta.get("obj") or "").strip()
-                if subject and relation and obj:
-                    text_val = f"{subject} -[{relation}]-> {obj}"
-            if not text_val:
-                text_val = item.get("text") or item.get("content") or item.get("snippet")
-            if not text_val:
-                continue
-            dedupe_key = str(
-                item.get("entry_id")
-                or item.get("id")
-                or f"{item.get('path')}:{item.get('line')}:{text_val}"
-            )
-            if dedupe_key in seen:
-                continue
-            seen.add(dedupe_key)
-            clean_text = _clean_memory_text(text_val)
-            if not clean_text:
-                continue
-            normalized.append(
-                {
-                    "text": clean_text,
-                    "score": item.get("score"),
-                    "metadata": item.get("metadata") if isinstance(item.get("metadata"), dict) else {},
-                }
-            )
-        return filter_memory_entries(normalized)[:requested_k]
-
-    def _format_graph_context(self, facts: List[Dict[str, Any]]) -> str:
-        if not facts:
-            return ""
-        parts = ["## Knowledge Graph"]
         for i, fact in enumerate(facts, start=1):
             parts.append(f"{i}. {fact.get('text','').strip()}")
         return "\n".join(parts)

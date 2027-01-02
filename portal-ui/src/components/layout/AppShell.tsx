@@ -17,8 +17,8 @@ interface AppShellProps {
 }
 
 const PATH_TITLES: Array<[string, string]> = [
-  ['/admin/memory', '记忆中心 · Memory Center'],
-  ['/admin/users', '用户与 BY_RAG 同步 · Users'],
+  ['/admin/memory/advanced', '高级检索与写入'],
+  ['/admin/users', '用户与权限'],
   ['/admin/workspaces', '工作空间 · Workspaces'],
   ['/admin/monitoring', '监控与审计 · Monitoring'],
   ['/admin/tools', '工具管理 · Tools'],
@@ -26,11 +26,11 @@ const PATH_TITLES: Array<[string, string]> = [
   ['/admin/runs', 'Agent 运行记录 · Runs'],
   ['/admin/chat', 'Agent 工作台 · Chat'],
   ['/admin/me', '个人中心 · Profile'],
-  ['/admin', '工作台仪表盘 · Overview'],
+  ['/admin', '用量与配额'],
   ['/chat', 'Agent 工作台 · Chat'],
   ['/tools', '工具管理 · Tools'],
   ['/config', '工作空间配置 · Configuration'],
-  ['/workspace', '工作空间 · Workspace'],
+  ['/workspace', '记忆控制台'],
   ['/profile', '个人中心 · Profile'],
 ];
 
@@ -67,7 +67,6 @@ function TopBar({
     if (next !== wsId) {
       setWorkspace(next);
       setWsId(next);
-      window.dispatchEvent(new CustomEvent('portal:workspace-change', { detail: next }));
       setWsSaved(true);
       setTimeout(() => setWsSaved(false), 1600);
     } else {
@@ -76,7 +75,7 @@ function TopBar({
   };
 
   return (
-    <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-3 border-b bg-card/90 px-4 backdrop-blur sm:px-6">
+    <header className="sticky top-0 z-20 flex h-[60px] items-center justify-between gap-3 border-b bg-card/90 px-4 backdrop-blur sm:px-6">
       <div className="flex min-w-0 items-center gap-3">
         <button
           type="button"
@@ -90,8 +89,8 @@ function TopBar({
       </div>
 
       <div className="flex items-center gap-2 sm:gap-3">
-        <div className="hidden items-center gap-1.5 rounded-lg border bg-muted/40 px-2.5 py-1 md:flex">
-          <span className="text-[11px] font-medium text-text-muted">Workspace</span>
+        <div className="flex items-center gap-2 rounded-lg border bg-card px-2.5 py-1.5">
+          <span className="hidden text-xs font-medium text-text-muted sm:block">工作空间</span>
           <input
             aria-label="当前工作空间 ID"
             value={wsDraft}
@@ -127,7 +126,7 @@ function TopBar({
               : 'border-border bg-muted text-text-secondary'
           )}
         >
-          {variant === 'admin' ? 'Admin Console' : 'Developer'}
+          {variant === 'admin' ? '管理员' : '成员'}
         </span>
       </div>
     </header>
@@ -143,7 +142,7 @@ export function AppShell({ children, variant, title }: AppShellProps) {
     <ToastProvider>
       <div className="console-page min-h-screen">
         <Sidebar variant={resolvedVariant} mobileOpen={mobileOpen} onCloseMobile={() => setMobileOpen(false)} />
-        <div className="lg:pl-64">
+        <div className="lg:pl-56">
           <TopBar variant={resolvedVariant} title={resolveTitle(pathname, title)} onOpenMobile={() => setMobileOpen(true)} />
           <main className="mx-auto w-full max-w-[1480px] px-4 py-6 sm:px-6 lg:px-8">{children}</main>
         </div>

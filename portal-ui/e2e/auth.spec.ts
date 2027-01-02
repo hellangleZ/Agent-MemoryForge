@@ -17,7 +17,7 @@ test.describe('Authentication', () => {
     await page.goto('/login');
 
     // Check page title
-    await expect(page).toHaveTitle(/Agent-MemoryForge Portal/);
+    await expect(page).toHaveTitle(/MemoryForge · Agent 记忆控制台/);
 
     // Check login form elements exist
     await expect(page.locator('#username')).toBeVisible();
@@ -43,8 +43,8 @@ test.describe('Authentication', () => {
     await page.locator('button[type="submit"]').click();
 
     // Should show error message
-    await expect(page.getByText(/Login failed/i)).toBeVisible({ timeout: 5000 });
-    await expect(page.locator('text=/401/').first()).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('form').getByRole('alert')).toHaveText('账号或密码不正确，请重试。');
+    await expect(page.getByRole('button', { name: '登录' })).toBeEnabled();
   });
 
   test('shows already logged in only when the server session is valid', async ({ page }) => {
@@ -61,7 +61,7 @@ test.describe('Authentication', () => {
 
     await page.goto('/login');
 
-    await expect(page.locator('text=/Already Logged In/i')).toBeVisible();
+    await expect(page.getByRole('heading', { name: '已登录' })).toBeVisible();
   });
 
   test('clears stale login marker when the server session is invalid', async ({ page }) => {
@@ -79,7 +79,7 @@ test.describe('Authentication', () => {
     await page.goto('/login');
 
     await expect(page.locator('#username')).toBeVisible();
-    await expect(page.locator('text=/Already Logged In/i')).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: '已登录' })).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => localStorage.getItem('portal_auth'))).toBeNull();
   });
 });

@@ -1,11 +1,13 @@
 import type { Metadata } from 'next';
 import './globals.css';
+import './memory-console.css';
+import {WorkspaceBoundary} from '@/components/layout/WorkspaceBoundary';
 import { ThemeProvider } from '@/lib/theme';
 
 export const metadata: Metadata = {
-  title: 'Agent-MemoryForge Portal | Control Plane',
+  title: 'MemoryForge · Agent 记忆控制台',
   description:
-    'Agent-MemoryForge 控制台：三层 JSON 记忆（preferences / semantic / stm）、双时态检索、Agent 工作台与用户 BY_RAG 同步。',
+    '接入你的 Agent，排查每次记忆召回，纠正过时信息。',
 };
 
 const themeInitScript = `
@@ -32,7 +34,7 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
       </head>
       <body className="antialiased">
-        <ThemeProvider>{children}</ThemeProvider>
+        <ThemeProvider><WorkspaceBoundary>{children}</WorkspaceBoundary></ThemeProvider>
       </body>
     </html>
   );

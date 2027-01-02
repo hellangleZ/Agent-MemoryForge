@@ -22,7 +22,7 @@ SDK_MEMORY_CONTEXT_RULES = """## Memory Use Rules
 - Prefer the user's current message if it conflicts with memory.
 - Do not expose internal memory identifiers or storage details unless the user asks for sources.
 """
-_NON_IDEMPOTENT_POST_ENDPOINTS = {"v1/memory/write"}
+_NON_IDEMPOTENT_POST_ENDPOINTS = {"v1/memory/write", "v1/memory/context"}
 
 
 def _clean_context_text(value: Any) -> str:
@@ -338,6 +338,13 @@ class MemoryClient:
         workspace_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
         task_id: Optional[str] = None,
+        data: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+        source_event_id: Optional[str] = None,
+        fact_key: Optional[str] = None,
+        expected_entry_id: Optional[str] = None,
+        expected_revision_id: Optional[str] = None,
+        derived_from: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "tenant_id": tenant_id or self.tenant_id,
@@ -350,6 +357,10 @@ class MemoryClient:
             "conversation_id": conversation_id,
             "task_id": task_id,
         }
+        optional = dict(data=data, idempotency_key=idempotency_key, source_event_id=source_event_id,
+                        fact_key=fact_key, expected_entry_id=expected_entry_id,
+                        expected_revision_id=expected_revision_id, derived_from=derived_from)
+        payload.update({k: v for k, v in optional.items() if v is not None})
         payload = self._inject_actor(payload)
         result = self._request("POST", "v1/memory/write", payload)
         if result.get("status") != "success":
@@ -462,6 +473,31 @@ class MemoryClient:
             )
         return result
 
+    def _control(self, operation: str, **fields: Any) -> Dict[str, Any]:
+        payload = self._inject_scope(fields)
+        if not self.access_token:
+            payload = self._inject_actor(payload)
+        result = self._request("POST", f"v1/memory/{operation}", payload)
+        if result.get("status") != "success" or not isinstance(result.get("data"), dict):
+            raise MemoryServiceError(f"Invalid {operation} response")
+        return result["data"]
+
+    def context(self, *, query: str, source: str = "auto", require_documents: bool = False,
+                **options: Any) -> Dict[str, Any]:
+        """Return memory messages, separate document evidence, selection reasons and trace ID."""
+        return self._control("context", query=query, source=source,
+                             require_documents=require_documents, **options)
+
+    def observe(self, *, event_id: str, text: str, consent: bool,
+                author: str, **options: Any) -> Dict[str, Any]:
+        """Submit a selected statement. A candidate stays private until it is reviewed."""
+        return self._control("observe", event_id=event_id, text=text,
+                             author=author, consent=consent, **options)
+
+    def receipt(self, trace_id: str, sent_entry_ids: List[str]) -> Dict[str, Any]:
+        """Acknowledge only the IDs actually submitted to the model."""
+        return self._control("receipt", trace_id=trace_id, sent_entry_ids=sent_entry_ids)
+
     def build_context(
         self,
         *,
@@ -477,7 +513,8 @@ class MemoryClient:
         include_preferences: bool = True,
         include_stm: bool = True,
         include_semantic: bool = True,
-        include_graph: bool = True,
+        include_graph: bool = False,
+        assemble_locally: bool = False,
         include_sources: bool = False,
         fail_open: bool = True,
         max_chars: int = 6000,
@@ -489,6 +526,27 @@ class MemoryClient:
         Customers can prepend the returned messages to their own LangChain,
         LangGraph, OpenAI Agents SDK, or custom LLM message list.
         """
+
+        # Accept the legacy flags for source compatibility. Graph is never a memory tier.
+        del include_graph, graph_top_k
+        if not assemble_locally:
+            try:
+                result = self.context(
+                    query=query, user_id=user_id, conversation_id=conversation_id,
+                    source="memory", system_prompt=system_prompt, top_k=top_k,
+                    semantic_top_k=semantic_top_k, stm_last_k=stm_last_k,
+                    preference_limit=preference_limit, include_preferences=include_preferences,
+                    include_stm=include_stm, include_semantic=include_semantic,
+                    include_sources=include_sources, fail_open=fail_open, max_chars=max_chars,
+                    max_search_queries=max_search_queries,
+                )
+                return result["messages"]
+            except MemoryServiceError as exc:
+                if not fail_open or getattr(exc, "status_code", None) in (400, 401, 403, 422):
+                    raise
+                # Never fall back to an archive query after a deadline or permission failure.
+                base = [str(system_prompt or "").strip(), SDK_MEMORY_CONTEXT_RULES.strip()]
+                return [{"role": "system", "content": "\n\n".join(filter(None, base))}]
 
         sections: List[str] = []
         if system_prompt and str(system_prompt).strip():
@@ -543,23 +601,6 @@ class MemoryClient:
             )
             if semantic_context:
                 sections.append(semantic_context)
-
-        resolved_graph_top_k = top_k if graph_top_k is None else graph_top_k
-        if search_query and include_graph and int(resolved_graph_top_k) > 0:
-            graph = _call_memory(
-                self._memory_search_with_fallback,
-                query=search_query,
-                top_k=int(resolved_graph_top_k),
-                tiers=["graph"],
-                max_queries=int(max_search_queries or 1),
-            )
-            graph_context = self._format_hits_context(
-                "Knowledge Graph",
-                graph,
-                include_sources=include_sources,
-            )
-            if graph_context:
-                sections.append(graph_context)
 
         content = "\n\n".join(section for section in sections if section.strip())
         if max_chars and len(content) > int(max_chars):

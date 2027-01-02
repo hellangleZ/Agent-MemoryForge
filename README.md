@@ -1,16 +1,24 @@
 # Agent-MemoryForge
 
-> **Rust implementation available:** A complete Rust replacement of the Memory Service and Gateway (Axum + Tokio + SQLite FTS5 + BY_RAG_V2 HTTP backend) lives in [`crates/`](./crates/) with documentation in [`rust/README.md`](./rust/README.md). Build with `cargo build --release -p amf-server` and run `./target/release/amf serve`.
+**Agent-MemoryForge helps agents carry decisions and personal preferences across conversations.** It resolves whose memory applies, which version is effective and what the caller actually received. The console lets you connect an agent, inspect a call, correct its source and retry the question.
 
-**Agent-MemoryForge is a production-oriented memory layer for AI agents.**
+Start standalone with the Rust `simple` profile. Select `byrag` to use `byrag-mem` with optional vector retrieval and reranking. Either profile can independently enable document evidence or publish explicitly approved relationships against a BY_RAG tenant ontology. Memory retrieval never traverses a graph. A graph match can help locate a document passage.
 
-It gives customer-owned agents durable, searchable, scoped, auditable memory
-without forcing teams to replace LangChain, LangGraph, OpenAI Agents SDK,
-AutoGen, CrewAI, custom agent loops, or their own MCP tool stacks.
+Use `POST /v1/memory/context` with one question. The service separates actionable memory from citable document passages and reports each route’s status. [中文产品定义、接入和示例](docs/AGENT_EVIDENCE.zh-CN.md) · [API](docs/API_REFERENCE.md) · [Deployment](rust/README.md)
 
-Agent-MemoryForge is not trying to be another all-in-one agent platform. It is
-the memory plane that serious agent systems usually end up needing after the
-first demo works:
+Build with `cargo build --release -p amf-server` and run `./target/release/amf serve`. The gateway works with customer-owned agents, the included runtime and MCP.
+
+| Goal | Start with | What to verify |
+|---|---|---|
+| Carry preferences and decisions into a new conversation | AMF `simple` or `byrag` | Identity, effective version, scope and selected entries |
+| Check a rule in the original text | BY_RAG `/api/retrieve` | Passage, revision, applicable source and channel status |
+| Compare a prior decision with a current rule | AMF `/v1/memory/context` with document lookup enabled | Separate sources and a clear explanation of any conflict |
+
+For an existing BY_RAG MCP client, `context_pack` remains available. Choose one context entry point per turn to avoid duplicate retrieval.
+
+**Try it in the console.** In the isolated example, Lin and a colleague share a 15-minute rollback window. Only Lin sees a personal response preference. Correct the window to 30 minutes and compare the same question in both versions. Then connect your own agent.
+
+## At a glance
 
 - tenant/workspace/actor isolation
 - three memory tiers only: `preferences`, `semantic`, `stm`
@@ -176,9 +184,7 @@ memory context from the three canonical tiers:
 - `semantic` — query-ranked `## Relevant Semantic Facts` (each fact may carry an inline `relationship`)
 - `stm` — non-overlapping conversation summary chunks, oldest → newest, in `## Recent Conversation Memory`
 
-An optional context planner can use a cheaper LLM to decide which memory tiers
-to include for a specific query. The default deterministic path remains usable
-without that planner.
+The Rust evidence route uses deterministic rules. Use `source=memory` for continuity, `documents` for a primary source, `both` to compare, or `auto` to select by task. `messages` contains the budgeted memory. Check `documents.items` separately and require `require_documents=true` when a missing reference must stop the operation.
 
 ### Workspace MCP Configuration
 
@@ -369,9 +375,7 @@ and are queryable with the `entity` / `relation` search filters.
 > (`kg_relations` text-triple) memory tiers were **removed**. `POST /v1/memory/write`
 > or `/read` with `tier: "wm"` / `"graph"`, or `/search` with explicit `tiers`
 > containing `"wm"` / `"graph"`, now return **HTTP 422 `Unsupported tier: ...`**.
-> Task state belongs to the agent runtime / skills, not to memory. BY_RAG's
-> *document* Neo4j knowledge graph (used by `graph_context` on `/api/retrieve`)
-> is a separate document-QA capability and is not affected.
+> Task state belongs to the agent runtime. Approved `semantic.relationship` values can be published separately to BY_RAG under a pinned tenant ontology. The document search can use graph neighbors to find actual passages.
 
 Every tier returns a strict fixed-key canonical JSON `data` object (11 keys for
 `preferences`, 15 for `semantic`, 15 for `stm`) with bitemporal fields
@@ -1286,7 +1290,7 @@ the Gateway memory API plus the official Python SDK.
 AMF integrates with BY_RAG in three opt-in layers (each disabled by default, so default `simple` deployments are 100% unchanged):
 
 1. **Memory backend (`profile=byrag`)**: delegates memory storage/recall to BY_RAG's `byrag-mem` (`AGENT_MEMORY_BYRAG_BASE_URL` + `AGENT_MEMORY_BYRAG_SERVICE_KEY`), keeping `tenant_id`/`workspace_id`/`actor_user_id` isolation end-to-end.
-2. **Document-RAG fanout (`AGENT_MEMORY_BYRAG_DOCS_*`)**: optionally fuses `byrag-rag` document evidence (`/api/retrieve` only — **never** `/api/query`, zero LLM calls) into `/v1/memory/context` and `/v1/memory/retrieve` under a separate `data.documents` field.
+2. **Document-RAG fanout (`AGENT_MEMORY_BYRAG_DOCS_*`)**: optionally fuses `byrag-rag` document evidence (`/api/retrieve` with optional `/api/passage` verification) into `/v1/memory/context` and `/v1/memory/retrieve` under a separate `data.documents` field.
 3. **Enterprise account sync bridge (`AGENT_MEMORY_BYRAG_USER_SYNC_*`)**: propagates AMF admin user disable/enable (`is_active: false/true`) and bulk user sync to `byrag-rag` `/api/tenant/sync/users`, so offboarded users are also blocked from BY_RAG projected access (provided the bridge ran successfully).
 
 ```
@@ -1322,6 +1326,8 @@ Enterprise users / IAM scripts
 | `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` | unset | Shared key (`X-Byrag-Tenant-Key`) — matches `byrag-rag` `BYRAG_TENANT_PROJECTION_KEY` or a per-tenant key |
 | `AGENT_MEMORY_BYRAG_DOCS_TIMEOUT_MS` | `2000` | Doc fanout timeout (clamped 100–15000 ms) |
 | `AGENT_MEMORY_BYRAG_DOCS_TOP_K` | `5` | Doc fanout `top_k` (1–20) |
+| `AGENT_MEMORY_BYRAG_DOCS_GRAPH_ENABLED` / `AGENT_MEMORY_BYRAG_DOCS_RERANK_ENABLED` | unset | Pin document graph expansion or reranking |
+| `AGENT_MEMORY_BYRAG_GRAPH_WRITE_ENABLED` | `false` | Allow explicitly approved project facts to be published to the BY_RAG tenant graph |
 | `AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED` | `false` | Enable user status push to BY_RAG `/api/tenant/sync/users` |
 | `AGENT_MEMORY_BYRAG_RAG_URL` | falls back to `AGENT_MEMORY_BYRAG_DOCS_URL` | `byrag-rag` base URL for account sync |
 | `AGENT_MEMORY_BYRAG_USER_SYNC_TIMEOUT_MS` | `2000` | Per-batch sync timeout (clamped 100–15000 ms) |
@@ -1339,4 +1345,4 @@ AMF can optionally fuse document evidence from `byrag-rag` `/api/retrieve` (retr
 | `AGENT_MEMORY_BYRAG_DOCS_TIMEOUT_MS` | `2000` | Per-request timeout budget (clamped 100–15000 ms). |
 | `AGENT_MEMORY_BYRAG_DOCS_TOP_K` | `5` | `top_k` sent to `/api/retrieve` (1–20). |
 
-AMF sends `X-Tenant-Id`, `X-Workspace-Id` and `X-Actor-User-Id` from the **authenticated principal** for JWT callers (body overrides are ignored). If `byrag-rag` is unreachable, times out, returns non-2xx (e.g. empty tenant corpus `400` or `401`/`403`), AMF still returns its normal memory response with `documents: {"ok": false, "degraded": true, "reason": ...}` and never falls back to another tenant.
+AMF sends `X-Tenant-Id`, `X-Workspace-Id` and `X-Actor-User-Id` from the **authenticated principal** for JWT callers (body overrides are ignored). If document retrieval fails, the default response preserves available memory and reports the document error. `require_documents=true` returns 424 unless `document_state` is `complete`. Requests stay within the authorized tenant.

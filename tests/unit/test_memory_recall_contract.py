@@ -117,7 +117,7 @@ def _sdk_context(
 ) -> str:
     client = client or MemoryClient("http://memory.example", tenant_id="tenant_acme", workspace_id="dw_ops")
     messages = client.build_context(
-        query=query,
+        query=query, assemble_locally=True,
         user_id=user_id,
         conversation_id=conversation_id,
         **kwargs,
@@ -125,7 +125,7 @@ def _sdk_context(
     return "\n".join(str(message.get("content") or "") for message in messages)
 
 
-def test_sdk_context_recalls_expected_preference_stm_semantic_and_graph(mocker):
+def test_sdk_context_recalls_only_preference_stm_and_semantic(mocker):
     client = MemoryClient("http://memory.example", tenant_id="tenant_acme", workspace_id="dw_ops")
     fake = _FakeMemoryClient()
     mocker.patch.object(client, "memory_read", side_effect=fake.memory_read)
@@ -139,9 +139,8 @@ def test_sdk_context_recalls_expected_preference_stm_semantic_and_graph(mocker):
     assert "排查 finance_mrr freshness" in content
     assert "## Relevant Semantic Facts" in content
     assert "09:00 Asia/Shanghai" in content
-    assert "## Knowledge Graph" in content
-    assert "raw_invoices" in content
-    assert "raw_payments" in content
+    assert "## Knowledge Graph" not in content
+    assert not any(c.get("tiers") == ["graph"] for c in fake.search_calls)
     assert "memory/dw.md" not in content
     assert "score" not in content.lower()
     assert "entry_id" not in content
@@ -185,7 +184,7 @@ def test_sdk_context_uses_identifier_fallback_but_limits_backend_searches(mocker
     assert "finance_mrr" in queries
     assert len([q for q in queries if q]) <= 4
     assert "09:00 Asia/Shanghai" in content
-    assert "raw_invoices" in content
+    assert all(c.kwargs["tiers"] == ["semantic"] for c in search.call_args_list)
 
 
 def test_sdk_current_user_message_can_override_preference_without_mutating_memory(mocker):
@@ -258,5 +257,4 @@ def test_reference_context_keeps_memory_sections_separate(monkeypatch):
     assert "## User Preferences" in content
     assert "## Relevant Conversation History" in content
     assert "## Relevant Semantic Facts" in content
-    assert "## Knowledge Graph" in content
-    assert content.index("## Relevant Semantic Facts") < content.index("## Knowledge Graph")
+    assert "## Knowledge Graph" not in content

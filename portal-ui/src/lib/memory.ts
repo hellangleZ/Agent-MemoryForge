@@ -611,6 +611,8 @@ export function buildWriteBody(input: WriteMemoryInput): Record<string, unknown>
 
 export interface ContextMemoryParams {
   query: string;
+  preview?: boolean;
+  source?: 'memory' | 'documents' | 'auto' | 'both';
   user_id?: string;
   conversation_id?: string;
   include_preferences?: boolean;
@@ -623,6 +625,7 @@ export interface ContextMemoryParams {
 
 export function buildContextBody(params: ContextMemoryParams): Record<string, unknown> {
   const body: Record<string, unknown> = {
+    preview: params.preview ?? true, source: params.source ?? 'memory',
     query: params.query,
     include_preferences: params.include_preferences ?? true,
     include_semantic: params.include_semantic ?? true,

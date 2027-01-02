@@ -1,5 +1,4 @@
 import sqlite3
-from typing import Any, Dict
 
 import pytest
 from fastapi import HTTPException
@@ -130,11 +129,12 @@ def _seed_recall_data(orch, *, tenant_id: str = "tenant_acme", workspace_id: str
             tenant_id=tenant_id,
             workspace_id=workspace_id,
             payload={
-                "tier": "graph",
+                "tier": "semantic",
                 "scope": "project",
-                "subject": subject,
-                "relation": relation,
-                "obj": obj,
+                "content": f"{subject} {relation} {obj}",
+                "metadata": {
+                    "relationship": {"subject": subject, "relation": relation, "object": obj}
+                },
             },
         )
 
@@ -219,6 +219,7 @@ def test_real_sdk_context_recalls_all_expected_memory_tiers(seeded_orchestrator)
             user_id="alice",
             conversation_id="conv_dw_1",
             max_search_queries=2,
+            assemble_locally=True,  # This legacy in-process adapter only provides read and search.
         )
     )
 
@@ -229,14 +230,14 @@ def test_real_sdk_context_recalls_all_expected_memory_tiers(seeded_orchestrator)
     assert "## Relevant Semantic Facts" in content
     assert "09:00 Asia/Shanghai" in content
     assert "owner 是 Alice" in content
-    assert "## Knowledge Graph" in content
+    assert "## Knowledge Graph" not in content
     assert "raw_invoices" in content
     assert "raw_payments" in content
     assert "entry_id" not in content
     assert "<!-- am:entry" not in content
 
 
-def test_private_tiers_are_user_scoped_but_semantic_and_graph_are_workspace_shared(seeded_orchestrator):
+def test_private_tiers_are_user_scoped_but_project_relationships_are_shared(seeded_orchestrator):
     bob = _OrchestratorClient(
         seeded_orchestrator,
         tenant_id="tenant_acme",
@@ -251,6 +252,7 @@ def test_private_tiers_are_user_scoped_but_semantic_and_graph_are_workspace_shar
             user_id="bob",
             conversation_id="conv_dw_1",
             max_search_queries=2,
+            assemble_locally=True,  # This legacy in-process adapter only provides read and search.
         )
     )
 
@@ -300,6 +302,7 @@ def test_workspace_scope_prevents_cross_workspace_semantic_recall(seeded_orchest
             user_id="alice",
             conversation_id="conv_dw_1",
             max_search_queries=2,
+            assemble_locally=True,  # This legacy in-process adapter only provides read and search.
         )
     )
 
@@ -308,7 +311,7 @@ def test_workspace_scope_prevents_cross_workspace_semantic_recall(seeded_orchest
     assert "raw_invoices" not in content
 
 
-def test_distill_contract_classifies_preferences_semantic_graph_and_stm(monkeypatch):
+def test_distill_contract_stores_relations_as_semantic_and_keeps_preferences_and_stm(monkeypatch):
     from agent_runtime.memory_distill.job_schema import new_job
     from scripts import memory_distill_worker
 
@@ -373,9 +376,11 @@ def test_distill_contract_classifies_preferences_semantic_graph_and_stm(monkeypa
 
     tiers = [call["tier"] for call in client.calls]
     assert tiers.count("stm") == 1
-    assert tiers.count("semantic") == 1
+    assert tiers.count("semantic") == 3
     assert tiers.count("preferences") == 1
-    assert tiers.count("graph") == 2
+    assert "graph" not in tiers
+    relations = [call["data"]["relationship"] for call in client.calls if "relationship" in call.get("data", {})]
+    assert {r["object"] for r in relations} == {"raw_invoices", "raw_payments"}
 
 
 def test_distill_contract_does_not_promote_transient_chat_to_long_term(monkeypatch):

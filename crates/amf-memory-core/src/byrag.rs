@@ -27,6 +27,15 @@ pub struct ByragHttpBackend {
 }
 
 impl ByragHttpBackend {
+    pub async fn list(&self, mut body: Value) -> Result<Value, BackendError> {
+        encode_request_identities(&mut body);
+        let mut out = self
+            .request_json(Method::POST, "/v1/memory/list", Some(&body), true)
+            .await?;
+        decode_response_identities(&mut out);
+        Ok(out)
+    }
+
     pub fn from_env() -> Result<Self, String> {
         let base_url = std::env::var("AGENT_MEMORY_BYRAG_BASE_URL")
             .or_else(|_| std::env::var("BYRAG_BASE_URL"))
@@ -671,6 +680,9 @@ fn build_write_body(req: &WriteRequest, norm: &NormalizedWrite) -> Value {
     // `metadata.relationship` so `byrag-mem` and `local` store identical `data.relationship`.
     // `metadata.id` is isolated so callers cannot overwrite another row via `metadata.id`.
     let mut meta = req.metadata.clone();
+    if norm.tier == "preferences" {
+        meta.insert("retain_preference_history".into(), json!(true));
+    }
     if meta.get("relationship").is_none_or(Value::is_null) {
         if let Some(rel) = norm.data.get("relationship").filter(|v| !v.is_null()) {
             meta.insert("relationship".into(), rel.clone());
@@ -987,7 +999,11 @@ fn normalize_retrieve_lane_data(q: &RetrieveQuery, data: Value) -> Value {
             .as_deref()
             .map(str::trim)
             .is_some_and(|k| !k.is_empty());
-        normalize_preferences_read(data, has_key)
+        if q.extra.get("include_provenance") == Some(&Value::Bool(true)) && data.is_array() {
+            data
+        } else {
+            normalize_preferences_read(data, has_key)
+        }
     } else {
         data
     }
@@ -1175,6 +1191,18 @@ impl MemoryBackend for ByragHttpBackend {
                         // `exclude_recent_turns` is forwarded to upstream (inside the body)
                         // and trusted there; it is NOT re-applied locally (no double-filter).
                         Value::Array(normalize_stm_read(v, &filters, requested_limit))
+                    }
+                    "preferences"
+                        if req.extra.get("include_provenance") == Some(&Value::Bool(true))
+                            && v.is_array() =>
+                    {
+                        let rows = v.as_array().expect("checked above");
+                        Value::Array(
+                            rows.iter()
+                                .skip(rows.len().saturating_sub(requested_limit.max(1) as usize))
+                                .cloned()
+                                .collect(),
+                        )
                     }
                     "preferences" => normalize_preferences_read(v, has_key),
                     _ => v,

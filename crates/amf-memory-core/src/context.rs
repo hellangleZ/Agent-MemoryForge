@@ -290,7 +290,12 @@ fn item_passes_context_filters(item: &Value, filters: &TimeFilters) -> bool {
         return false;
     }
     let mut top = serde_json::Map::new();
-    for k in ["superseded_by", "expires_at_s"] {
+    for k in [
+        "superseded_by",
+        "superseded_at",
+        "superseded_from",
+        "expires_at_s",
+    ] {
         if let Some(v) = item.get(k).filter(|v| !v.is_null()) {
             top.insert(k.to_string(), v.clone());
         }
@@ -482,7 +487,11 @@ fn is_canonical_preference_item(map: &serde_json::Map<String, Value>) -> bool {
 /// a single canonical 11-key item, or an array of canonical items (later
 /// entries win on duplicate keys). Values are never JSON-encoded unless they
 /// are non-string (string values render as-is).
-fn format_preferences_section(data: Option<&Value>, filters: &TimeFilters) -> String {
+fn format_preferences_section(
+    data: Option<&Value>,
+    filters: &TimeFilters,
+    choices: &mut Choices,
+) -> String {
     let Some(raw) = data else {
         return String::new();
     };
@@ -538,7 +547,21 @@ fn format_preferences_section(data: Option<&Value>, filters: &TimeFilters) -> St
         if v.is_null() {
             continue;
         }
-        lines.push(format!("- {k}: {}", value_display(&v)));
+        let line = format!("- {k}: {}", value_display(&v));
+        let item = data
+            .as_array()
+            .and_then(|arr| arr.iter().rev().find(|it| view_str(it, "key") == Some(&k)))
+            .or_else(|| {
+                view_str(data, "key")
+                    .filter(|name| *name == k)
+                    .map(|_| data)
+            })
+            .unwrap_or(&Value::Null);
+        choices.record("preferences", item, &line, "included");
+        if let Some(choice) = choices.rows.last_mut() {
+            choice["key"] = json!(k);
+        }
+        lines.push(line);
     }
     if lines.len() > 1 {
         lines.join("\n")
@@ -583,7 +606,11 @@ fn stm_sort_key(item: &Value) -> (bool, i64, String, String) {
 }
 
 /// Chronological (oldest → newest) STM chunk summaries, each rendered ONCE.
-fn format_stm_section(data: Option<&Value>, filters: &TimeFilters) -> String {
+fn format_stm_section(
+    data: Option<&Value>,
+    filters: &TimeFilters,
+    choices: &mut Choices,
+) -> String {
     let Some(raw) = data else {
         return String::new();
     };
@@ -619,13 +646,20 @@ fn format_stm_section(data: Option<&Value>, filters: &TimeFilters) -> String {
         let Some(text) = stm_item_text(item) else {
             continue;
         };
+        if let Some(reason) = choices.suppression(item, &text) {
+            choices.record("stm", item, "", reason);
+            continue;
+        }
         if !seen.insert(text.clone()) {
+            choices.record("stm", item, "", "duplicate");
             continue;
         }
         let mut hints = hint_occurred_stm(item);
         hints.push_str(&hint_valid(item));
         hints.push_str(&hint_relationship(item));
-        lines.push(format!("- {text}{hints}"));
+        let line = format!("- {text}{hints}");
+        choices.record("stm", item, &line, "included");
+        lines.push(line);
     }
     if lines.len() > 1 {
         lines.join("\n")
@@ -640,6 +674,7 @@ fn format_hits_section(
     data: Option<&Value>,
     include_sources: bool,
     filters: &TimeFilters,
+    choices: &mut Choices,
 ) -> String {
     let Some(raw) = data else {
         return String::new();
@@ -660,8 +695,10 @@ fn format_hits_section(
         return String::new();
     }
     let mut lines = vec![SEMANTIC_SECTION_HEADER.to_string()];
+    let mut seen = std::collections::HashSet::new();
     for hit in hits.iter().take(20) {
         if !item_passes_context_filters(hit, filters) {
+            choices.record("semantic", hit, "", "inactive");
             continue;
         }
         let text = hit_context_text(hit);
@@ -679,7 +716,14 @@ fn format_hits_section(
         } else {
             format!(" ({source})")
         };
-        lines.push(format!("- {text}{hints}{suffix}"));
+        // Merge equal assertions in the prompt, retaining each source's separate ID.
+        if choices.whole && !seen.insert((text.clone(), hints.clone())) {
+            choices.record("semantic", hit, "", "duplicate");
+            continue;
+        }
+        let line = format!("- {text}{hints}{suffix}");
+        choices.record("semantic", hit, &line, "included");
+        lines.push(line);
     }
     if lines.len() > 1 {
         lines.join("\n")
@@ -766,6 +810,7 @@ fn build_retrieve_queries(req: &ContextRequest) -> Vec<RetrieveQuery> {
         q.tier = Some("preferences".into());
         q.user_id = req.user_id.clone();
         q.limit = Some(req.preference_limit);
+        q.extra.insert("include_provenance".into(), json!(true));
         apply_query_time_filters(&mut q, req);
         queries.push(q);
     }
@@ -842,13 +887,23 @@ pub async fn build_context_for(
 
 pub async fn build_context_for_with_timeout_ms(
     backend: &dyn MemoryBackend,
-    req: ContextRequest,
+    mut req: ContextRequest,
     raw_timeout_ms: u64,
 ) -> Result<ContextData, BackendError> {
     require_scope(&req.tenant_id, &req.workspace_id)?;
     // Invalid `as_of`/`valid_at` is an explicit bad query parameter: 422, never
     // silently degraded, even when `fail_open` is true.
-    let _time_filters = TimeFilters::from_context(&req)?;
+    let filters = TimeFilters::from_context(&req)?;
+    // Runtime context selects actionable facts. Search/read remain explicit archive tools.
+    if filters.valid_at.is_none()
+        && !filters.include_superseded
+        && req.extra.get("time_policy").and_then(Value::as_str) != Some("archive")
+    {
+        req.valid_at = Some(json!(filters
+            .as_of
+            .map(|(iso, _)| iso)
+            .unwrap_or_else(canonical::now_z)));
+    }
 
     let use_batch = backend.name() == "byrag_http" && byrag_retrieve_enabled();
     let timeout_ms = clamp_context_retrieve_timeout_ms(raw_timeout_ms);
@@ -952,6 +1007,9 @@ async fn build_context_fanout(
                         tier: "preferences".into(),
                         user_id: req.user_id.clone(),
                         limit: Some(req.preference_limit),
+                        extra: [("include_provenance".into(), json!(true))]
+                            .into_iter()
+                            .collect(),
                         as_of: req.as_of.clone(),
                         valid_at: req.valid_at.clone(),
                         include_superseded: req.include_superseded,
@@ -1064,6 +1122,81 @@ fn slots_have_degraded_flags(slots: &ContextSlots) -> bool {
         .any(|v| v.get("degraded").and_then(Value::as_bool).unwrap_or(false))
 }
 
+#[derive(Default)]
+struct Choices {
+    rows: Vec<Value>,
+    blocked: Vec<String>,
+    archive: bool,
+    whole: bool,
+}
+
+impl Choices {
+    fn record(&mut self, tier: &str, item: &Value, line: &str, reason: &str) {
+        let field = |name: &str| view_val(item, name).or_else(|| item["metadata"].get(name));
+        let id = field("entry_id").or_else(|| field("id"));
+        self.rows.push(json!({
+            "tier":tier, "scope":if tier=="semantic" {"workspace"} else {"personal"},
+            "entry_id":id, "revision_id":field("revision_id"), "reason":reason, "line":line,
+            "recorded_at":field("recorded_at"), "valid_from":field("valid_from"),
+            "valid_until":field("valid_until"),"source":field("source"),
+            "source_event_id":field("source_event_id"),"supersedes":field("supersedes"),
+        }));
+    }
+
+    fn suppression(&self, item: &Value, text: &str) -> Option<&'static str> {
+        if self.archive {
+            return None;
+        }
+        let id = view_str(item, "entry_id").or_else(|| item["metadata"]["id"].as_str());
+        if id.is_some_and(|id| self.blocked.iter().any(|b| b == id)) {
+            return Some("review_summary");
+        }
+        // Retain historical summaries for audit. A superseded origin is no longer current evidence.
+        let origins = item["metadata"]["derived_from"]
+            .as_array()
+            .or_else(|| item["derived_from"].as_array());
+        for fact in self
+            .rows
+            .iter()
+            .filter(|r| r["tier"] == "semantic" && r["reason"] == "included")
+        {
+            let Some(replaced) = fact["supersedes"].as_array().filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            if origins.is_some_and(|ids| ids.iter().any(|v| replaced.contains(v))) {
+                return Some("superseded_origin");
+            }
+            if let Some(line) = fact["line"].as_str() {
+                if conflicting_measure(line, text) {
+                    return Some("review_summary");
+                }
+            }
+        }
+        None
+    }
+}
+
+// A legacy summary without lineage can be held for review, never erased by a heuristic.
+// Require a common named subject and incompatible quantities in the same unit.
+pub fn conflicting_measure(fact: &str, summary: &str) -> bool {
+    static LABEL: Lazy<Regex> = Lazy::new(|| Regex::new(r"[A-Za-z][A-Za-z0-9_-]{3,}").unwrap());
+    static MEASURE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(\d+(?:\.\d+)?)\s*(小时|分钟|秒|天|个月|元|%|ms\b|minutes?\b|hours?\b)")
+            .unwrap()
+    });
+    if !LABEL.find_iter(fact).any(|m| {
+        m.as_str().chars().any(|c| c.is_ascii_uppercase())
+            && LABEL.find_iter(summary).any(|x| x.as_str() == m.as_str())
+    }) {
+        return false;
+    }
+    MEASURE.captures_iter(fact).any(|a| {
+        MEASURE
+            .captures_iter(summary)
+            .any(|b| a[2] == b[2] && a[1] != b[1])
+    })
+}
+
 fn assemble_context(
     req: &ContextRequest,
     slots: &ContextSlots,
@@ -1076,20 +1209,40 @@ fn assemble_context(
     let filters = TimeFilters::from_context(req).unwrap_or_default();
     let (want_pref, want_stm, want_sem) = planned_counts(req);
 
+    let mut choices = Choices {
+        whole: req.extra.get("packing").and_then(Value::as_str) == Some("whole"),
+        archive: req.include_superseded
+            || req.extra.get("time_policy").and_then(Value::as_str) == Some("archive"),
+        blocked: req
+            .extra
+            .get("_review_summaries")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        ..Default::default()
+    };
     // 1. Cache-stable prefix: preferences only (sorted by key).
     let stable_prefix = if want_pref {
-        format_preferences_section(slots.prefs.as_ref(), &filters)
+        format_preferences_section(slots.prefs.as_ref(), &filters, &mut choices)
     } else {
         String::new()
     };
     // 2. Per-turn dynamic block: semantic (first) then STM (second).
     let sem_sec = if want_sem {
-        format_hits_section(slots.sem.as_ref(), req.include_sources, &filters)
+        format_hits_section(
+            slots.sem.as_ref(),
+            req.include_sources,
+            &filters,
+            &mut choices,
+        )
     } else {
         String::new()
     };
     let stm_sec = if want_stm {
-        format_stm_section(slots.stm.as_ref(), &filters)
+        format_stm_section(slots.stm.as_ref(), &filters, &mut choices)
     } else {
         String::new()
     };
@@ -1111,6 +1264,7 @@ fn assemble_context(
         sections.push(sp.to_string());
     }
     sections.push(SDK_MEMORY_CONTEXT_RULES.trim().to_string());
+    let preamble = sections.join("\n\n");
     if !stable_prefix.is_empty() {
         sections.push(stable_prefix.clone());
     }
@@ -1124,7 +1278,46 @@ fn assemble_context(
         .collect::<Vec<_>>()
         .join("\n\n");
     let truncated = req.max_chars > 0 && full_content.chars().count() > req.max_chars;
-    let content = truncate_chars(&full_content, req.max_chars);
+    // Legacy SDK callers can opt into the original Python character slice. The API
+    // requests whole items so a cut cannot reverse the meaning of a condition.
+    let whole = choices.whole;
+    let mut cursor = preamble.len();
+    let mut last_complete = cursor;
+    let cut = if truncated {
+        full_content
+            .char_indices()
+            .nth(req.max_chars)
+            .map_or(full_content.len(), |x| x.0)
+    } else {
+        full_content.len()
+    };
+    let mut included = 0;
+    for row in &mut choices.rows {
+        if row["reason"] != "included" {
+            row.as_object_mut().unwrap().remove("line");
+            continue;
+        }
+        let line = row["line"].as_str().unwrap_or_default();
+        if let Some(at) = full_content[cursor..].find(line) {
+            cursor += at + line.len();
+            if cursor <= cut {
+                last_complete = cursor;
+                included += 1;
+                continue;
+            }
+        }
+        row["reason"] = json!("budget");
+        row.as_object_mut().unwrap().remove("line");
+    }
+    let content = if whole && truncated {
+        if last_complete > cut {
+            String::new()
+        } else {
+            full_content[..last_complete].to_owned()
+        }
+    } else {
+        truncate_chars(&full_content, req.max_chars)
+    };
     let prompt_chars = content.chars().count();
 
     let memory_section_present = !stable_prefix.is_empty() || !dynamic_context.is_empty();
@@ -1147,7 +1340,7 @@ fn assemble_context(
     }
     let state = if degraded {
         "degraded"
-    } else if !memory_section_present || content.is_empty() {
+    } else if !memory_section_present || content.is_empty() || included == 0 {
         "empty"
     } else {
         "ok"
@@ -1163,6 +1356,8 @@ fn assemble_context(
         prompt_chars,
         degraded,
         state: state.to_string(),
+        selections: choices.rows,
+        truncated,
         stable_prefix,
         dynamic_context,
     }

@@ -12,7 +12,6 @@ import {
   isAuthError,
   memoryContext,
   parseApiError,
-  setWorkspace,
 } from '@/lib/api';
 import type { MemoryContextData } from '@/lib/memory';
 import { ContextContentBody, ContextStatusBadges } from '@/components/memory/ContextResultView';
@@ -203,7 +202,7 @@ export function ChatWindow({ agentId = 'code-assistant' }: ChatWindowProps) {
     {
       id: 'welcome',
       role: 'assistant',
-      content: '你好！我是你的 Agent 助手。可以在下方输入问题，或在右侧预览本次对话将注入的记忆上下文。',
+      content: '你好！我是你的 Agent 助手。可以在下方输入问题，或在右侧按当前问题试查记忆。',
       timestamp: new Date(),
     },
   ]);
@@ -212,7 +211,7 @@ export function ChatWindow({ agentId = 'code-assistant' }: ChatWindowProps) {
   const [currentTool, setCurrentTool] = useState<string | null>(null);
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [conversationDraft, setConversationDraft] = useState('');
-  const [workspaceId, setWorkspaceId] = useState('ws_default');
+  const [workspaceId] = useState(getWorkspace);
   const [activeAgent, setActiveAgent] = useState(agentId);
   const [availableAgents, setAvailableAgents] = useState<string[]>([agentId, 'default']);
   const [currentUserId, setCurrentUserId] = useState('');
@@ -247,14 +246,13 @@ export function ChatWindow({ agentId = 'code-assistant' }: ChatWindowProps) {
   }, [agentId]);
 
   useEffect(() => {
-    const ws = getWorkspace() || 'ws_default';
-    setWorkspaceId(ws);
-    const key = `portal_conversation_id__${agentId}__${ws}`;
-    const saved = localStorage.getItem(key);
-    if (saved) {
-      setConversationId(saved);
-      setConversationDraft(saved);
-    }
+    if(!currentUserId)return;
+    const key = `portal_conversation_id__${currentUserId}__${agentId}__${workspaceId}`;
+    const saved=localStorage.getItem(key);
+    setConversationId(saved || null);
+    setConversationDraft(saved || '');
+    setPreviewData(null);
+    setPreviewError(null);
 
     getAgents()
       .then((res) => {
@@ -266,7 +264,7 @@ export function ChatWindow({ agentId = 'code-assistant' }: ChatWindowProps) {
       .catch(() => {
         // Keep default agent list on discovery failure.
       });
-  }, [agentId]);
+  }, [agentId,workspaceId,currentUserId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -292,12 +290,12 @@ export function ChatWindow({ agentId = 'code-assistant' }: ChatWindowProps) {
   const saveConversationId = useCallback(
     (cid: string) => {
       if (!cid) return;
-      const ws = getWorkspace() || 'ws_default';
-      localStorage.setItem(`portal_conversation_id__${activeAgent}__${ws}`, cid);
+      if (getWorkspace() !== workspaceId) return;
+      localStorage.setItem(`portal_conversation_id__${currentUserId}__${activeAgent}__${workspaceId}`, cid);
       setConversationId(cid);
       setConversationDraft(cid);
     },
-    [activeAgent]
+    [activeAgent,currentUserId,workspaceId]
   );
 
   useEffect(() => {
@@ -322,6 +320,7 @@ export function ChatWindow({ agentId = 'code-assistant' }: ChatWindowProps) {
       const started = performance.now();
       try {
         const data = await memoryContext({
+          preview: true, source: 'memory',
           query: q,
           user_id: currentUserId,
           conversation_id: conversationId || undefined,
@@ -497,7 +496,7 @@ export function ChatWindow({ agentId = 'code-assistant' }: ChatWindowProps) {
   const handleNewChat = () => {
     abortControllerRef.current?.abort();
     const ws = getWorkspace() || 'ws_default';
-    localStorage.removeItem(`portal_conversation_id__${activeAgent}__${ws}`);
+    localStorage.removeItem(`portal_conversation_id__${currentUserId}__${activeAgent}__${ws}`);
     setConversationId(null);
     setConversationDraft('');
     setPreviewData(null);
@@ -510,12 +509,6 @@ export function ChatWindow({ agentId = 'code-assistant' }: ChatWindowProps) {
         timestamp: new Date(),
       },
     ]);
-  };
-
-  const handleWorkspaceCommit = () => {
-    const next = workspaceId.trim() || 'ws_default';
-    setWorkspace(next);
-    setWorkspaceId(next);
   };
 
   return (
@@ -597,24 +590,7 @@ export function ChatWindow({ agentId = 'code-assistant' }: ChatWindowProps) {
               className="h-8 min-w-0 flex-1 rounded-md border bg-card px-2 font-mono text-xs text-text-primary focus:border-ring/60 focus:outline-none"
             />
           </div>
-          <div className="flex items-center gap-2">
-            <label htmlFor="chat-workspace-id" className="shrink-0 text-xs font-medium text-text-secondary">
-              workspace_id
-            </label>
-            <input
-              id="chat-workspace-id"
-              value={workspaceId}
-              onChange={(e) => setWorkspaceId(e.target.value)}
-              onBlur={handleWorkspaceCommit}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  handleWorkspaceCommit();
-                }
-              }}
-              className="h-8 min-w-0 flex-1 rounded-md border bg-card px-2 font-mono text-xs text-text-primary focus:border-ring/60 focus:outline-none"
-            />
-          </div>
+          <p className="flex items-center gap-2 text-xs text-text-muted">当前工作空间 <code>{workspaceId}</code></p>
         </div>
       </div>
 
@@ -783,7 +759,7 @@ export function ChatWindow({ agentId = 'code-assistant' }: ChatWindowProps) {
                 </button>
               </div>
               <p className="mt-1 text-[11px] leading-4 text-text-muted">
-                预览将注入下一条消息的三层记忆（仅预览，不会发送消息）。
+                这里按输入的问题单独试查。实际对话还会考虑历史消息和本轮策略。
               </p>
             </div>
 

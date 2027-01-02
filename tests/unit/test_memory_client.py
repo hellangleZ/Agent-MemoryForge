@@ -163,6 +163,17 @@ class TestMemoryClient:
         assert result["status"] == "success"
         mock_session.post.assert_called_once()
 
+    def test_build_context_calls_server_once_in_strict_mode(self, mocker):
+        client = MemoryClient("http://localhost:8001", tenant_id="t", workspace_id="ws")
+        messages = [{"role": "system", "content": "current"}]
+        request = mocker.patch.object(client, "_request", return_value={
+            "status": "success", "data": {"messages": messages}})
+        assert client.build_context(query="decision", fail_open=False, include_graph=True) == messages
+        request.assert_called_once()
+        method, path, body = request.call_args.args
+        assert (method, path, body["source"]) == ("POST", "v1/memory/context", "memory")
+        assert not body["fail_open"] and "graph" not in str(body)
+
     def test_build_context_returns_agent_ready_messages(self, mocker):
         """SDK users can build memory context without adopting the demo agent."""
         client = MemoryClient(
@@ -218,6 +229,7 @@ class TestMemoryClient:
         )
 
         messages = client.build_context(
+            assemble_locally=True, include_graph=True,
             query="finance_mrr freshness SLA 和上游依赖是什么？",
             user_id="u1",
             conversation_id="conv1",
@@ -228,7 +240,8 @@ class TestMemoryClient:
         assert "You are a data warehouse assistant." in messages[0]["content"]
         joined = "\n".join(message["content"] for message in messages)
         assert "finance_mrr refreshes daily by 08:30" in joined
-        assert "finance_mrr depends on fact_orders" in joined
+        assert "finance_mrr depends on fact_orders" not in joined
+        assert [c.kwargs["tiers"] for c in client.memory_search.call_args_list] == [["semantic"]]
         assert "Asia/Shanghai" in joined
 
     def test_build_context_fails_open_when_memory_is_unavailable(self, mocker):
@@ -239,7 +252,7 @@ class TestMemoryClient:
             side_effect=MemoryServiceError("memory service unavailable"),
         )
 
-        messages = client.build_context(query="hello", include_preferences=False)
+        messages = client.build_context(query="hello", include_preferences=False, assemble_locally=True)
 
         assert len(messages) == 1
         assert messages[0]["role"] == "system"
@@ -250,7 +263,7 @@ class TestMemoryClient:
         search = mocker.patch.object(client, "memory_search")
 
         client.build_context(
-            query="hello",
+            assemble_locally=True, query="hello",
             semantic_top_k=0,
             graph_top_k=0,
         )
@@ -262,7 +275,7 @@ class TestMemoryClient:
         read = mocker.patch.object(client, "memory_read")
 
         client.build_context(
-            query="hello",
+            assemble_locally=True, query="hello",
             user_id="u1",
             preference_limit=0,
             include_semantic=False,
@@ -312,11 +325,12 @@ class TestMemoryClient:
             "我现在这个 Northstar DW Ops 里，"
             "finance_mrr 的 freshness SLA 是什么？它上游依赖什么？"
         )
-        messages = client.build_context(query=query, include_preferences=False)
+        messages = client.build_context(query=query, include_preferences=False, assemble_locally=True)
 
         content = messages[0]["content"]
         assert "08:30 Asia/Shanghai" in content
-        assert "fact_orders" in content
+        assert "fact_orders" not in content
+        assert all(c.kwargs["tiers"] == ["semantic"] for c in search.call_args_list)
         queries = [call.kwargs["query"] for call in search.call_args_list]
         assert "finance_mrr" in queries
         assert len(queries) <= 4

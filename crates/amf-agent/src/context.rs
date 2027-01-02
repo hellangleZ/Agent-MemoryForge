@@ -8,24 +8,13 @@ use crate::models::ChatRequest;
 #[async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait ContextAssemblyHook: Send + Sync {
-    async fn assemble_context(
-        &self,
-        backend: Arc<dyn MemoryBackend>,
-        tenant_id: &str,
-        workspace_id: &str,
-        user_id: &str,
-        conversation_id: &str,
-        last_user: &str,
-        req: &ChatRequest,
-        extra: &Map<String, serde_json::Value>,
-    ) -> anyhow::Result<ContextData>;
-}
+    /// Runtime gateways may reuse the authenticated /context policy for a chat turn.
+    async fn prepare_evidence(&self, _request: serde_json::Value) -> Option<serde_json::Value> {
+        None
+    }
+    /// The model call completed with this assembly. Previews and failed calls have no receipt.
+    async fn confirm_delivery(&self, _tenant: &str, _workspace: &str, _actor: &str, _trace: &str) {}
 
-#[derive(Default)]
-pub struct DefaultContextAssembler;
-
-#[async_trait]
-impl ContextAssemblyHook for DefaultContextAssembler {
     async fn assemble_context(
         &self,
         backend: Arc<dyn MemoryBackend>,
@@ -104,6 +93,13 @@ impl ContextAssemblyHook for DefaultContextAssembler {
             state: "ok".into(),
             stable_prefix: assembled.stable_prefix,
             dynamic_context: assembled.dynamic_context,
+            ..Default::default()
         })
     }
 }
+
+#[derive(Default)]
+pub struct DefaultContextAssembler;
+
+#[async_trait]
+impl ContextAssemblyHook for DefaultContextAssembler {}

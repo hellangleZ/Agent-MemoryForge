@@ -19,6 +19,7 @@ use crate::{ApiConfig, GatewayUpstream};
 
 #[derive(Clone)]
 pub struct RuntimeStores {
+    pub(crate) journal: Arc<crate::journal::Journal>,
     pub runtime_dir: PathBuf,
     pub auth: Arc<dyn AuthStore>,
     pub usage: Arc<dyn UsageStore>,
@@ -41,7 +42,12 @@ impl RuntimeStores {
             .ok()
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty());
-        let runtime_dir = explicit_runtime.unwrap_or_else(|| PathBuf::from(".runtime"));
+        let runtime_dir = config
+            .gateway_parity
+            .runtime_dir
+            .clone()
+            .or(explicit_runtime)
+            .unwrap_or_else(|| PathBuf::from(".runtime"));
         let _ = std::fs::create_dir_all(&runtime_dir);
 
         let auth_db = std::env::var("PORTAL_AUTH_DB")
@@ -135,7 +141,22 @@ impl RuntimeStores {
                 backend.as_backend()
             };
 
+        let journal = Arc::new(crate::journal::Journal::open(
+            &runtime_dir.join("memory-control.sqlite"),
+        ));
+        // A remote AMF service runs the same write controls next to its own data.
+        let memory_backend: Arc<dyn amf_contract::MemoryBackend> =
+            if matches!(upstream, Some(GatewayUpstream::Http { .. })) {
+                memory_backend
+            } else {
+                Arc::new(crate::control::ManagedBackend {
+                    inner: memory_backend,
+                    journal: journal.clone(),
+                })
+            };
         let applied_mcp = Arc::new(amf_contract::AppliedMcpRegistry::new());
+        let mut state = crate::AppState::new(backend.clone(), config.clone());
+        state.upstream = upstream.cloned();
         let mut agent_rt = AgentRuntime::new(AgentRuntimeDeps {
             memory_backend,
             conversation_store: conversations.clone(),
@@ -144,6 +165,10 @@ impl RuntimeStores {
             obs_store: obs_store.clone(),
             config_store: config_trait.clone(),
         })
+        .with_context_hook(Arc::new(crate::evidence::AgentEvidence {
+            state,
+            journal: journal.clone(),
+        }))
         .with_env_llm();
         agent_rt.applied_mcp = applied_mcp.clone();
         let runtime = Arc::new(agent_rt);
@@ -182,6 +207,7 @@ impl RuntimeStores {
         let full_chain_state = Arc::new(full_chain_inner);
 
         Self {
+            journal,
             runtime_dir,
             auth: auth_store,
             usage: usage_store,

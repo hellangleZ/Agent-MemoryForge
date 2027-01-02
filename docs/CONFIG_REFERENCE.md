@@ -465,7 +465,7 @@ Environment variable:
 
 ## BY_RAG integration (memory backend, document fanout & enterprise account sync)
 
-All BY_RAG integration features are **opt-in and disabled by default**. When disabled (or when required URLs/keys are empty), AMF makes **zero** HTTP calls to `byrag-rag` sync endpoints and response schemas are **unchanged**.
+All BY_RAG integration features are **opt-in**. `simple` runs standalone. Either profile can enable document search, reviewed fact publication and account sync independently. See the [agent integration guide](AGENT_EVIDENCE.zh-CN.md).
 
 All `AGENT_MEMORY_BYRAG_*` variables are supported in `docker-compose.rust.yml` and `docker-compose.rust.prod.yml` (`memory` and `gateway` services) and documented in `env.full.example` and `.env.rust.example`.
 
@@ -488,12 +488,18 @@ Fanout runs **only** when `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED` is truthy **A
 | Env variable | Default | Range / clamp | Behavior & security notes |
 |---|---|---|---|
 | `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED` | `false` | `1/true/yes/on` | Master switch for document fanout on `/v1/memory/context` and `/v1/memory/retrieve`. |
-| `AGENT_MEMORY_BYRAG_DOCS_URL` | unset (`""`) | URL (trailing `/` stripped) | Base URL of **`byrag-rag`** (e.g. `http://byrag-api:8000`). Calls `POST {URL}/api/retrieve` only — never `/api/query`, never LLM. |
+| `AGENT_MEMORY_BYRAG_DOCS_URL` | unset (`""`) | URL (trailing `/` stripped) | Base URL of **`byrag-rag`** (e.g. `http://byrag-api:8000`). Search uses `POST /api/retrieve`. Citation checks use `POST /api/passage`. AMF does not request an answer from `/api/query`. |
 | `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` | unset (`""`) | secret string | Sent as `X-Byrag-Tenant-Key`. Redacted in `Debug` formatting and never included in error responses or logs. Must match `byrag-rag` `BYRAG_TENANT_PROJECTION_KEY` (master key) or a per-tenant key in `BYRAG_TENANT_SERVICE_KEYS`. |
 | `AGENT_MEMORY_BYRAG_DOCS_TIMEOUT_MS` | `2000` | clamped `100..=15000` ms | Per-request timeout budget (connect timeout capped at min(1500ms, timeout)). |
 | `AGENT_MEMORY_BYRAG_DOCS_TOP_K` | `5` | clamped `1..=20` | `top_k` sent to `byrag-rag` `/api/retrieve` (request body key is `question`). |
+| `AGENT_MEMORY_BYRAG_DOCS_GRAPH_ENABLED` | unset | bool | Pin graph-assisted document discovery. Memory always skips the graph. |
+| `AGENT_MEMORY_BYRAG_DOCS_RERANK_ENABLED` | unset | bool | Pin document reranking. Setting either routing flag switches off the remote automatic channel selection. |
+| `AGENT_MEMORY_BYRAG_GRAPH_WRITE_ENABLED` | `false` | bool | Enables the separate admin and service-only fact publication path using the tenant projection key and `AGENT_MEMORY_BYRAG_RAG_URL` with fallback to the docs URL. |
+| `AMF_TRUST_DISTILLED_PROJECT_WRITES` | `false` | bool | Opt into automatic sharing of distilled facts. The default queues private candidates for confirmation. |
 
-Identity headers sent to `byrag-rag` `/api/retrieve`:
+`source=auto` selects evidence by task. `source=memory` skips document retrieval even if configured. Store `memory-control.sqlite` in the persistent Rust runtime directory with restricted permissions. It contains review candidates, idempotency records, call metadata and outstanding cleanup jobs.
+
+The gateway sends the following headers to BY_RAG.
 - `X-Tenant-Id` ← AMF `tenant_id`
 - `X-Workspace-Id` ← AMF `workspace_id`
 - `X-Actor-User-Id` ← caller `actor_user_id` (for JWT callers strictly the authenticated `sub`; body overrides cannot spoof it).

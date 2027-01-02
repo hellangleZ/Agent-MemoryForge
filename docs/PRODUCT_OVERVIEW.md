@@ -1,9 +1,8 @@
 # Product Overview
 
-Agent-MemoryForge is a memory infrastructure product for enterprise agent
-systems. It gives each tenant and workspace a durable memory layer that can be
-used by external agent frameworks, internal copilots, and the included reference
-agent runtime.
+Agent-MemoryForge gives an agent continuity across sessions. It selects applicable preferences and decisions by identity, scope and time. An operator can trace the selection, correct a record and repeat the question. The [Chinese product and integration guide](AGENT_EVIDENCE.zh-CN.md) covers the full workflow.
+
+The Rust `simple` profile works independently. The `byrag` profile delegates memory storage and search to `byrag-mem`, including optional vectors and reranking. Both profiles can enable BY_RAG document lookup and reviewed fact publication separately. The agent can ask one question. Memory informs continuity and scoped decisions. Document passages support citations. The application resolves conflicts using authority, time and applicability.
 
 ## What The Product Does
 
@@ -13,8 +12,7 @@ agent runtime.
   **three memory tiers only**.
 - Writes durable memory after useful work through explicit APIs or async
   distillation.
-- Provides portal administration for users, quotas, workspaces, MCP secrets,
-  tool policy, memory inspection, monitoring, and audit.
+- Opens the portal on connection, calls and the memory library. Administration includes users, quotas, workspaces, MCP secrets and monitoring.
 - Provides REST API integration and an official Python SDK so customers can keep
   their own agent orchestration stack.
 
@@ -141,8 +139,7 @@ Access model:
 > - Entity relationships now live **inside** each `semantic` (or `stm`) record as the
 >   optional `relationship` field `{"subject", "relation", "object"}` and are queryable via
 >   the `entity` / `relation` search filters — there is no separate `graph` memory tier.
-> - BY_RAG's **document** Neo4j knowledge graph (used by `/api/retrieve` `graph_context`
->   for document QA) is a separate capability and is NOT removed.
+> - BY_RAG can use graph neighbors to locate real document passages. A reviewed project fact may be published to the tenant graph through an explicitly enabled schema check. Graph traversal stays outside memory recall.
 > - `stats` now reports only `preferences`, `semantic`, `stm`, `ltm`
 >   (`preferences + semantic`), `entries`, and `file_first` — the keys `wm`,
 >   `knowledge_graph`, and `graph_enabled` are gone.

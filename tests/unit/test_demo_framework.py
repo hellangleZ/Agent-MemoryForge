@@ -95,7 +95,7 @@ def test_demo_agent_exposes_read_only_memory_tools(mocker):
     memory_tool_names = {t["name"] for t in agent.tool_registry.list_tools("memory")}
     assert "retrieve_ltm_preferences" in memory_tool_names
     assert "search_semantic_memories" in memory_tool_names
-    assert "search_graph_memories" in memory_tool_names
+    assert "search_graph_memories" not in memory_tool_names
 
     prefs = agent.tool_registry.execute("retrieve_ltm_preferences", key="timezone")
     assert prefs == {"status": "success", "data": {"timezone": "Asia/Shanghai"}}
@@ -104,9 +104,9 @@ def test_demo_agent_exposes_read_only_memory_tools(mocker):
     assert semantic["status"] == "success"
     assert semantic["data"][0]["snippet"] == "semantic hit"
 
-    graph = agent.tool_registry.execute("search_graph_memories", query="q", top_k=3)
-    assert graph["status"] == "success"
-    memory_client.memory_search.assert_any_call(query="q", top_k=3, tiers=["graph"])
+    memory_client.memory_search.assert_called_once_with(
+        query="q", top_k=3, tiers=["semantic"], scopes=["project"]
+    )
 
 
 def test_demo_agent_answers_safe_explicit_ltm_preference_without_llm(mocker):
@@ -195,7 +195,7 @@ def test_demo_agent_exposes_memory_lookup_tools_for_explicit_memory_question(moc
     assert "retrieve_stm_summaries" in tool_names
     assert "retrieve_ltm_preferences" in tool_names
     assert "search_semantic_memories" in tool_names
-    assert "search_graph_memories" in tool_names
+    assert "search_graph_memories" not in tool_names
     assert "manage_working_memory" not in tool_names
 
 

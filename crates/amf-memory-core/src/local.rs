@@ -82,6 +82,7 @@ pub struct LocalFileBackend {
     commit_tx: OnceLock<mpsc::Sender<CommitJob>>,
     embedder: Arc<amf_clients::JinaClient>,
     vector_enabled_for_test: bool,
+    offline: bool,
     rebuild_guard: Mutex<()>,
     auto_rebuild_last_attempt: DashMap<String, f64>,
     auto_stale_check_last: DashMap<String, f64>,
@@ -196,6 +197,7 @@ impl LocalFileBackend {
                 amf_clients::build_http_client(10, 32),
             )),
             vector_enabled_for_test: false,
+            offline: false,
             rebuild_guard: Mutex::new(()),
             auto_rebuild_last_attempt: DashMap::new(),
             auto_stale_check_last: DashMap::new(),
@@ -214,7 +216,13 @@ impl LocalFileBackend {
 
     /// True when the local vector embedding client is actually used on retrieval.
     pub fn vector_enabled(&self) -> bool {
-        self.vector_enabled_for_test || env_flag("AGENT_MEMORY_VECTOR_ENABLED")
+        !self.offline && (self.vector_enabled_for_test || env_flag("AGENT_MEMORY_VECTOR_ENABLED"))
+    }
+
+    /// Used by the ephemeral, fixed-input console walkthrough, even on a connected server.
+    pub fn offline(mut self) -> Self {
+        self.offline = true;
+        self
     }
 
     pub fn cached_query_vector_count(&self) -> usize {
@@ -926,6 +934,64 @@ impl LocalFileBackend {
         out
     }
 
+    /// Authorized inventory. Do not depend on search scores or on a populated vector index.
+    pub fn list(&self, request: &Value) -> Result<Value, BackendError> {
+        let field = |key: &str| request.get(key).and_then(Value::as_str);
+        let (tenant, workspace) = (
+            field("tenant_id").unwrap_or(""),
+            field("workspace_id").unwrap_or(""),
+        );
+        require_scope(tenant, workspace)?;
+        let root = self.ws_root(tenant, workspace)?;
+        let actor = field("actor_user_id").map(str::to_owned);
+        let role = field("actor_role");
+        let query = field("query").unwrap_or_default().trim().to_lowercase();
+        let current = canonical::TimeFilters {
+            valid_at: Some((now_iso(), chrono::Utc::now().timestamp())),
+            ..Default::default()
+        };
+        let mut items = Vec::new();
+        for (path, entry) in self.canonical_disk_entries(&root) {
+            let meta = &entry.metadata;
+            let get = |k: &str| meta.get(k).and_then(Value::as_str).unwrap_or_default();
+            let tier = get("tier");
+            let id = get("id");
+            let matches = match field("lifecycle") {
+                Some("current") => canonical::metadata_passes_filters(meta, &current),
+                Some("archive") => !canonical::metadata_passes_filters(meta, &current),
+                _ => true,
+            };
+            if !matches
+                || entry_expired(meta)
+                || id.is_empty()
+                || field("entry_id").is_some_and(|x| x != id)
+                || field("tier").is_some_and(|x| x != tier)
+                || ((tier != "semantic" || !path.starts_with("memory/"))
+                    && !actor_can_read_private(&actor, role, get("user_id")))
+                || (!query.is_empty()
+                    && !entry.content.to_lowercase().contains(&query)
+                    && !id.to_lowercase().contains(&query))
+            {
+                continue;
+            }
+            if let Some(hit) = canonical::normalize_search_hit(&json!({
+                "tier":tier, "entry_id":id, "created_at":get("created_at"),
+                "path":path, "line":entry.start_line, "metadata":meta, "content":entry.content
+            })) {
+                items.push(hit);
+            }
+        }
+        items.sort_by(|a, b| {
+            (b["created_at"].as_str(), b["entry_id"].as_str())
+                .cmp(&(a["created_at"].as_str(), a["entry_id"].as_str()))
+        });
+        let total = items.len();
+        let offset = request["offset"].as_u64().unwrap_or(0) as usize;
+        let limit = request["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+        let items: Vec<_> = items.into_iter().skip(offset).take(limit).collect();
+        Ok(json!({"items":items,"total":total,"offset":offset}))
+    }
+
     /// Find canonical entries on disk whose `metadata.id` is one of `ids`.
     fn find_entries_by_ids(&self, ws_root: &Path, ids: &[String]) -> Vec<(String, ParsedEntry)> {
         if ids.is_empty() {
@@ -967,10 +1033,11 @@ impl LocalFileBackend {
         workspace: &str,
         target_ids: &[String],
         new_entry_id: &str,
-    ) -> Vec<String> {
+        replacement: &Map<String, Value>,
+    ) -> Result<Vec<String>, BackendError> {
         let mut superseded: Vec<String> = Vec::new();
         if target_ids.is_empty() {
-            return superseded;
+            return Ok(superseded);
         }
         // Find targets on disk (canonical only).
         let wanted: HashSet<&str> = target_ids.iter().map(String::as_str).collect();
@@ -986,12 +1053,8 @@ impl LocalFileBackend {
             }
         }
         for (rel, _target_entries) in by_file {
-            let Ok(abs) = safe_workspace_path(ws_root, &rel) else {
-                continue;
-            };
-            let Ok(text) = read_regular_no_symlink(&abs) else {
-                continue;
-            };
+            let abs = safe_workspace_path(ws_root, &rel)?;
+            let text = read_regular_no_symlink(&abs)?;
             let entries = iter_entries(&text);
             let mut updated_rows: Vec<(Map<String, Value>, String)> = Vec::new();
             let mut changed = false;
@@ -1004,6 +1067,20 @@ impl LocalFileBackend {
                             "superseded_by".into(),
                             Value::String(new_entry_id.to_string()),
                         );
+                        meta.insert(
+                            "superseded_at".into(),
+                            replacement
+                                .get("recorded_at")
+                                .cloned()
+                                .unwrap_or_else(|| json!(canonical::now_z())),
+                        );
+                        meta.insert(
+                            "superseded_from".into(),
+                            replacement
+                                .get("valid_from")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        );
                         changed = true;
                         superseded.push(id);
                     }
@@ -1014,9 +1091,7 @@ impl LocalFileBackend {
                 continue;
             }
             let new_text = Self::rewrite_file_with_updated_meta(&rel, &updated_rows);
-            if std::fs::write(&abs, new_text.as_bytes()).is_err() {
-                continue;
-            }
+            replace_markdown(&abs, &new_text)?;
             let key = abs.to_string_lossy().to_string();
             self.line_counts.remove(&key);
             let reparsed = iter_entries(&new_text);
@@ -1027,7 +1102,7 @@ impl LocalFileBackend {
             self.commit_rebuilt_file(tenant, workspace, ws_root, &rel, docs)
                 .await;
         }
-        superseded
+        Ok(superseded)
     }
 
     async fn commit_rebuilt_file(
@@ -1140,6 +1215,30 @@ impl LocalFileBackend {
             }
         }
 
+        if explicit_targets
+            .iter()
+            .any(|(_, row)| entry_is_superseded(&row.metadata))
+        {
+            return Err(BackendError::new(
+                409,
+                "This memory was already revised. Reload the current version.",
+            ));
+        }
+        if let Some(expected) = prepared
+            .metadata
+            .get("expected_entry_id")
+            .and_then(Value::as_str)
+        {
+            if !explicit_targets
+                .iter()
+                .any(|(_, row)| row.metadata.get("id").and_then(Value::as_str) == Some(expected))
+            {
+                return Err(BackendError::new(
+                    409,
+                    "The version being edited no longer exists",
+                ));
+            }
+        }
         // ---- auto_supersede: single-valued semantic relations only ----
         let mut auto_target_ids: Vec<String> = Vec::new();
         if prepared.tier == "semantic" && prepared.auto_supersede {
@@ -1197,8 +1296,29 @@ impl LocalFileBackend {
                     .ok_or_else(|| BackendError::unprocessable("preferences write requires key"))?;
                 let owner = prepared.owner.clone();
                 // Preserve first-created created_at / id across upserts.
-                let (prev_created_at, prev_id) =
-                    self.find_existing_pref_identity(&ws_root, &owner, &key);
+                let previous = self.find_existing_pref_identity(&ws_root, &owner, &key);
+                let get = |k: &str| {
+                    previous
+                        .as_ref()
+                        .and_then(|m| m.get(k))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                };
+                let prev_created_at = get("created_at");
+                let prev_id = get("id");
+                if let Some(expected) = prepared
+                    .metadata
+                    .get("expected_revision_id")
+                    .and_then(Value::as_str)
+                {
+                    if get("revision_id").or_else(|| prev_id.clone()).as_deref() != Some(expected) {
+                        return Err(BackendError::new(
+                            409,
+                            "Preference changed. Reload before editing.",
+                        ));
+                    }
+                }
+                canonical::carry_preference_versions(&mut prepared.metadata, previous.as_ref());
                 let created_at = prev_created_at.unwrap_or_else(|| now_iso_s.clone());
                 let entry_id = prev_id.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
                 prepared
@@ -1374,8 +1494,9 @@ impl LocalFileBackend {
                 &req.workspace_id,
                 &target_ids,
                 &new_entry_id,
+                &prepared.data,
             )
-            .await;
+            .await?;
 
         // Finalize response `data` with the entry id.
         if let Some(obj) = prepared.data.get_mut("entry_id") {
@@ -1428,7 +1549,7 @@ impl LocalFileBackend {
         ws_root: &Path,
         owner: &str,
         key: &str,
-    ) -> (Option<String>, Option<String>) {
+    ) -> Option<Map<String, Value>> {
         let candidates = [
             format!(
                 "preferences/{}/{}.md",
@@ -1441,8 +1562,6 @@ impl LocalFileBackend {
                 legacy_path_part_with_fallback(key, "preference")
             ),
         ];
-        let mut created_at: Option<String> = None;
-        let mut id: Option<String> = None;
         for rel in candidates {
             let Ok(abs) = safe_workspace_path(ws_root, &rel) else {
                 continue;
@@ -1463,21 +1582,10 @@ impl LocalFileBackend {
                 if meta.get("key").and_then(Value::as_str) != Some(key) {
                     continue;
                 }
-                if let Some(c) = meta.get("created_at").and_then(Value::as_str) {
-                    if created_at.as_deref().map(|prev| c < prev).unwrap_or(true) {
-                        created_at = Some(c.to_string());
-                    }
-                }
-                if id.is_none() {
-                    if let Some(i) = meta.get("id").and_then(Value::as_str) {
-                        if !i.is_empty() {
-                            id = Some(i.to_string());
-                        }
-                    }
-                }
+                return Some(entry.metadata);
             }
         }
-        (created_at, id)
+        None
     }
 }
 
@@ -1682,6 +1790,9 @@ impl LocalFileBackend {
                     .or_insert_with(|| raw.get("entry_id").cloned().unwrap_or(Value::Null));
                 obj.entry("created_at".to_string())
                     .or_insert_with(|| raw.get("created_at").cloned().unwrap_or(Value::Null));
+            }
+            if let Some(meta) = normalized["metadata"].as_object_mut() {
+                meta.remove("_versions");
             }
             final_hits.push(normalized);
             if final_hits.len() >= top_k {
@@ -1895,9 +2006,10 @@ impl LocalFileBackend {
                                 if meta.get("key").and_then(|v| v.as_str()) != Some(key.as_str()) {
                                     continue;
                                 }
-                                if !canonical::metadata_passes_filters(&meta, &time_filters) {
+                                let Some(meta) = canonical::preference_at(&meta, &time_filters)
+                                else {
                                     continue;
-                                }
+                                };
                                 best = Some(meta.get("value").cloned().unwrap_or(Value::Null));
                                 found = true;
                             }
@@ -1920,6 +2032,8 @@ impl LocalFileBackend {
                 } else {
                     return Ok(json!({}));
                 };
+                let include_provenance =
+                    req.extra.get("include_provenance").and_then(Value::as_bool) == Some(true);
                 let mut latest: Vec<(String, Value)> = Vec::new();
                 for root in roots {
                     if !root.exists() {
@@ -1958,9 +2072,10 @@ impl LocalFileBackend {
                                 {
                                     continue;
                                 }
-                                if !canonical::metadata_passes_filters(&meta, &time_filters) {
+                                let Some(selected) = canonical::preference_at(&meta, &time_filters)
+                                else {
                                     continue;
-                                }
+                                };
                                 let k = meta
                                     .get("key")
                                     .map(value_as_python_str)
@@ -1968,7 +2083,13 @@ impl LocalFileBackend {
                                     .trim()
                                     .to_string();
                                 if !k.is_empty() {
-                                    let val = meta.get("value").cloned().unwrap_or(Value::Null);
+                                    let mut val =
+                                        selected.get("value").cloned().unwrap_or(Value::Null);
+                                    if include_provenance {
+                                        val = json!({"entry_id":meta.get("id"),"key":k,"value":val,
+                                            "revision_id":selected.get("revision_id"),"recorded_at":selected.get("recorded_at"),
+                                            "valid_from":selected.get("valid_from"),"valid_until":selected.get("valid_until")});
+                                    }
                                     if let Some(existing) =
                                         latest.iter_mut().find(|(ek, _)| *ek == k)
                                     {
@@ -1983,6 +2104,11 @@ impl LocalFileBackend {
                 }
                 if latest.len() > cap {
                     latest = latest.split_off(latest.len() - cap);
+                }
+                if include_provenance {
+                    return Ok(Value::Array(
+                        latest.into_iter().map(|(_, row)| row).collect(),
+                    ));
                 }
                 let mut out = Map::new();
                 for (k, v) in latest {
@@ -2286,7 +2412,12 @@ fn build_read_body_for_query(req: &RetrieveRequest, q: &RetrieveQuery) -> ReadRe
             .unwrap_or(false),
         actor_user_id: eff_actor,
         actor_role: eff_role,
-        extra: Map::new(),
+        extra: q
+            .extra
+            .get("include_provenance")
+            .map(|v| ("include_provenance".into(), v.clone()))
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -2921,6 +3052,25 @@ fn safe_workspace_path(root: &Path, rel_path: &str) -> Result<PathBuf, BackendEr
     }
     let _ = rel;
     Ok(cur)
+}
+
+fn replace_markdown(abs: &Path, text: &str) -> Result<(), BackendError> {
+    use std::io::Write;
+    let tmp = abs.with_extension(format!("{}.tmp", Uuid::new_v4().simple()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        file.set_permissions(std::fs::metadata(abs)?.permissions())?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, abs)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map_err(|e| BackendError::internal(format!("memory revision failed: {e}")))
 }
 
 fn read_regular_no_symlink(abs: &Path) -> Result<String, BackendError> {
